@@ -20,7 +20,14 @@ jest.mock('@/db/client', () => {
   // Attach the raw client so our test suite can execute DDL / raw SQL
   dbInstance.__rawClient = {
     execute: async (query: string) => {
-      sqlite.exec(query);
+      try {
+        sqlite.exec(query);
+      } catch (err: any) {
+        // Normalize cross-realm better-sqlite3 SqliteError in Jest --runInBand runs
+        const normalized = new Error(err?.message ?? String(err));
+        if (err?.code) (normalized as any).code = err.code;
+        throw normalized;
+      }
     },
     sqlite,
   };
@@ -418,11 +425,12 @@ describe('Writer Lease Concurrency Guard', () => {
     await expect(leaseService.assertNoActiveLease()).resolves.not.toThrow();
   });
 
-  it('rejects acquisition of LeaseType.WRITE with WRITE_LEASE_NOT_IMPLEMENTED', async () => {
-    // v6.5 GAP 5: LeaseType.WRITE is prohibited in Phase 1
+  it('allows acquisition of LeaseType.WRITE for Phase 2 closeFY() (FIX-WRITELEASE-GUARD-1)', async () => {
     await db.delete(writerLeases);
-    await expect(leaseService.acquire('WRITE'))
-      .rejects.toThrow(ERR.WRITE_LEASE_NOT_IMPLEMENTED);
+    const leaseId = await leaseService.acquire('WRITE');
+    expect(typeof leaseId).toBe('string');
+    expect(leaseId.length).toBeGreaterThan(0);
+    await leaseService.release(leaseId);
   });
 });
 

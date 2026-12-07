@@ -1,7 +1,7 @@
-// utils/purity.constants.ts — Phase 2 v2.34 Canonical Purity & Math Utilities
+// utils/purity.constants.ts — Phase 2 v2.59 Canonical Purity & Math Utilities
 // Implements STEP 6.1, RULE-1A-WEIGHT-DISPLAY (v1.54), FIX-24K-PURITY-1 (v1.57),
 // FIX-24KS-DISPLAY-1 (v2.25), FIX-EFFPRICE-PURITYROUND-1 (v2.14), FIX-WAST-NETBASIS-1 (v2.04),
-// and FIX-SILVER-PURITY-1 (v1.46 / purityKarat=0 invariant)
+// FIX-FGC-ROUND-1 (v2.41), and FIX-SILVER-PURITY-1 / IS 2112:2025 (v1.94).
 
 import { ERR } from '@/constants/errorCodes';
 
@@ -49,7 +49,7 @@ export const GOLD_PURITY_PRESETS: PurityPreset[] = [
   { id: 'gold_9k_375', label: '9K (37.5%)', val: '37.5', karat: 9, metal: 'GOLD' },
 ];
 
-// FIX-SILVER-PURITY-1 (v1.46 / Step 6.1): Silver items ALWAYS stored with purityKarat=0
+// FIX-SILVER-PURITY-1 (v1.46) + BIS IS 2112:2025 (v1.94): Silver items ALWAYS stored with purityKarat=0
 export const SILVER_PURITY_PRESETS: PurityPreset[] = [
   { id: 'silver_999', label: '99.9% Fine', val: '99.9', karat: 0, metal: 'SILVER' },
   { id: 'silver_990', label: '99.0%', val: '99.0', karat: 0, metal: 'SILVER' },
@@ -60,7 +60,7 @@ export const SILVER_PURITY_PRESETS: PurityPreset[] = [
   { id: 'silver_800', label: '80.0%', val: '80.0', karat: 0, metal: 'SILVER' },
 ];
 
-// Reference lists for informational UI display ONLY (v1.94 FEAT-SILVER-PURITY-GRADES-1)
+// Advisory reference lists for UI hints ONLY (FEAT-SILVER-PURITY-GRADES-1, v1.94)
 export const SILVER_PURITY_GRADES: number[] = [80.0, 83.5, 92.5, 95.8, 97.0, 99.0, 99.9]; // BIS IS 2112:2025
 export const GOLD_PURITY_GRADES: number[] = Object.values(PURITY_MAP);
 
@@ -82,7 +82,7 @@ export function isStandardPurityGrade(purityPercent: number, metal: 'GOLD' | 'SI
   return grades.some((g) => Math.abs(g - purityPercent) <= 0.01);
 }
 
-// karatToPercent() — throws if karat not in map (STEP 6.1)
+// karatToPercent() — throws ERR.INVALID_KARAT if karat not in PURITY_MAP (STEP 6.1)
 export function karatToPercent(karat: number): number {
   const pct = PURITY_MAP[karat];
   if (pct === undefined) throw new Error(`${ERR.INVALID_KARAT}: ${karat}`);
@@ -138,7 +138,7 @@ export function getDisplayPurity(
   metal: 'GOLD' | 'SILVER'
 ): string {
   if (metal === 'GOLD' && purityKarat !== null && purityKarat > 0) {
-    if (purityPercent === 99.50) return `${purityKarat}KS`;
+    if (purityPercent === 99.50) return '24KS';
     return `${purityKarat}K`;
   }
   return `${purityPercent}%`;
@@ -158,7 +158,7 @@ export function formatKaratBadge(
 }
 
 // =============================================================================
-// EFFECTIVE PRICE DISPLAY PREVIEWS (FEAT-EFFECTIVE-PRICE-1 v2.00 / FIX-EFFPRICE-PURITYROUND-1 v2.14)
+// EFFECTIVE PRICE & SUPPLIER COST FORMULAS (v2.00 / v2.03 / v2.04 / v2.14 / v2.41)
 // =============================================================================
 
 export function computeEffectivePricePerGram(
@@ -188,14 +188,18 @@ export function computeEstTotalCostPaise(
   return Math.round(effectivePricePaisePerGram * (netWeightMg / 1000));
 }
 
-// FIX-WAST-CENTRALIZE-1 + FIX-WAST-NETBASIS-1 (v2.04): Net-weight based supplier gold charge
+// FIX-WAST-CENTRALIZE-1 (v2.04) + FIX-FGC-ROUND-1 (v2.41): Net-weight based supplier gold charge
+// Uses resolveEffectivePurityPercent() so 99.5/99.9/99.99 gold and 99.9 silver charge on (100 + wastage)
+// and can never fall below physical fineWeightMg. COST ATTRIBUTE ONLY — NEVER used in metal balance (RED-10).
 export function computeFineGoldChargedMg(
   netWeightMg: number,
   purityPercent: number,
-  wastagePercent: number
+  wastagePercent: number,
+  metal: 'GOLD' | 'SILVER'
 ): number | null {
   if (wastagePercent <= 0) return null;
-  return Math.round(netWeightMg * ((purityPercent + wastagePercent) / 100));
+  const effectivePurityPercent = resolveEffectivePurityPercent(purityPercent, metal);
+  return Math.round((netWeightMg * (effectivePurityPercent + wastagePercent)) / 100);
 }
 
 export function computeVaultTruthGrams(fineWeightMg: number): number {
@@ -395,5 +399,4 @@ export function computeURDCostBreakdown(
   };
 }
 
-// Re-export getCurrencySymbol for Phase 2 components importing from purity.constants
 export { getCurrencySymbol } from './currency';

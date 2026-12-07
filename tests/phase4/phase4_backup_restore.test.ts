@@ -338,6 +338,7 @@ describe('STEP 21 — BACKUP PAYLOAD EXTENSION', () => {
         id TEXT PRIMARY KEY NOT NULL,
         firm_id TEXT NOT NULL,
         design_id TEXT NOT NULL,
+        category_id TEXT,
         purity_percent REAL NOT NULL,
         purity_karat REAL NOT NULL,
         metal TEXT NOT NULL,
@@ -359,6 +360,7 @@ describe('STEP 21 — BACKUP PAYLOAD EXTENSION', () => {
         purchase_rate_paise INTEGER,
         wastage_percent REAL,
         sale_invoice_id TEXT,
+        credit_note_id TEXT,
         performed_by TEXT NOT NULL,
         timestamp TEXT NOT NULL
       );
@@ -431,6 +433,8 @@ describe('STEP 21 — BACKUP PAYLOAD EXTENSION', () => {
         bank_account_id TEXT,
         old_gold_lot_id TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'DRAFT',
+        cancelled_at TEXT,
+        cancel_reason TEXT,
         notes TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL

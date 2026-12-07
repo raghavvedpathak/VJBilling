@@ -1,4 +1,5 @@
 // services/dashboardService.ts — Live Executive Dashboard Aggregation Service
+import { format } from 'date-fns';
 import { expoDb } from '@/db/client';
 import { rateEngineService } from '@/services/phase3/rateEngineService';
 import { rateEngineRepository } from '@/repositories/phase3/rateEngineRepository';
@@ -32,7 +33,7 @@ export interface DashboardLiveData {
 }
 
 export async function getDashboardData(firmId: string): Promise<DashboardLiveData> {
-  const todayIsoDate = new Date().toISOString().slice(0, 10); // 'YYYY-MM-DD'
+  const todayIsoDate = format(new Date(), 'yyyy-MM-dd'); // Local calendar YYYY-MM-DD
 
   // 1. Live Metal Rates (Rate Engine)
   let rates: DashboardLiveData['rates'] = null;

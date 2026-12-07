@@ -1,12 +1,13 @@
-// repositories/phase2/fyInventoryRepository.ts — Phase 2 v2.34 Canonical Repository
-// Aligned with Step 5.5, FIX-CLOSEF-1 (v1.37), FIX-CLOSEF-2 (v1.95), FIX-OLDGOLD-METAL-CLOSEFY-1 (v2.26),
-// and FIX-OLDMETAL-VOID-1 (v2.33 / v2.34)
+// repositories/phase2/fyInventoryRepository.ts — Phase 2 v2.59 Canonical Repository
+// Aligned with STEP 5.5, FIX-CLOSEF-2 (v1.95: read stored fineWeightMg verbatim),
+// FIX-P2-FYHOOK-1 (v2.39: RECEIVED + PENDING only, plus silver twin),
+// FIX-OLDMETAL-SUPPLIER-1 (v2.55 ADDENDUM 1), FIX-FYCLOSE-DRAFTURD-1 (v2.58).
 
 import db, { db as dbNamed } from '@/db/client';
-import { eq, and, notInArray, sum, count } from 'drizzle-orm';
-import { items, oldMetalLots } from '@/db/schema';
+import { eq, and, inArray, sum, count } from 'drizzle-orm';
+import { items, oldMetalLots, urdPurchases } from '@/db/schema';
 import { karigarRepository } from '@/repositories/phase2/karigarRepository';
-import type { DrizzleTransaction } from '@/types/phase2/phase2.types';
+import type { Metal } from '@/types/phase2/phase2.types';
 
 type DbOrTx = any;
 
@@ -19,10 +20,6 @@ function getDb(customTx?: any): DbOrTx {
 }
 
 export const fyInventoryRepository = {
-  /**
-   * Returns count of unpublished DRAFT items for a firm.
-   * Can be executed synchronously inside a transaction or asynchronously against the database.
-   */
   getDraftItemCount(txOrDb: any, firmId: string): number {
     const targetTx = getDb(txOrDb);
     const row = targetTx
@@ -33,11 +30,27 @@ export const fyInventoryRepository = {
     return Number(row?.total) || 0;
   },
 
-  /**
-   * Native SQLite aggregation for total open gold fine weight in milligrams.
-   * Strictly filters metal = 'GOLD' and excludes SETTLED, SENT_TO_MELT, and VOIDED exchange lots.
-   */
-  getOpenGoldLotFineWeightMg(txOrDb: any, firmId: string): number {
+  // FIX-FYCLOSE-DRAFTURD-1 (v2.58): count DRAFT URD purchases in the closing FY
+  getDraftUrdCount(txOrDb: any, firmId: string, fyId: string): number {
+    const targetTx = getDb(txOrDb);
+    const row = targetTx
+      .select({ total: count() })
+      .from(urdPurchases)
+      .where(
+        and(
+          eq(urdPurchases.firmId, firmId),
+          eq(urdPurchases.fyId, fyId),
+          eq(urdPurchases.status, 'DRAFT')
+        )
+      )
+      .get();
+    return Number(row?.total) || 0;
+  },
+
+  // FIX-P2-FYHOOK-1 (v2.39) + v2.55 ADDENDUM 1:
+  // Positive selection of RECEIVED and PENDING only — excludes ISSUED_TO_KARIGAR, SENT_TO_REFINERY,
+  // SENT_TO_MELT, SETTLED, VOIDED, and GIVEN_TO_SUPPLIER. Reads stored fineWeightMg verbatim (RED-5).
+  getOpenLotFineWeightMg(txOrDb: any, firmId: string, metal: Metal): number {
     const targetTx = getDb(txOrDb);
     const result = targetTx
       .select({ total: sum(oldMetalLots.fineWeightMg) })
@@ -45,17 +58,22 @@ export const fyInventoryRepository = {
       .where(
         and(
           eq(oldMetalLots.firmId, firmId),
-          eq(oldMetalLots.metal, 'GOLD'),
-          notInArray(oldMetalLots.status, ['SETTLED', 'SENT_TO_MELT', 'VOIDED'])
+          eq(oldMetalLots.metal, metal),
+          inArray(oldMetalLots.status, ['RECEIVED', 'PENDING'])
         )
       )
       .get();
     return Number(result?.total) || 0;
   },
 
-  /**
-   * Outstanding Karigar fine weight balance in milligrams.
-   */
+  getOpenGoldLotFineWeightMg(txOrDb: any, firmId: string): number {
+    return this.getOpenLotFineWeightMg(txOrDb, firmId, 'GOLD');
+  },
+
+  getOpenSilverLotFineWeightMg(txOrDb: any, firmId: string): number {
+    return this.getOpenLotFineWeightMg(txOrDb, firmId, 'SILVER');
+  },
+
   getKarigarOutstandingFineWeightMg(txOrDb: any, firmId: string): number {
     const targetTx = getDb(txOrDb);
     return karigarRepository?.getOutstandingFineMg
@@ -63,25 +81,38 @@ export const fyInventoryRepository = {
       : 0;
   },
 
-  /**
-   * Consolidated Year-End fine metal balance components for opening inventory carryover.
-   */
+  // Base year-end balances before Phase 4 hook contributions (gold + silver)
   getYearEndFineBalances(txOrDb: any, firmId: string): {
     karigarOutstandingFineMg: number;
     refineryOutstandingFineMg: number;
     openGoldLotFineMg: number;
     totalOpeningFineMg: number;
+    silver: {
+      karigarOutstandingFineMg: number;
+      refineryOutstandingFineMg: number;
+      openLotFineMg: number;
+      totalOpeningFineMg: number;
+    };
   } {
     const karigarOutstandingFineMg = this.getKarigarOutstandingFineWeightMg(txOrDb, firmId);
     const refineryOutstandingFineMg = 0;
     const openGoldLotFineMg = this.getOpenGoldLotFineWeightMg(txOrDb, firmId);
-    const totalOpeningFineMg = karigarOutstandingFineMg + refineryOutstandingFineMg + openGoldLotFineMg;
+    const totalOpeningFineMg =
+      karigarOutstandingFineMg + refineryOutstandingFineMg + openGoldLotFineMg;
+
+    const openSilverLotFineMg = this.getOpenSilverLotFineWeightMg(txOrDb, firmId);
 
     return {
       karigarOutstandingFineMg,
       refineryOutstandingFineMg,
       openGoldLotFineMg,
       totalOpeningFineMg,
+      silver: {
+        karigarOutstandingFineMg: 0,
+        refineryOutstandingFineMg: 0,
+        openLotFineMg: openSilverLotFineMg,
+        totalOpeningFineMg: openSilverLotFineMg,
+      },
     };
   },
 };

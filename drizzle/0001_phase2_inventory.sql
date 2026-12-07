@@ -1,4 +1,11 @@
 -- =============================================================================
+-- PHASE 2 — INVENTORY TRUTH LAYER MIGRATION (v2.59 ALIGNED)
+-- PRAGMA foreign_keys = ON safe: zero forward FKs to Phase 3, lot/URD cycle cut.
+-- All CREATE TABLE statements execute before CREATE INDEX statements.
+-- Does NOT modify schema_version (owned by Phase 3 STEP 21, FIX-SCHEMAVER-OWNER-2).
+-- =============================================================================
+
+-- =============================================================================
 -- MASTER & LOOKUP TABLES
 -- =============================================================================
 
@@ -54,7 +61,7 @@ CREATE TABLE IF NOT EXISTS `designs` (
 	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `designs_name_metal_firm_id_unique` ON `designs` (`name`,`metal`,`firm_id`);
+CREATE UNIQUE INDEX IF NOT EXISTS `uq_design_firm_name` ON `designs` (`firm_id`, lower(`name`), `metal`);
 --> statement-breakpoint
 
 CREATE TABLE IF NOT EXISTS `design_category_map` (
@@ -65,10 +72,10 @@ CREATE TABLE IF NOT EXISTS `design_category_map` (
 	`created_at` text NOT NULL,
 	FOREIGN KEY (`design_id`) REFERENCES `designs`(`id`) ON UPDATE no action ON DELETE cascade,
 	FOREIGN KEY (`category_id`) REFERENCES `categories`(`id`) ON UPDATE no action ON DELETE cascade,
-	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE cascade
+	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `design_category_map_design_id_category_id_firm_id_unique` ON `design_category_map` (`design_id`,`category_id`,`firm_id`);
+CREATE UNIQUE INDEX IF NOT EXISTS `design_category_map_design_id_category_id_firm_id_unique` ON `design_category_map` (`design_id`, `category_id`, `firm_id`);
 --> statement-breakpoint
 
 CREATE TABLE IF NOT EXISTS `design_purity_thresholds` (
@@ -115,7 +122,6 @@ CREATE TABLE IF NOT EXISTS `gemstone_lots` (
 );
 --> statement-breakpoint
 
--- FIX-OLDMETAL-RENAME-1 (v2.32) + FIX-OLDGOLD-TXNLINK-1 (v2.31) + FIX-OLDMETAL-MIGRATION-GAP-1 (v2.34)
 CREATE TABLE IF NOT EXISTS `old_metal_lots` (
 	`id` text PRIMARY KEY NOT NULL,
 	`firm_id` text NOT NULL,
@@ -140,7 +146,7 @@ CREATE TABLE IF NOT EXISTS `old_metal_lots` (
 );
 --> statement-breakpoint
 
--- Backward-compatibility view: allows any queries reading legacy old_gold_lots to seamlessly hit old_metal_lots
+-- Backward-compatibility read view for any legacy queries referencing old_gold_lots
 CREATE VIEW IF NOT EXISTS `old_gold_lots` AS SELECT * FROM `old_metal_lots`;
 --> statement-breakpoint
 
@@ -167,6 +173,8 @@ CREATE TABLE IF NOT EXISTS `urd_purchases` (
 	`bank_account_id` text,
 	`old_metal_lot_id` text NOT NULL,
 	`status` text DEFAULT 'DRAFT' NOT NULL,
+	`cancelled_at` text,
+	`cancel_reason` text,
 	`notes` text,
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
@@ -185,7 +193,7 @@ CREATE TABLE IF NOT EXISTS `items` (
 	`category_id` text NOT NULL,
 	`firm_id` text NOT NULL,
 	`primary_stone_id` text,
-	`metal` text NOT NULL,
+	`metal` text DEFAULT 'GOLD' NOT NULL CHECK (`metal` IN ('GOLD', 'SILVER')),
 	`purity_percent` real NOT NULL,
 	`purity_karat` real NOT NULL,
 	`gross_weight_mg` integer NOT NULL,
@@ -217,9 +225,9 @@ CREATE TABLE IF NOT EXISTS `items` (
 	FOREIGN KEY (`primary_stone_id`) REFERENCES `stones`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `items_sku_unique` ON `items` (`sku`);
+CREATE UNIQUE INDEX IF NOT EXISTS `uq_items_firm_sku` ON `items` (`firm_id`, `sku`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `items_barcode_unique` ON `items` (`barcode`);
+CREATE UNIQUE INDEX IF NOT EXISTS `uq_items_firm_barcode` ON `items` (`firm_id`, `barcode`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS `items_huid_unique` ON `items` (`huid`);
 --> statement-breakpoint
@@ -245,6 +253,7 @@ CREATE TABLE IF NOT EXISTS `loose_stock_lots` (
 	`id` text PRIMARY KEY NOT NULL,
 	`firm_id` text NOT NULL,
 	`design_id` text NOT NULL,
+	`category_id` text,
 	`purity_percent` real NOT NULL,
 	`purity_karat` real NOT NULL,
 	`metal` text NOT NULL,
@@ -255,7 +264,8 @@ CREATE TABLE IF NOT EXISTS `loose_stock_lots` (
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
 	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE no action,
-	FOREIGN KEY (`design_id`) REFERENCES `designs`(`id`) ON UPDATE no action ON DELETE no action
+	FOREIGN KEY (`design_id`) REFERENCES `designs`(`id`) ON UPDATE no action ON DELETE no action,
+	FOREIGN KEY (`category_id`) REFERENCES `categories`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS `loose_stock_lots_design_id_purity_percent_firm_id_unique` ON `loose_stock_lots` (`design_id`, `purity_percent`, `firm_id`);
@@ -271,6 +281,7 @@ CREATE TABLE IF NOT EXISTS `loose_stock_events` (
 	`purchase_rate_paise` integer,
 	`wastage_percent` real,
 	`sale_invoice_id` text,
+	`credit_note_id` text,
 	`performed_by` text NOT NULL,
 	`timestamp` text NOT NULL,
 	FOREIGN KEY (`lot_id`) REFERENCES `loose_stock_lots`(`id`) ON UPDATE no action ON DELETE restrict,
@@ -279,7 +290,7 @@ CREATE TABLE IF NOT EXISTS `loose_stock_events` (
 --> statement-breakpoint
 
 -- =============================================================================
--- CONSTITUTIONAL TRIGGERS & INDEXES (MANDATORY SUMMARY BOX v2.34 ALIGNED)
+-- CONSTITUTIONAL TRIGGERS & INDEXES (PHASE 2 v2.59 ALIGNED)
 -- =============================================================================
 
 CREATE TRIGGER IF NOT EXISTS prevent_phantom_stock_id_update BEFORE UPDATE OF phantom_stock_id ON items
@@ -327,9 +338,13 @@ CREATE INDEX IF NOT EXISTS idx_item_events_item ON item_events(item_id, firm_id,
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_item_events_firm_type ON item_events(firm_id, event_type);
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_firm ON loose_stock_lots(firm_id, status);
+CREATE INDEX IF NOT EXISTS idx_item_events_karigar ON item_events(firm_id, karigar_id) WHERE karigar_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_firm_status ON loose_stock_lots(firm_id, status);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_design ON loose_stock_lots(design_id);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_category ON loose_stock_lots(firm_id, category_id);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_loose_stock_events_lot ON loose_stock_events(lot_id, timestamp DESC);
 --> statement-breakpoint
@@ -343,11 +358,11 @@ CREATE INDEX IF NOT EXISTS idx_categories_firm_active ON categories(firm_id, is_
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_sequence_counters_firm_month ON sequence_counters(firm_id, month);
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS idx_urd_purchases_fy ON urd_purchases(firm_id, fy_id);
---> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_urd_purchases_firm ON urd_purchases(firm_id, status, purchase_date);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_urd_purchases_customer ON urd_purchases(firm_id, customer_id) WHERE customer_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_urd_purchases_fy ON urd_purchases(firm_id, fy_id);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_dcm_design ON design_category_map(design_id);
 --> statement-breakpoint
@@ -360,5 +375,3 @@ CREATE INDEX IF NOT EXISTS idx_hsn_chapter ON hsn_codes(chapter);
 CREATE INDEX IF NOT EXISTS idx_items_size ON items(firm_id, size_unit, size_value) WHERE size_value IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_audit_logs_entity_event ON audit_logs(entity_id, event_type, firm_id, created_at DESC);
---> statement-breakpoint
-UPDATE `schema_version` SET `current_version` = 2 WHERE `id` = 1;

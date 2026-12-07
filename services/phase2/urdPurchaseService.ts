@@ -1,37 +1,46 @@
-// services/phase2/urdPurchaseService.ts — Phase 2 v2.34 Canonical Service
-// Implements FIX-URD-1 (v1.49), FIX-URD-COST-1 (v1.62), FIX-PURITYROUND-SCOPE-EXPAND-1 (v2.26),
-// FIX-OLDGOLD-TXNLINK-1 (v2.31), FIX-OLDMETAL-RENAME-1 (v2.32), FIX-FYREPO-SYNC-CONTRACT-1 (v1.84)
+// services/phase2/urdPurchaseService.ts — Phase 2 v2.59 Canonical Service
+// Implements STEP 12.11–12.11A, P2-1 countByCustomerId (v2.37), P2-10 confirmURDPurchaseTx (v2.39),
+// FIX-URD-AMOUNTCAP-SYNC-1 (v2.53: 99999999999 paise), P2-15 cancelURDPurchaseTx / cancelURDPurchase (v2.57),
+// FIX-URD-CONFIRM-FYGUARD-1 + FIX-URD-CANCEL-TXCHECK-1 (v2.58).
 
+import * as Crypto from 'expo-crypto';
 import { ERR } from '@/constants/errorCodes';
 import { safeTransaction } from '@/db/safeTransaction';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
-import { fyRepository, financialYearRepository } from '@/repositories/phase1/fyRepository';
+import { fyRepository } from '@/repositories/phase1/fyRepository';
 import { sequenceCounterRepository } from '@/repositories/phase1/sequenceCounterRepository';
 import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
 import { urdPurchaseRepository } from '@/repositories/phase2/urdPurchaseRepository';
+import { customerRepository } from '@/repositories/phase3/customerRepository';
 import { fyService } from '@/services/phase1/fyService';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
+import { updateOldMetalLotStatusTx } from '@/services/phase2/oldGoldLotService';
 import { urdPrintService } from '@/services/phase2/urdPrintService';
-import type { CreateURDPurchaseInput, URDPurchase } from '@/types/phase2/phase2.types';
-import { customerRepository } from '@/repositories/phase3/customerRepository';
+import type {
+  CreateURDPurchaseInput,
+  DrizzleTransaction,
+  URDPurchase,
+} from '@/types/phase2/phase2.types';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
 import { resolveFineWeightMg, computeURDTotalValuePaise } from '@/utils/purity.constants';
 import { sanitizeText } from '@/utils/sanitize';
-import * as Crypto from 'expo-crypto';
 
-const resolvedFyRepository = fyRepository ?? financialYearRepository;
+// FIX-URD-AMOUNTCAP-SYNC-1 (v2.53): matches Phase 1 v7.42 amountToWords() cap (₹99,99,99,999.99)
+export const URD_MAX_TOTAL_PAISE = 99999999999;
 
 // PUBLIC EXPORT — Phase 3 cross-phase seam (URD-SERVICE-SEAM-1 v1.72)
-export async function getById(
-  id: string,
-  firmId: string,
-): Promise<URDPurchase | null> {
+export async function getById(id: string, firmId: string): Promise<URDPurchase | null> {
   return urdPurchaseRepository.getById(id, firmId);
 }
 
-// --- createURDPurchase (Step 12.11 / FIX-URD-1 v1.49, FIX-OLDGOLD-TXNLINK-1 v2.31, FIX-PURITYROUND-SCOPE-EXPAND-1 v2.26) ---
+// Seam P2-1 (FIX-P3SEAM-COUNTS-1, v2.37) — consumed by Phase 3 deleteCustomer()
+export async function countByCustomerId(firmId: string, customerId: string): Promise<number> {
+  return urdPurchaseRepository.countByCustomerId(firmId, customerId);
+}
+
+// --- createURDPurchase (Step 12.11 / v2.26 / v2.31 / v2.50 FK-ON / v2.53 cap) ---
 export async function createURDPurchase(
   input: CreateURDPurchaseInput,
   firmId: string
@@ -57,50 +66,51 @@ export async function createURDPurchase(
   const sanitizedCustomerAddress = input.customerAddress ? sanitizeText(input.customerAddress) : null;
   const sanitizedNotes = input.notes ? sanitizeText(input.notes) : null;
 
-  // FIX-PURITYROUND-SCOPE-EXPAND-1 (v2.26): resolveFineWeightMg applied to URD purchases
   const { fineWeightMg, purityRoundingDeltaMg } = resolveFineWeightMg(
     input.grossWeightMg,
     input.purityPercent,
     input.metalType
   );
 
-  const totalValuePaise = input.totalValuePaise ?? computeURDTotalValuePaise(fineWeightMg, input.ratePerGramPaise, input.adjustmentPaise ?? 0);
-  const totalAmountPaise = totalValuePaise;
-  if (totalValuePaise > 999999999) throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX); // ALIGN-P1-V77
+  const totalValuePaise =
+    input.totalValuePaise ??
+    computeURDTotalValuePaise(fineWeightMg, input.ratePerGramPaise, input.adjustmentPaise ?? 0);
 
-  // ALIGN-P1-V75 / FIX-URD-FYID-1 (v1.50): resolveTransactionFyId checks closed FY boundary
+  if (totalValuePaise > URD_MAX_TOTAL_PAISE) {
+    throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX);
+  }
+
   const fyId = await fyService.resolveTransactionFyId(firmId, input.purchaseDate);
-  const deviceId = await getDeviceId();
-
-  // FIX-OLDGOLD-TXNLINK-1 (v2.31): pre-generate urdId BEFORE db.transaction()
-  // Enables setting urdPurchaseId on the lot at creation time
+  const deviceId = getDeviceId();
   const urdId = Crypto.randomUUID();
 
   return safeTransaction((tx) => {
-    // 1. Create linked old_metal_lots row with urdPurchaseId set directly
+    const timestamp = now();
+
+    // 1. Insert parent old_metal_lots row FIRST (FK-ON safe: urd_purchases.old_metal_lot_id references it)
     const lot = oldMetalLotRepository.insert(tx, {
       id: Crypto.randomUUID(),
       firmId,
-      metal: input.metalType, // FIX-OLDGOLD-METAL-1 (v2.26)
+      metal: input.metalType,
       receivedFrom: sanitizedCustomerName,
       customerId: input.customerId ?? null,
       receivedDate: input.purchaseDate,
       grossWeightMg: input.grossWeightMg,
       purityPercent: input.purityPercent,
-      metalSource: 'PURCHASE', // Canonical old_metal_lots metalSource for URD intake
+      metalSource: 'PURCHASE',
       fineWeightMg,
-      purityRoundingDeltaMg, // FIX-PURITYROUND-SCOPE-EXPAND-1 (v2.26)
+      purityRoundingDeltaMg,
       purchaseRatePaise: input.ratePerGramPaise ?? null,
-      totalAmountPaise,
+      totalAmountPaise: totalValuePaise,
       saleInvoiceId: null,
-      urdPurchaseId: urdId, // FIX-OLDGOLD-TXNLINK-1 (v2.31)
+      urdPurchaseId: urdId,
       notes: sanitizedNotes,
       status: 'RECEIVED',
-      createdAt: now(),
-      updatedAt: now(),
+      createdAt: timestamp,
+      updatedAt: timestamp,
     });
 
-    // FIX-URD-SNAPSHOT-CLARIFY-1 (v5.18): Snapshot aadhaarNumber and panNumber from customer row at creation
+    // Preserved Phase 3 snapshot rule: capture customer KYC fields if linked and not explicitly supplied
     let snapshotAadhaar = input.customerAadhaar ?? null;
     let snapshotPAN = input.customerPAN ?? null;
     if (input.customerId && (!snapshotAadhaar || !snapshotPAN)) {
@@ -110,10 +120,12 @@ export async function createURDPurchase(
           if (!snapshotAadhaar && cust.aadhaarNumber) snapshotAadhaar = cust.aadhaarNumber;
           if (!snapshotPAN && cust.panNumber) snapshotPAN = cust.panNumber;
         }
-      } catch {}
+      } catch {
+        // Non-fatal if customer lookup unavailable in isolated Phase 2 tests
+      }
     }
 
-    // 2. Create urd_purchases row using the pre-generated urdId
+    // 2. Insert child urd_purchases row using pre-generated urdId
     const urd = urdPurchaseRepository.insert(tx, {
       id: urdId,
       firmId,
@@ -130,19 +142,20 @@ export async function createURDPurchase(
       grossWeightMg: input.grossWeightMg,
       purityPercent: input.purityPercent,
       fineWeightMg,
-      purityRoundingDeltaMg, // FIX-PURITYROUND-SCOPE-EXPAND-1 (v2.26)
+      purityRoundingDeltaMg,
       ratePerGramPaise: input.ratePerGramPaise,
       totalValuePaise,
       paymentMode: input.paymentMode,
       bankAccountId: input.bankAccountId ?? null,
-      oldMetalLotId: lot.id, // FIX-OLDMETAL-RENAME-1 (v2.32)
+      oldMetalLotId: lot.id,
       status: 'DRAFT',
+      cancelledAt: null,
+      cancelReason: null,
       notes: sanitizedNotes,
-      createdAt: now(),
-      updatedAt: now(),
+      createdAt: timestamp,
+      updatedAt: timestamp,
     });
 
-    // 3. Audit log
     auditRepository.log(tx, {
       eventType: 'URD_PURCHASE_CREATED',
       firmId,
@@ -166,7 +179,149 @@ export async function createURDPurchase(
   });
 }
 
-// --- updateURDPurchase ---
+// --- confirmURDPurchaseTx (Seam P2-10 — FIX-P2-URDTX-1 v2.39 + v2.53 + v2.57 + FIX-URD-CONFIRM-FYGUARD-1 v2.58) ---
+// Synchronous transaction-scoped core. Caller holds Dual Guard & safeTransaction().
+// Consumed by Phase 3 recordURDPayment() (STEP 12A) so confirm + MONEY_OUT commit atomically.
+export function confirmURDPurchaseTx(
+  tx: DrizzleTransaction,
+  urdId: string,
+  firmId: string
+): URDPurchase {
+  const urd = urdPurchaseRepository.getById(tx, urdId);
+  if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+  if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
+  if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
+
+  // FIX-URD-CONFIRM-FYGUARD-1 (v2.58): read and guard FY BEFORE consuming sequence counter
+  const fy = fyRepository.getById(tx, urd.fyId);
+  if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
+  if (fy.status === 'CLOSED') throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
+
+  // Defence-in-depth cap check (FIX-URD-AMOUNTCAP-SYNC-1 v2.53)
+  if (urd.totalValuePaise > URD_MAX_TOTAL_PAISE) {
+    throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX);
+  }
+
+  const seq = sequenceCounterRepository.nextVal(tx, firmId, urd.fyId, 'URD');
+  const urdNumber = `URD/${fy.label}/${String(seq).padStart(4, '0')}`;
+  const timestamp = now();
+
+  urdPurchaseRepository.update(tx, firmId, urdId, {
+    status: 'CONFIRMED',
+    urdNumber,
+    updatedAt: timestamp,
+  });
+
+  auditRepository.log(tx, {
+    eventType: 'URD_PURCHASE_CONFIRMED',
+    firmId,
+    entityId: urdId,
+    deviceId: getDeviceId(),
+    payload: { urdId, urdNumber, totalValuePaise: urd.totalValuePaise },
+  });
+
+  return { ...urd, status: 'CONFIRMED', urdNumber, updatedAt: timestamp };
+}
+
+// --- confirmURDPurchase (Guarded Wrapper — Step 12.11) ---
+export async function confirmURDPurchase(urdId: string, firmId: string): Promise<URDPurchase> {
+  await leaseService.assertNoActiveLease(); // GUARD 1
+  safeModeService.assertNotInSafeMode();     // GUARD 2
+  return safeTransaction((tx) => confirmURDPurchaseTx(tx, urdId, firmId));
+}
+
+// --- cancelURDPurchaseTx (Seam P2-15 — STEP 12.11A, FIX-URD-CANCEL-1 v2.57 + v2.58) ---
+// Synchronous transaction-scoped core. Caller holds Dual Guard & safeTransaction().
+// Consumed by Phase 3 reverseURDPurchase() (STEP 12B) for CONFIRMED URDs.
+export function cancelURDPurchaseTx(
+  tx: DrizzleTransaction,
+  urdId: string,
+  firmId: string,
+  reason: string
+): URDPurchase {
+  const urd = urdPurchaseRepository.getById(tx, urdId);
+  if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+  if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
+
+  // FIX-URD-CANCEL-FYGUARD-1 + FIX-URD-CANCEL-FYNULL-1 (v2.57): fail closed on missing/foreign/closed FY
+  const fy = fyRepository.getById(tx, urd.fyId);
+  if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
+  if (fy.status === 'CLOSED') throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
+
+  const rawReason = (reason ?? '').trim();
+  if (rawReason.length < 1 || rawReason.length > 200) {
+    throw new Error(ERR.URD_CANCEL_REASON_REQUIRED);
+  }
+  const cleanReason = sanitizeText(rawReason).trim();
+  if (cleanReason.length < 1 || cleanReason.length > 200) {
+    throw new Error(ERR.URD_CANCEL_REASON_REQUIRED);
+  }
+
+  const lot = oldMetalLotRepository.getById(tx, urd.oldMetalLotId, firmId);
+  if (!lot || (lot.status !== 'RECEIVED' && lot.status !== 'PENDING')) {
+    throw new Error(ERR.URD_NOT_CANCELLABLE);
+  }
+
+  updateOldMetalLotStatusTx(
+    tx,
+    lot.id,
+    firmId,
+    'VOIDED',
+    `URD ${urd.urdNumber ?? 'draft'} cancelled: ${cleanReason}`
+  );
+
+  const cancelledAt = now();
+  urdPurchaseRepository.update(tx, urdId, {
+    status: 'CANCELLED',
+    cancelledAt,
+    cancelReason: cleanReason,
+    updatedAt: cancelledAt,
+  });
+
+  auditRepository.log(tx, {
+    eventType: 'URD_PURCHASE_CANCELLED',
+    firmId,
+    entityId: urdId,
+    deviceId: getDeviceId(),
+    payload: {
+      urdId,
+      urdNumber: urd.urdNumber,
+      lotId: lot.id,
+      previousStatus: urd.status,
+      totalValuePaise: urd.totalValuePaise,
+      reason: cleanReason,
+    },
+  });
+
+  return {
+    ...urd,
+    status: 'CANCELLED',
+    cancelledAt,
+    cancelReason: cleanReason,
+    updatedAt: cancelledAt,
+  };
+}
+
+// --- cancelURDPurchase (Public Guarded Wrapper — DRAFT only; STEP 12.11A) ---
+export async function cancelURDPurchase(
+  urdId: string,
+  firmId: string,
+  reason: string
+): Promise<URDPurchase> {
+  await leaseService.assertNoActiveLease(); // GUARD 1 (FIX-URD-CANCEL-GUARD-1)
+  safeModeService.assertNotInSafeMode();     // GUARD 2
+
+  return safeTransaction((tx) => {
+    // FIX-URD-CANCEL-TXCHECK-1 (v2.58): CONFIRMED refusal runs inside transaction
+    const urd = urdPurchaseRepository.getById(tx, urdId);
+    if (urd && urd.firmId === firmId && urd.status === 'CONFIRMED') {
+      throw new Error(ERR.URD_CANCEL_VIA_PHASE3);
+    }
+    return cancelURDPurchaseTx(tx, urdId, firmId, reason);
+  });
+}
+
+// --- updateURDPurchase (Preserved for edit-urd.tsx; aligned with v2.58 caps & guards) ---
 export async function updateURDPurchase(
   urdId: string,
   firmId: string,
@@ -187,40 +342,62 @@ export async function updateURDPurchase(
 
   await leaseService.assertNoActiveLease(); // GUARD 1
   safeModeService.assertNotInSafeMode();     // GUARD 2
-  const deviceId = await getDeviceId();
+
+  // Validate new purchaseDate against open FY BEFORE opening safeTransaction()
+  let resolvedFyId: string | undefined;
+  if (input.purchaseDate) {
+    resolvedFyId = await fyService.resolveTransactionFyId(firmId, input.purchaseDate);
+  }
+
+  const deviceId = getDeviceId();
 
   return safeTransaction((tx) => {
     const urd = urdPurchaseRepository.getById(tx, firmId, urdId);
     if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+    if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
     if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
 
     const customerName = input.customerName ? sanitizeText(input.customerName) : urd.customerName;
-    const customerAddress = input.customerAddress !== undefined ? (input.customerAddress ? sanitizeText(input.customerAddress) : null) : urd.customerAddress;
+    const customerAddress =
+      input.customerAddress !== undefined
+        ? input.customerAddress
+          ? sanitizeText(input.customerAddress)
+          : null
+        : urd.customerAddress;
     const grossWeightMg = input.grossWeightMg ?? urd.grossWeightMg;
     const purityPercent = input.purityPercent ?? urd.purityPercent;
     const ratePerGramPaise = input.ratePerGramPaise ?? urd.ratePerGramPaise;
     const paymentMode = input.paymentMode ?? urd.paymentMode;
     const bankAccountId = paymentMode === 'CASH' ? null : (input.bankAccountId ?? urd.bankAccountId);
-    const notes = input.notes !== undefined ? (input.notes ? sanitizeText(input.notes) : null) : urd.notes;
+    const notes =
+      input.notes !== undefined ? (input.notes ? sanitizeText(input.notes) : null) : urd.notes;
 
     if (!customerName?.trim()) throw new Error(ERR.URD_CUSTOMER_NAME_REQUIRED);
     if (grossWeightMg <= 0) throw new Error(ERR.URD_GROSS_WEIGHT_INVALID);
     if (purityPercent <= 0 || purityPercent > 100) throw new Error(ERR.URD_PURITY_PERCENT_INVALID);
     if (ratePerGramPaise <= 0) throw new Error(ERR.URD_RATE_INVALID);
+    if ((paymentMode === 'BANK' || paymentMode === 'UPI') && !bankAccountId) {
+      throw new Error(ERR.URD_BANK_ACCOUNT_REQUIRED);
+    }
 
+    const metalType = ((input.metalType ?? urd.metalType) as 'GOLD' | 'SILVER') || 'GOLD';
     const { fineWeightMg, purityRoundingDeltaMg } = resolveFineWeightMg(
       grossWeightMg,
       purityPercent,
-      ((input.metalType ?? urd.metalType) as 'GOLD' | 'SILVER') || 'GOLD'
+      metalType
     );
-    const totalValuePaise = input.totalValuePaise ?? computeURDTotalValuePaise(fineWeightMg, ratePerGramPaise, input.adjustmentPaise ?? 0);
-    const totalAmountPaise = totalValuePaise;
-    if (totalValuePaise > 999999999) throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX);
+    const totalValuePaise =
+      input.totalValuePaise ??
+      computeURDTotalValuePaise(fineWeightMg, ratePerGramPaise, input.adjustmentPaise ?? 0);
 
-    const lotId = (urd as any).oldMetalLotId ?? (urd as any).oldGoldLotId;
-    if (lotId) {
-      oldMetalLotRepository.update(tx, firmId, lotId, {
-        metal: (input.metalType ?? urd.metalType) as 'GOLD' | 'SILVER',
+    if (totalValuePaise > URD_MAX_TOTAL_PAISE) {
+      throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX);
+    }
+
+    const timestamp = now();
+    if (urd.oldMetalLotId) {
+      oldMetalLotRepository.update(tx, firmId, urd.oldMetalLotId, {
+        metal: metalType,
         receivedFrom: customerName,
         customerId: input.customerId ?? urd.customerId,
         receivedDate: input.purchaseDate ?? urd.purchaseDate,
@@ -229,19 +406,22 @@ export async function updateURDPurchase(
         fineWeightMg,
         purityRoundingDeltaMg,
         purchaseRatePaise: ratePerGramPaise,
-        totalAmountPaise,
+        totalAmountPaise: totalValuePaise,
         notes,
+        updatedAt: timestamp,
       });
     }
 
-    urdPurchaseRepository.update(tx, firmId, urdId, {
+    const updatedFields = {
+      fyId: resolvedFyId ?? urd.fyId,
       purchaseDate: input.purchaseDate ?? urd.purchaseDate,
       customerName,
       customerAddress,
       customerMobile: input.customerMobile !== undefined ? input.customerMobile : urd.customerMobile,
-      customerAadhaar: input.customerAadhaar !== undefined ? input.customerAadhaar : urd.customerAadhaar,
+      customerAadhaar:
+        input.customerAadhaar !== undefined ? input.customerAadhaar : urd.customerAadhaar,
       customerPAN: input.customerPAN !== undefined ? input.customerPAN : urd.customerPAN,
-      metalType: input.metalType ?? urd.metalType,
+      metalType,
       grossWeightMg,
       purityPercent,
       fineWeightMg,
@@ -251,8 +431,10 @@ export async function updateURDPurchase(
       paymentMode,
       bankAccountId,
       notes,
-      updatedAt: now(),
-    });
+      updatedAt: timestamp,
+    };
+
+    urdPurchaseRepository.update(tx, firmId, urdId, updatedFields);
 
     auditRepository.log(tx, {
       eventType: 'URD_PURCHASE_UPDATED' as any,
@@ -262,42 +444,26 @@ export async function updateURDPurchase(
       payload: { urdId, customerName, grossWeightMg, purityPercent, totalValuePaise },
     });
 
-    return {
-      ...urd,
-      purchaseDate: input.purchaseDate ?? urd.purchaseDate,
-      customerName,
-      customerAddress,
-      grossWeightMg,
-      purityPercent,
-      fineWeightMg,
-      purityRoundingDeltaMg,
-      ratePerGramPaise,
-      totalValuePaise,
-      paymentMode,
-      bankAccountId,
-      notes,
-      updatedAt: now(),
-    };
+    return { ...urd, ...updatedFields };
   });
 }
 
-// --- deleteURDPurchase ---
+// --- deleteURDPurchase (Preserved for existing UI callers; prefer cancelURDPurchase() per v2.57) ---
 export async function deleteURDPurchase(urdId: string, firmId: string): Promise<void> {
   await leaseService.assertNoActiveLease(); // GUARD 1
   safeModeService.assertNotInSafeMode();     // GUARD 2
-  const deviceId = await getDeviceId();
 
-  return safeTransaction((tx) => {
+  const deviceId = getDeviceId();
+
+  safeTransaction((tx) => {
     const urd = urdPurchaseRepository.getById(tx, firmId, urdId);
     if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+    if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
     if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
 
-    // Child must be deleted before parent old_metal_lots to prevent SQLITE_CONSTRAINT_FOREIGNKEY
     urdPurchaseRepository.delete(tx, firmId, urdId);
-
-    const lotId = (urd as any).oldMetalLotId ?? (urd as any).oldGoldLotId;
-    if (lotId) {
-      oldMetalLotRepository.delete(tx, firmId, lotId);
+    if (urd.oldMetalLotId) {
+      oldMetalLotRepository.delete(tx, firmId, urd.oldMetalLotId);
     }
 
     auditRepository.log(tx, {
@@ -310,47 +476,6 @@ export async function deleteURDPurchase(urdId: string, firmId: string): Promise<
   });
 }
 
-// --- confirmURDPurchase (Step 12.11 / FIX-URD-1 v1.49 / FIX-FYREPO-SYNC-CONTRACT-1 v1.84) ---
-export async function confirmURDPurchase(
-  urdId: string,
-  firmId: string
-): Promise<URDPurchase> {
-  await leaseService.assertNoActiveLease(); // GUARD 1
-  safeModeService.assertNotInSafeMode();     // GUARD 2
-  const deviceId = await getDeviceId();
-
-  return safeTransaction((tx) => {
-    const urd = urdPurchaseRepository.getById(tx, firmId, urdId);
-    if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
-    if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
-
-    if (urd.totalValuePaise > 999999999) throw new Error(ERR.URD_AMOUNT_EXCEEDS_MAX);
-
-    // FIX-FYREPO-SYNC-CONTRACT-1 (v1.84): synchronous execution inside active tx
-    const seq = sequenceCounterRepository.nextVal(tx, firmId, urd.fyId, 'URD');
-    const fy = resolvedFyRepository.getById(tx, urd.fyId);
-    if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_NOT_FOUND);
-
-    const urdNumber = `URD/${fy.label}/${String(seq).padStart(4, '0')}`;
-
-    urdPurchaseRepository.update(tx, firmId, urdId, {
-      status: 'CONFIRMED',
-      urdNumber,
-      updatedAt: now(),
-    });
-
-    auditRepository.log(tx, {
-      eventType: 'URD_PURCHASE_CONFIRMED',
-      firmId,
-      entityId: urdId,
-      deviceId,
-      payload: { urdId, urdNumber, totalValuePaise: urd.totalValuePaise },
-    });
-
-    return { ...urd, status: 'CONFIRMED', urdNumber };
-  });
-}
-
 export async function findURDByFirmId(firmId: string): Promise<URDPurchase[]> {
   return urdPurchaseRepository.findByFirmId(firmId);
 }
@@ -359,24 +484,43 @@ export async function findURDByFyId(firmId: string, fyId: string): Promise<URDPu
   return urdPurchaseRepository.findByFyId(firmId, fyId);
 }
 
-export async function findURDByCustomerId(firmId: string, customerId: string): Promise<URDPurchase[]> {
+export async function findURDByCustomerId(
+  firmId: string,
+  customerId: string
+): Promise<URDPurchase[]> {
   return urdPurchaseRepository.findByCustomerId(firmId, customerId);
 }
 
 export const urdPurchaseService = {
   getById,
+  countByCustomerId,
   createURDPurchase,
   updateURDPurchase,
   deleteURDPurchase,
+  confirmURDPurchaseTx,
   confirmURDPurchase,
-  generateURDPurchaseBill: (urdId: string, firmId: string, templateId?: import('@/templates/urd').URDBillTemplateId) =>
-    urdPrintService.generateURDPurchaseBill(urdId, firmId, templateId),
-  generateURDCustomerDeclaration: (urdId: string, firmId: string, templateId?: import('@/templates/urd').URDDeclarationTemplateId) =>
-    urdPrintService.generateURDCustomerDeclaration(urdId, firmId, templateId),
-  printURDPurchaseBill: (urdId: string, firmId: string, templateId?: import('@/templates/urd').URDBillTemplateId) =>
-    urdPrintService.printURDPurchaseBill(urdId, firmId, templateId),
-  printURDCustomerDeclaration: (urdId: string, firmId: string, templateId?: import('@/templates/urd').URDDeclarationTemplateId) =>
-    urdPrintService.printURDCustomerDeclaration(urdId, firmId, templateId),
+  cancelURDPurchaseTx,
+  cancelURDPurchase,
+  generateURDPurchaseBill: (
+    urdId: string,
+    firmId: string,
+    templateId?: import('@/templates/urd').URDBillTemplateId
+  ) => urdPrintService.generateURDPurchaseBill(urdId, firmId, templateId),
+  generateURDCustomerDeclaration: (
+    urdId: string,
+    firmId: string,
+    templateId?: import('@/templates/urd').URDDeclarationTemplateId
+  ) => urdPrintService.generateURDCustomerDeclaration(urdId, firmId, templateId),
+  printURDPurchaseBill: (
+    urdId: string,
+    firmId: string,
+    templateId?: import('@/templates/urd').URDBillTemplateId
+  ) => urdPrintService.printURDPurchaseBill(urdId, firmId, templateId),
+  printURDCustomerDeclaration: (
+    urdId: string,
+    firmId: string,
+    templateId?: import('@/templates/urd').URDDeclarationTemplateId
+  ) => urdPrintService.printURDCustomerDeclaration(urdId, firmId, templateId),
   findByFirmId: findURDByFirmId,
   findByFyId: findURDByFyId,
   findByCustomerId: findURDByCustomerId,

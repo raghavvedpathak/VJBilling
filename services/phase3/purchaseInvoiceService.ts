@@ -226,9 +226,9 @@ export async function postPurchaseInvoice(
           design.metal
         );
 
-        // (f) fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent ?? 0)
+        // (f) fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent ?? 0, design.metal)
         const wastagePercent = Number(line.wastagePercent ?? 0);
-        const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent);
+        const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent, design.metal);
 
         // (g) sku = skuEngine.generateSKU(tx, design, firmId)
         const entryDateOnly = input.supplierInvoiceDate.split('T')[0];

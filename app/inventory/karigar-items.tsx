@@ -13,7 +13,7 @@ import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
 import { formatWeightMg as formatWeight, formatKaratBadge } from '@/utils/calculations';
-import { formatSKUDisplay } from '@/services/phase2/skuEngine';
+import { formatSKUDisplay } from '@/utils/skuDisplay';
 import { formatDate } from '@/utils/formatDate';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { Wrench, Scale, User, Clock, ChevronRight, CheckCircle2 } from 'lucide-react-native';

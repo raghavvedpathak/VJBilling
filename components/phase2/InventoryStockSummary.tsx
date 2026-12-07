@@ -1,16 +1,29 @@
-// components/InventoryStockSummary.tsx — Phase 2 v2.34 Canonical Implementation
-// Aligned with STEP 9-Lite (v1.63), RULE-1A-WEIGHT-DISPLAY (v1.54), FEAT-PHANTOM-INVENTORY-1 (v1.67)
+// components/phase2/InventoryStockSummary.tsx — Phase 2 v2.59 Canonical Implementation
+// Aligned with STEP 9-Lite (v1.63), RULE-1A-WEIGHT-DISPLAY (v1.54), FEAT-PHANTOM-INVENTORY-1 (v1.67),
+// FIX-INVSUMMARY-LOOSE-1 (v2.38), and FIX-OLDMETAL-STAGES-1 (v2.55).
 
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { GlassCard } from '@/components/ui/Glass';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
+import {
+  inventoryDrillDownService,
+  type InventoryExtraStockSummary,
+} from '@/services/phase2/inventoryDrillDownService';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { getCurrencySymbol, formatWeightMg } from '@/utils/purity.constants';
-import { Scale, AlertCircle, Wallet, TrendingUp, ShieldCheck } from 'lucide-react-native';
+import {
+  Scale,
+  AlertCircle,
+  Wallet,
+  TrendingUp,
+  ShieldCheck,
+  Layers,
+  Recycle,
+} from 'lucide-react-native';
 import { COLORS, getThemeColors } from '@/constants/theme';
-import type { StockWeightSummary } from '@/types/phase2/phase2.types';
+import type { OldMetalStage, StockWeightSummary } from '@/types/phase2/phase2.types';
 
 export interface InventoryStockSummaryProps {
   firmId: string;
@@ -30,92 +43,105 @@ interface SummaryCardProps {
   testID?: string | undefined;
 }
 
-// RULE-1A-WEIGHT-DISPLAY (v1.54): (mg / 1000).toFixed(3) + ' g'
 const formatWeight = (mg: number) => formatWeightMg(mg);
 
-// CURRENCY-DISPLAY-RULE (v1.54): getCurrencySymbol() + (paise / 100).toFixed(2)
 const formatLiveValue = (mg: number, ratePerGramPaise?: number | undefined) => {
-  if (!ratePerGramPaise || isNaN(ratePerGramPaise)) return null; // Awaiting Phase 3 Rate Engine
+  if (!ratePerGramPaise || isNaN(ratePerGramPaise)) return null;
   const totalValuePaise = Math.round((mg / 1000) * ratePerGramPaise);
   return `${getCurrencySymbol()}${(totalValuePaise / 100).toFixed(2)}`;
 };
 
-// Custom 3D Bullion Bar Component for Gold & Silver Vault Headers
-const BullionBar3D = ({ isGold }: { isGold: boolean }) => {
-  return (
-    <View 
-      style={{
-        width: 44,
-        height: 26,
-        borderRadius: 5,
-        backgroundColor: isGold ? '#D4AF37' : '#9CA3AF',
-        borderWidth: 1.5,
-        borderColor: isGold ? '#FFE87C' : '#F3F4F6',
-        borderBottomWidth: 3,
-        borderBottomColor: isGold ? '#8B6508' : '#374151',
-        borderRightWidth: 2.5,
-        borderRightColor: isGold ? '#B8860B' : '#4B5563',
-        justifyContent: 'center',
-        alignItems: 'center',
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.3,
-        shadowRadius: 3,
-        elevation: 4,
-        overflow: 'hidden',
-        position: 'relative',
-      }}
-    >
-      <View 
-        style={{
-          position: 'absolute',
-          top: -2,
-          left: -4,
-          right: 0,
-          height: 10,
-          backgroundColor: 'rgba(255, 255, 255, 0.45)',
-          transform: [{ skewY: '-15deg' }],
-        }}
-      />
-      <View 
-        style={{
-          width: 36,
-          height: 18,
-          borderRadius: 3,
-          borderWidth: 1,
-          borderColor: isGold ? 'rgba(255, 255, 255, 0.75)' : 'rgba(255, 255, 255, 0.85)',
-          justifyContent: 'center',
-          alignItems: 'center',
-          backgroundColor: isGold ? 'rgba(184, 134, 11, 0.25)' : 'rgba(75, 85, 99, 0.25)',
-        }}
-      >
-        <Text 
-          style={{
-            fontSize: 8,
-            fontWeight: '900',
-            color: isGold ? '#4A2E00' : '#111827',
-            letterSpacing: 0.6,
-          }}
-        >
-          999
-        </Text>
-      </View>
-    </View>
-  );
+const stageLabel = (metal: 'GOLD' | 'SILVER', stage: OldMetalStage): string => {
+  const metalName = metal === 'GOLD' ? 'Gold' : 'Silver';
+  if (stage === 'FINE') return `Refined (Fine) ${metalName}`;
+  if (stage === 'MELTED') return `Melted ${metalName}`;
+  return `Old ${metalName}`;
 };
 
-const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor, colors, testID }: SummaryCardProps) => {
+const BullionBar3D = ({ isGold }: { isGold: boolean }) => (
+  <View
+    style={{
+      width: 44,
+      height: 26,
+      borderRadius: 5,
+      backgroundColor: isGold ? '#D4AF37' : '#9CA3AF',
+      borderWidth: 1.5,
+      borderColor: isGold ? '#FFE87C' : '#F3F4F6',
+      borderBottomWidth: 3,
+      borderBottomColor: isGold ? '#8B6508' : '#374151',
+      borderRightWidth: 2.5,
+      borderRightColor: isGold ? '#B8860B' : '#4B5563',
+      justifyContent: 'center',
+      alignItems: 'center',
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.3,
+      shadowRadius: 3,
+      elevation: 4,
+      overflow: 'hidden',
+      position: 'relative',
+    }}
+  >
+    <View
+      style={{
+        position: 'absolute',
+        top: -2,
+        left: -4,
+        right: 0,
+        height: 10,
+        backgroundColor: 'rgba(255, 255, 255, 0.45)',
+        transform: [{ skewY: '-15deg' }],
+      }}
+    />
+    <View
+      style={{
+        width: 36,
+        height: 18,
+        borderRadius: 3,
+        borderWidth: 1,
+        borderColor: isGold ? 'rgba(255, 255, 255, 0.75)' : 'rgba(255, 255, 255, 0.85)',
+        justifyContent: 'center',
+        alignItems: 'center',
+        backgroundColor: isGold ? 'rgba(184, 134, 11, 0.25)' : 'rgba(75, 85, 99, 0.25)',
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 8,
+          fontWeight: '900',
+          color: isGold ? '#4A2E00' : '#111827',
+          letterSpacing: 0.6,
+        }}
+      >
+        999
+      </Text>
+    </View>
+  </View>
+);
+
+const SummaryCard = ({
+  metal,
+  totalMg,
+  debtMg,
+  balanceMg,
+  ratePaise,
+  accentColor,
+  colors,
+  testID,
+}: SummaryCardProps) => {
   const isGold = metal === 'GOLD';
   const hasDebt = debtMg > 0;
   const estimatedValue = formatLiveValue(totalMg, ratePaise);
 
   const handleCardPress = () => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
   };
-  
+
   return (
     <TouchableOpacity testID={testID} activeOpacity={0.9} onPress={handleCardPress}>
-      <GlassCard 
+      <GlassCard
         style={{
           backgroundColor: isGold ? 'rgba(253, 248, 238, 0.82)' : 'rgba(244, 245, 247, 0.82)',
           borderColor: isGold ? 'rgba(212, 175, 55, 0.35)' : 'rgba(156, 163, 175, 0.35)',
@@ -123,7 +149,6 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
           borderRadius: 20,
         }}
       >
-        {/* Header Section */}
         <View style={s.header}>
           <View style={s.titleRow}>
             <BullionBar3D isGold={isGold} />
@@ -141,21 +166,21 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
               </View>
             ) : (
               <View style={[s.noRateBadge, { backgroundColor: `${colors.vjAccent}10` }]}>
-                <Text style={[s.noRateText, { color: colors.vjText }]}>{getCurrencySymbol()} —</Text>
+                <Text style={[s.noRateText, { color: colors.vjText }]}>
+                  {getCurrencySymbol()} —
+                </Text>
               </View>
             )}
           </View>
         </View>
 
-        {/* Data Grid Section */}
         <View style={s.grid}>
-          {/* Physical Net Weight Box */}
           <View style={s.gridBox}>
             <View style={s.gridLabelRow}>
               <Scale size={12} color={colors.vjText} style={{ opacity: 0.5 }} />
               <Text style={[s.gridLabel, { color: colors.vjText }]}>Available Net Wt</Text>
             </View>
-            <Text 
+            <Text
               testID={`${metal.toLowerCase()}-net-weight-value`}
               style={[s.gridValue, { color: colors.vjText }]}
             >
@@ -163,10 +188,8 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
             </Text>
           </View>
 
-          {/* Divider */}
           <View style={[s.gridDivider, { backgroundColor: `${colors.vjAccent}18` }]} />
 
-          {/* Phantom Debt Box */}
           <View style={s.gridBox}>
             <View style={s.gridLabelRow}>
               {hasDebt ? (
@@ -174,13 +197,15 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
               ) : (
                 <ShieldCheck size={12} color="#059669" />
               )}
-              <Text style={[s.gridLabel, hasDebt ? { color: COLORS.danger } : { color: '#059669' }]}>
+              <Text
+                style={[s.gridLabel, hasDebt ? { color: COLORS.danger } : { color: '#059669' }]}
+              >
                 {hasDebt ? 'Phantom Debt' : 'Phantom Status'}
               </Text>
             </View>
             {hasDebt ? (
               <View style={s.phantomAlertPill}>
-                <Text 
+                <Text
                   testID={`${metal.toLowerCase()}-phantom-debt-value`}
                   style={s.phantomAlertText}
                 >
@@ -193,26 +218,25 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
           </View>
         </View>
 
-        {/* Bottom Hero Balance */}
-        <View 
+        <View
           style={[
-            s.balanceRow, 
-            { 
+            s.balanceRow,
+            {
               backgroundColor: isGold ? 'rgba(212, 175, 55, 0.08)' : 'rgba(156, 163, 175, 0.08)',
               borderTopColor: `${colors.vjAccent}18`,
-            }
+            },
           ]}
         >
           <View style={s.balanceLabelRow}>
             <Wallet size={16} color={accentColor} />
             <Text style={[s.balanceLabel, { color: accentColor }]}>True Ledger Balance</Text>
           </View>
-          <Text 
+          <Text
             testID={`${metal.toLowerCase()}-ledger-balance-value`}
             style={[
-              s.balanceValue, 
+              s.balanceValue,
               { color: colors.vjText },
-              balanceMg < 0 && { color: COLORS.danger }
+              balanceMg < 0 && { color: COLORS.danger },
             ]}
           >
             {formatWeight(balanceMg)}
@@ -223,7 +247,12 @@ const SummaryCard = ({ metal, totalMg, debtMg, balanceMg, ratePaise, accentColor
   );
 };
 
-export function InventoryStockSummary({ firmId, goldRatePerGramPaise, silverRatePerGramPaise, refreshTrigger }: InventoryStockSummaryProps) {
+export function InventoryStockSummary({
+  firmId,
+  goldRatePerGramPaise,
+  silverRatePerGramPaise,
+  refreshTrigger,
+}: InventoryStockSummaryProps) {
   const [summary, setSummary] = useState<StockWeightSummary>({
     goldNetWeightMg: 0,
     goldPhantomDebtMg: 0,
@@ -233,6 +262,8 @@ export function InventoryStockSummary({ firmId, goldRatePerGramPaise, silverRate
     silverBalanceMg: 0,
   });
 
+  const [extraSummary, setExtraSummary] = useState<InventoryExtraStockSummary | null>(null);
+
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const colors = getThemeColors(activeTheme);
 
@@ -241,38 +272,109 @@ export function InventoryStockSummary({ firmId, goldRatePerGramPaise, silverRate
     const fetchSummary = async () => {
       if (!firmId) return;
       try {
-        const data = await itemRepository.getStockWeightSummary(firmId);
-        if (isActive && data) setSummary(data);
+        const [serializedData, extraData] = await Promise.all([
+          itemRepository.getStockWeightSummary(firmId),
+          inventoryDrillDownService.getInventoryExtraStockSummary(firmId),
+        ]);
+        if (isActive) {
+          if (serializedData) setSummary(serializedData);
+          if (extraData) setExtraSummary(extraData);
+        }
       } catch (error) {
         console.error('[InventoryStockSummary] Failed to fetch summary:', error);
       }
     };
-    fetchSummary();
-    return () => { isActive = false; };
+    void fetchSummary();
+    return () => {
+      isActive = false;
+    };
   }, [firmId, refreshTrigger]);
+
+  const hasLooseStock =
+    (extraSummary?.looseGold.lotCount ?? 0) > 0 || (extraSummary?.looseSilver.lotCount ?? 0) > 0;
 
   return (
     <View style={s.container}>
-      <SummaryCard 
+      {/* Serialized Gold & Silver Cards (phantom-debt balance unchanged per v2.38/v2.55) */}
+      <SummaryCard
         testID="gold-stock-summary-card"
-        metal="GOLD" 
-        totalMg={summary.goldNetWeightMg} 
-        debtMg={summary.goldPhantomDebtMg} 
-        balanceMg={summary.goldBalanceMg} 
+        metal="GOLD"
+        totalMg={summary.goldNetWeightMg}
+        debtMg={summary.goldPhantomDebtMg}
+        balanceMg={summary.goldBalanceMg}
         ratePaise={goldRatePerGramPaise}
         accentColor={COLORS.goldAccent}
         colors={colors}
       />
-      <SummaryCard 
+      <SummaryCard
         testID="silver-stock-summary-card"
-        metal="SILVER" 
-        totalMg={summary.silverNetWeightMg} 
-        debtMg={summary.silverPhantomDebtMg} 
-        balanceMg={summary.silverBalanceMg} 
+        metal="SILVER"
+        totalMg={summary.silverNetWeightMg}
+        debtMg={summary.silverPhantomDebtMg}
+        balanceMg={summary.silverBalanceMg}
         ratePaise={silverRatePerGramPaise}
         accentColor={COLORS.silverAccent}
         colors={colors}
       />
+
+      {/* FIX-INVSUMMARY-LOOSE-1 (v2.38): Loose Gold / Loose Silver display-only rows */}
+      {hasLooseStock && extraSummary && (
+        <GlassCard
+          testID="loose-stock-summary-card"
+          style={[s.extraCard, { borderColor: `${colors.vjAccent}22` }]}
+        >
+          <View style={s.extraHeader}>
+            <Layers size={14} color={colors.vjAccent} />
+            <Text style={[s.extraTitle, { color: colors.vjText }]}>Loose Stock (On Hand)</Text>
+          </View>
+          {extraSummary.looseGold.lotCount > 0 && (
+            <View style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}>
+              <Text style={[s.extraRowLabel, { color: colors.vjText }]}>Loose Gold</Text>
+              <Text style={[s.extraRowValue, { color: colors.vjText }]}>
+                {extraSummary.looseGold.pieceCount} pcs ·{' '}
+                {formatWeight(extraSummary.looseGold.totalWeightMg)}
+              </Text>
+            </View>
+          )}
+          {extraSummary.looseSilver.lotCount > 0 && (
+            <View style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}>
+              <Text style={[s.extraRowLabel, { color: colors.vjText }]}>Loose Silver</Text>
+              <Text style={[s.extraRowValue, { color: colors.vjText }]}>
+                {extraSummary.looseSilver.pieceCount} pcs ·{' '}
+                {formatWeight(extraSummary.looseSilver.totalWeightMg)}
+              </Text>
+            </View>
+          )}
+        </GlassCard>
+      )}
+
+      {/* FIX-OLDMETAL-STAGES-1 (v2.55): Old Gold & Old Silver always shown; Melted & Fine shown only when lotCount > 0 */}
+      {extraSummary && (
+        <GlassCard
+          testID="old-metal-summary-card"
+          style={[s.extraCard, { borderColor: `${colors.vjAccent}22` }]}
+        >
+          <View style={s.extraHeader}>
+            <Recycle size={14} color={colors.vjAccent} />
+            <Text style={[s.extraTitle, { color: colors.vjText }]}>
+              Old &amp; Refined Metal (On Hand)
+            </Text>
+          </View>
+          {extraSummary.oldMetalByStage.map((row) => (
+            <View
+              key={`${row.metal}_${row.stage}`}
+              style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}
+            >
+              <Text style={[s.extraRowLabel, { color: colors.vjText }]}>
+                {stageLabel(row.metal, row.stage)}
+              </Text>
+              <Text style={[s.extraRowValue, { color: colors.vjText }]}>
+                Gr {formatWeight(row.grossWeightMg)} · Fn {formatWeight(row.fineWeightMg)}
+              </Text>
+            </View>
+          ))}
+        </GlassCard>
+      )}
     </View>
   );
 }
@@ -406,5 +508,40 @@ const s = StyleSheet.create({
     fontWeight: '900',
     fontFamily: 'monospace',
     letterSpacing: -0.5,
+  },
+  extraCard: {
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  extraHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  extraTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+    opacity: 0.75,
+  },
+  extraRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingTop: 8,
+    marginTop: 6,
+    borderTopWidth: 1,
+  },
+  extraRowLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  extraRowValue: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    fontFamily: 'monospace',
   },
 });

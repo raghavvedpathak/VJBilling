@@ -1,5 +1,6 @@
-// services/phase2/urdPrintService.ts — Phase 2 v2.34 Canonical Service
-// Aligned with STEP 12.12, URD-BILL-DECIMAL-SPEC & URD-AMOUNT-WORDS (v1.54)
+// services/phase2/urdPrintService.ts — Phase 2 v2.59 Canonical Service
+// Aligned with STEP 12.13, URD-BILL-DECIMAL-SPEC & URD-AMOUNT-WORDS (v1.54),
+// FIX-URD-NOTCONFIRMED-1 (v2.42), FIX-URD-BILL-FIELDS-1 + FIX-URD-CANCEL-UI-1 (v2.58).
 
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Print from 'expo-print';
@@ -10,15 +11,14 @@ import { ERR } from '@/constants/errorCodes';
 import { amountToWords, getCurrencySymbol } from '@/utils/calculations';
 import { formatWeightMg } from '@/utils/purity.constants';
 import { formatDate } from '@/utils/formatDate';
-import { 
-  renderURDTemplate1, 
-  renderURDCustomerDeclaration1, 
+import {
+  renderURDTemplate1,
+  renderURDCustomerDeclaration1,
   renderURDCustomerDeclaration2,
-  getFirmURDBillTemplateId,
   getFirmURDDeclarationTemplateId,
   URD_PRINT_FORMATS,
   type URDBillTemplateId,
-  type URDDeclarationTemplateId
+  type URDDeclarationTemplateId,
 } from '@/templates/urd';
 
 async function getBase64ImageUri(fileUri: string | null | undefined): Promise<string | null> {
@@ -52,17 +52,18 @@ function maskAadhaar(aadhaar: string): string {
 }
 
 /**
- * Generates A5 URD Purchase Bill HTML
- * Enforces firmId scoping and loads firm-specific logos, preferences, and details.
+ * Generates A5 URD Purchase Bill HTML.
+ * FIX-URD-NOTCONFIRMED-1 (v2.42) + FIX-URD-CANCEL-UI-1 (v2.58):
+ * Refuses any URD whose status !== 'CONFIRMED' (both DRAFT and CANCELLED) with ERR.URD_NOT_CONFIRMED.
  */
 export async function generateURDPurchaseBill(
   urdId: string,
   firmId: string,
-  templateId?: URDBillTemplateId
+  _templateId?: URDBillTemplateId
 ): Promise<string> {
-  const activeTemplateId = templateId || getFirmURDBillTemplateId(firmId);
   const urd = await urdPurchaseRepository.getById(urdId, firmId);
   if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+  if (urd.status !== 'CONFIRMED') throw new Error(ERR.URD_NOT_CONFIRMED);
 
   const firm = await firmRepository.getById(firmId);
   if (!firm) throw new Error(ERR.FIRM_NOT_FOUND);
@@ -90,9 +91,6 @@ export async function generateURDPurchaseBill(
   const totalRupees = (urd.totalValuePaise / 100).toFixed(2);
   const rateRupees = (urd.ratePerGramPaise / 100).toFixed(2);
   const words = amountToWords(urd.totalValuePaise);
-  if (!words || !words.trim()) {
-    throw new Error(ERR.AMOUNT_WORDS_EMPTY);
-  }
   const formattedDate = formatDate(urd.purchaseDate);
 
   let idProofHtml = '';
@@ -115,7 +113,7 @@ export async function generateURDPurchaseBill(
   const chequeAmt = urd.paymentMode === 'CHEQUE' ? totalRupees : '0.00';
   const upiAmt = urd.paymentMode === 'UPI' ? totalRupees : '0.00';
 
-  const templatePayload = {
+  return renderURDTemplate1({
     urd,
     firm,
     bisLogoUri,
@@ -139,15 +137,12 @@ export async function generateURDPurchaseBill(
     bankAmt,
     chequeAmt,
     upiAmt,
-  };
-
-  return renderURDTemplate1(templatePayload);
+  });
 }
 
 /**
- * Generates Customer Declaration / Affidavit HTML
- * Supports urdDeclaration1 (Marathi Undertaking) and urdDeclaration2 (English 2-page Affidavit)
- * Enforces firmId scoping and loads firm-specific logos and details.
+ * Generates Customer Declaration / Affidavit HTML.
+ * Rejects CANCELLED URDs with ERR.URD_NOT_CONFIRMED; permits DRAFT/CONFIRMED for pre-sign workflows.
  */
 export async function generateURDCustomerDeclaration(
   urdId: string,
@@ -157,6 +152,7 @@ export async function generateURDCustomerDeclaration(
   const activeTemplateId = templateId || getFirmURDDeclarationTemplateId(firmId);
   const urd = await urdPurchaseRepository.getById(urdId, firmId);
   if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
+  if (urd.status === 'CANCELLED') throw new Error(ERR.URD_NOT_CONFIRMED);
 
   const firm = await firmRepository.getById(firmId);
   if (!firm) throw new Error(ERR.FIRM_NOT_FOUND);
@@ -187,10 +183,14 @@ export async function generateURDCustomerDeclaration(
     idProofHtml += `<div class="cust-row"><span class="cust-label">PAN:</span><span class="cust-val">${urd.customerPAN}</span></div>`;
   }
 
-  const idProofType = urd.customerAadhaar ? 'आधार कार्ड' : (urd.customerPAN ? 'पॅन कार्ड' : 'आधार / पॅन कार्ड');
+  const idProofType = urd.customerAadhaar
+    ? 'आधार कार्ड'
+    : urd.customerPAN
+      ? 'पॅन कार्ड'
+      : 'आधार / पॅन कार्ड';
   const idProofNumber = urd.customerAadhaar
     ? maskAadhaar(urd.customerAadhaar)
-    : (urd.customerPAN || '-');
+    : urd.customerPAN || '-';
 
   if (activeTemplateId === 'urdDeclaration2') {
     return renderURDCustomerDeclaration2({
@@ -239,9 +239,6 @@ export async function generateURDCustomerDeclaration(
   });
 }
 
-/**
- * Directly prints the URD Purchase Bill in A5 Landscape format (595x420 pt).
- */
 export async function printURDPurchaseBill(
   urdId: string,
   firmId: string,
@@ -256,9 +253,6 @@ export async function printURDPurchaseBill(
   });
 }
 
-/**
- * Directly prints the Customer Declaration in A4 Portrait format (595x842 pt).
- */
 export async function printURDCustomerDeclaration(
   urdId: string,
   firmId: string,

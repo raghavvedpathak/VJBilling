@@ -1,16 +1,16 @@
-// services/phase1/leaseService.ts — Phase 1 v8.0
+// services/phase1/leaseService.ts — Phase 1 v8.1 + Phase 2 v2.59 FIX-WRITELEASE-GUARD-1
 // Concurrency guard — session-scoped writer leases.
 // v5.1 S2 Gap: Heartbeat at half-TTL to extend lease during long operations.
-// v6.5 Gap 5: LeaseType.WRITE runtime guard.
 // v7.18 / v7.20 / v7.40 FIX-V740-3 & FIX-V740-8: Repository Sync Contract & safeTransaction().
 // v7.46 FIX-V746-3 / v7.47 FIX-V747-3: Optional ttlMinutes on acquireLease() and startLeaseHeartbeat().
+// Phase 2 v2.59 FIX-WRITELEASE-GUARD-1: LeaseType.WRITE guard removed to unblock closeFY() (STEP 5.5).
 
 import * as Crypto from 'expo-crypto';
 import { eq, sql } from 'drizzle-orm';
 import { AppState, AppStateStatus } from 'react-native';
 import db, { db as dbNamed } from '@/db/client';
 import { safeTransaction } from '@/db/safeTransaction';
-import { writerLeases, LeaseType } from '@/db/schema';
+import { writerLeases } from '@/db/schema';
 import { leaseRepository } from '@/repositories/phase1/leaseRepository';
 import { useLeaseStore } from '@/store/phase1/leaseStore';
 import { getDeviceId } from '@/utils/deviceId';
@@ -60,7 +60,7 @@ export const leaseService = {
   },
 
   /**
-   * Acquires a named writer lease. Returns the leaseId.
+   * Acquires a named writer lease (including LeaseType.WRITE for Phase 2 closeFY()).
    * Atomic insertion inside safeTransaction per Phase 1 Step 8 & FIX-V740-8.
    * v7.47 FIX-V747-3: ttlMinutes support (15 min for background backup, 5 min default).
    */
@@ -69,13 +69,6 @@ export const leaseService = {
     firmId?: string,
     ttlMinutes: number = LEASE_TTL_MINUTES
   ): Promise<string> {
-    // v6.5 GAP 5 FIX: Runtime guard — LeaseType.WRITE has no Phase 1 implementation
-    if (type === LeaseType.WRITE || type === 'WRITE') {
-      throw new Error(
-        `${ERR.WRITE_LEASE_NOT_IMPLEMENTED}: LeaseType.WRITE is reserved for Phase 2. Do not acquire in Phase 1.`
-      );
-    }
-
     await this.assertNoActiveLease();
 
     const leaseId = Crypto.randomUUID();

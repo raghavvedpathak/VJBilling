@@ -654,6 +654,7 @@ describe('STEP T — TEST SUITE — Part 2 (T22–T42)', () => {
         id TEXT PRIMARY KEY NOT NULL,
         firm_id TEXT NOT NULL,
         design_id TEXT NOT NULL,
+        category_id TEXT,
         purity_percent REAL NOT NULL,
         purity_karat REAL NOT NULL,
         metal TEXT NOT NULL,
@@ -680,6 +681,7 @@ describe('STEP T — TEST SUITE — Part 2 (T22–T42)', () => {
         purchase_rate_paise INTEGER,
         wastage_percent REAL,
         sale_invoice_id TEXT,
+        credit_note_id TEXT,
         timestamp TEXT NOT NULL
       );
 

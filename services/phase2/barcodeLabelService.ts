@@ -1,29 +1,28 @@
-// services/phase2/barcodeLabelService.ts — Phase 2 v2.34 Canonical Service
-// Step 5.1 / FEAT-BARCODE-LABEL-1 (v1.66) / FIX-BARCODE-REPRINT-GUARD-1 (v1.79)
+// services/phase2/barcodeLabelService.ts — Phase 2 v2.59 Canonical Service
+// STEP 5.1 (FEAT-BARCODE-LABEL-1 v1.66) + FIX-BARCODE-REPRINT-GUARD-1 (v1.79) + FIX-FIRMREAD-1 (v2.51)
 
 import { safeTransaction } from '@/db/safeTransaction';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
 import { barcodeLabelRepository } from '@/repositories/phase2/barcodeLabelRepository';
-import { firmRepository } from '@/repositories/phase1/firmRepository';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { getDeviceId } from '@/utils/deviceId';
 import { getDisplayPurity, formatWeightMg } from '@/utils/purity.constants';
-import { formatSKUDisplay } from '@/services/phase2/skuEngine';
+import { formatSKUDisplay } from '@/utils/skuDisplay';
 import { now } from '@/utils/now';
 import * as Crypto from 'expo-crypto';
 import type { BarcodeLabel } from '@/types/phase2/phase2.types';
 import { ERR } from '@/constants/errorCodes';
 
-// --- generateBarcodeLabel (Step 5.1 / FEAT-BARCODE-LABEL-1 v1.66) ---
-// Read-only, safely async. No transaction, no lease, no audit write, no state change.
+// Read-only — no transaction, no lease, no audit write, no state change.
 export async function generateBarcodeLabel(itemId: string, firmId: string): Promise<BarcodeLabel> {
   const row = await barcodeLabelRepository.getItemWithDesignName(itemId, firmId);
   if (!row) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
 
-  const firm = await firmRepository.getById(firmId);
+  // FIX-FIRMREAD-1 (v2.51): read-only Phase 2 query replacing non-existent firmRepository.getById()
+  const firm = await barcodeLabelRepository.getFirmForLabel(firmId);
   if (!firm) throw new Error(ERR.FIRM_NOT_FOUND);
 
   return {
@@ -35,20 +34,20 @@ export async function generateBarcodeLabel(itemId: string, firmId: string): Prom
     },
     backSide: {
       firmCode: firm.firmCode,
-      barcodeValue: row.barcode,
-      skuDisplay: formatSKUDisplay(row.sku), // GAP-I6 / FEAT-BARCODE-LABEL-1 (v1.66)
+      barcodeValue: row.barcode, // raw 4-digit-padded SKU for barcode encoding
+      skuDisplay: formatSKUDisplay(row.sku), // human-readable smart display below barcode
     },
   };
 }
 
-// --- logBarcodeReprint (Step 5.1 / FEAT-BARCODE-LABEL-1 v1.66 / FIX-BARCODE-REPRINT-GUARD-1 v1.79) ---
+// Dual Guard + synchronous safeTransaction() (STEP 5.1 / FIX-BARCODE-REPRINT-GUARD-1 v1.79)
 export async function logBarcodeReprint(itemId: string, firmId: string): Promise<void> {
   await leaseService.assertNoActiveLease(); // GUARD 1
   safeModeService.assertNotInSafeMode();     // GUARD 2
 
-  const deviceId = await getDeviceId();
+  const deviceId = getDeviceId();
 
-  return safeTransaction((tx) => {
+  safeTransaction((tx) => {
     const item = itemRepository.getById(tx, firmId, itemId);
     if (!item || item.firmId !== firmId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
 

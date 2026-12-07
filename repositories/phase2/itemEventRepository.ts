@@ -1,32 +1,52 @@
-// repositories/phase2/itemEventRepository.ts — Phase 2 v2.24 Canonical Repository
+// repositories/phase2/itemEventRepository.ts — Phase 2 v2.59 Canonical Repository
+// Aligned with STEP 14, P2-3 countByKarigarId (v2.37), FIX-COUNT-SYNC-1 (v2.41),
+// FIX-ITEMEVENT-LATEST-1 getLatestByItemIdAndNewValue (v2.48).
 
 import { eq, and, or, sql, desc } from 'drizzle-orm';
 import { db } from '@/db/client';
 import { itemEvents } from '@/db/schema';
-import type { DrizzleTransaction, ItemEvent, ItemEventType, NewItemEvent } from '@/types/phase2/phase2.types';
+import type {
+  DrizzleTransaction,
+  ItemEvent,
+  ItemEventType,
+  NewItemEvent,
+} from '@/types/phase2/phase2.types';
 import * as Crypto from 'expo-crypto';
 
 export interface ItemEventRepository {
-  // --- insert (Accepts id from caller or auto-generates if omitted) ---
   insert(tx: DrizzleTransaction, data: Omit<NewItemEvent, 'id'> & { id?: string }): ItemEvent;
 
-  // --- deleteByItemId (Overloaded for (tx, itemId), (tx, firmId, itemId) and (tx, itemId, firmId)) ---
   deleteByItemId(tx: DrizzleTransaction, itemId: string): void;
   deleteByItemId(tx: DrizzleTransaction, firmId: string, itemId: string): void;
 
-  // --- findByItemId (Sync tx overload and async standalone with firm isolation) ---
   findByItemId(itemId: string): Promise<ItemEvent[]>;
   findByItemId(firmId: string, itemId: string): Promise<ItemEvent[]>;
   findByItemId(tx: DrizzleTransaction, itemId: string): ItemEvent[];
   findByItemId(tx: DrizzleTransaction, firmId: string, itemId: string): ItemEvent[];
 
-  // --- countByItemIdAndEventType (Step 10.7 / sendToKarigar loop guard) ---
+  // Synchronous inside tx (FIX-COUNT-SYNC-1 v2.41)
   countByItemIdAndEventType(tx: DrizzleTransaction, itemId: string, eventType: ItemEventType): number;
-  countByItemIdAndEventType(tx: DrizzleTransaction, firmId: string, itemId: string, eventType: ItemEventType): number;
+  countByItemIdAndEventType(
+    tx: DrizzleTransaction,
+    firmId: string,
+    itemId: string,
+    eventType: ItemEventType
+  ): number;
+
+  // Seam P2-3 (FIX-P3SEAM-COUNTS-1, v2.37): consumed by Phase 3 deleteKarigar()
+  countByKarigarId(firmId: string, karigarId: string): Promise<number>;
+
+  // FIX-ITEMEVENT-LATEST-1 (v2.48): synchronous read-only helper for RETURNED origin check
+  getLatestByItemIdAndNewValue(
+    tx: DrizzleTransaction,
+    itemId: string,
+    eventType: ItemEventType,
+    newValue: string,
+    firmId?: string
+  ): ItemEvent | null;
 }
 
 export const itemEventRepository: ItemEventRepository = {
-  // --- insert (Normalizes karigarId and nullable columns per v2.18 / v2.20) ---
   insert(tx: DrizzleTransaction, data: Omit<NewItemEvent, 'id'> & { id?: string }): ItemEvent {
     const id = data.id ?? Crypto.randomUUID();
     const row = {
@@ -41,107 +61,76 @@ export const itemEventRepository: ItemEventRepository = {
     return row as ItemEvent;
   },
 
-  // --- deleteByItemId (Step 6.7.1 deleteItem - FK safe cleanup with bidirectional safety) ---
   deleteByItemId(tx: DrizzleTransaction, second: string, third?: string): void {
     if (third === undefined) {
-      // 2-arg call: deleteByItemId(tx, itemId)
       tx.delete(itemEvents).where(eq(itemEvents.itemId, second)).run();
     } else {
-      // 3-arg call: deleteByItemId(tx, firmId, itemId) or deleteByItemId(tx, itemId, firmId)
-      const a = second;
-      const b = third;
-      tx.delete(itemEvents).where(
-        or(
-          and(eq(itemEvents.itemId, b), eq(itemEvents.firmId, a)),
-          and(eq(itemEvents.itemId, a), eq(itemEvents.firmId, b))
+      tx.delete(itemEvents)
+        .where(
+          or(
+            and(eq(itemEvents.itemId, third), eq(itemEvents.firmId, second)),
+            and(eq(itemEvents.itemId, second), eq(itemEvents.firmId, third))
+          )
         )
-      ).run();
+        .run();
     }
   },
 
-  // --- findByItemId (Sync tx overload and async standalone with firm isolation) ---
-  findByItemId(
-    first: DrizzleTransaction | string,
-    second?: string,
-    third?: string
-  ): any {
+  findByItemId(first: DrizzleTransaction | string, second?: string, third?: string): any {
     if (typeof first === 'string') {
       if (second !== undefined) {
-        // 2-arg async call: findByItemId(firmId, itemId) or findByItemId(itemId, firmId)
-        const a = first;
-        const b = second;
         return db
           .select()
           .from(itemEvents)
           .where(
             or(
-              and(eq(itemEvents.itemId, b), eq(itemEvents.firmId, a)),
-              and(eq(itemEvents.itemId, a), eq(itemEvents.firmId, b))
+              and(eq(itemEvents.itemId, second), eq(itemEvents.firmId, first)),
+              and(eq(itemEvents.itemId, first), eq(itemEvents.firmId, second))
             )
           )
           .orderBy(desc(itemEvents.timestamp));
       }
-      // 1-arg async call: findByItemId(itemId)
       return db
         .select()
         .from(itemEvents)
         .where(eq(itemEvents.itemId, first))
         .orderBy(desc(itemEvents.timestamp));
     }
+
     const tx = first as DrizzleTransaction;
     if (third !== undefined) {
-      // 3-arg sync call: findByItemId(tx, firmId, itemId) or findByItemId(tx, itemId, firmId)
-      const a = second!;
-      const b = third;
       return tx
         .select()
         .from(itemEvents)
         .where(
           or(
-            and(eq(itemEvents.itemId, b), eq(itemEvents.firmId, a)),
-            and(eq(itemEvents.itemId, a), eq(itemEvents.firmId, b))
+            and(eq(itemEvents.itemId, third), eq(itemEvents.firmId, second!)),
+            and(eq(itemEvents.itemId, second!), eq(itemEvents.firmId, third))
           )
         )
         .orderBy(desc(itemEvents.timestamp))
         .all() as ItemEvent[];
     }
-    // 2-arg sync call: findByItemId(tx, itemId)
-    const itemId = second!;
+
     return tx
       .select()
       .from(itemEvents)
-      .where(eq(itemEvents.itemId, itemId))
+      .where(eq(itemEvents.itemId, second!))
       .orderBy(desc(itemEvents.timestamp))
       .all() as ItemEvent[];
   },
 
-  // --- countByItemIdAndEventType (Step 10.7 / sendToKarigar loop guard) ---
   countByItemIdAndEventType(
     tx: DrizzleTransaction,
     second: string,
     third: string | ItemEventType,
     fourth?: ItemEventType
   ): number {
-    let itemId: string;
-    let eventType: ItemEventType;
-    let firmIdFilter: string | undefined;
+    const firmIdFilter = fourth !== undefined ? second : undefined;
+    const itemId = fourth !== undefined ? (third as string) : second;
+    const eventType = fourth !== undefined ? fourth : (third as ItemEventType);
 
-    if (fourth !== undefined) {
-      // 4-arg call: countByItemIdAndEventType(tx, firmId, itemId, eventType)
-      firmIdFilter = second;
-      itemId = third as string;
-      eventType = fourth;
-    } else {
-      // 3-arg call: countByItemIdAndEventType(tx, itemId, eventType)
-      itemId = second;
-      eventType = third as ItemEventType;
-    }
-
-    const conditions = [
-      eq(itemEvents.itemId, itemId),
-      eq(itemEvents.eventType, eventType),
-    ];
-
+    const conditions = [eq(itemEvents.itemId, itemId), eq(itemEvents.eventType, eventType)];
     if (firmIdFilter) {
       conditions.push(eq(itemEvents.firmId, firmIdFilter));
     }
@@ -153,5 +142,43 @@ export const itemEventRepository: ItemEventRepository = {
       .get();
 
     return Number(result?.count) || 0;
+  },
+
+  // Seam P2-3 (FIX-P3SEAM-COUNTS-1, v2.37) — served by idx_item_events_karigar
+  async countByKarigarId(firmId: string, karigarId: string): Promise<number> {
+    const result = await db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(itemEvents)
+      .where(and(eq(itemEvents.firmId, firmId), eq(itemEvents.karigarId, karigarId)));
+    return Number(result[0]?.count) || 0;
+  },
+
+  // FIX-ITEMEVENT-LATEST-1 (v2.48) — served by idx_item_events_item
+  // Retention invariant: RETURNED is terminal, so deleteItem() never purges a RETURNED item's events.
+  getLatestByItemIdAndNewValue(
+    tx: DrizzleTransaction,
+    itemId: string,
+    eventType: ItemEventType,
+    newValue: string,
+    firmId?: string
+  ): ItemEvent | null {
+    const conditions = [
+      eq(itemEvents.itemId, itemId),
+      eq(itemEvents.eventType, eventType),
+      eq(itemEvents.newValue, newValue),
+    ];
+    if (firmId !== undefined) {
+      conditions.push(eq(itemEvents.firmId, firmId));
+    }
+
+    const row = tx
+      .select()
+      .from(itemEvents)
+      .where(and(...conditions))
+      .orderBy(desc(itemEvents.timestamp))
+      .limit(1)
+      .get();
+
+    return (row as ItemEvent) ?? null;
   },
 };

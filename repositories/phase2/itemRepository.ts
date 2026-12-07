@@ -1,13 +1,20 @@
-// repositories/phase2/itemRepository.ts — Phase 2 v2.34 Canonical Repository
+// repositories/phase2/itemRepository.ts — Phase 2 v2.59 Canonical Repository
 // Aligned with SEARCH-1 (v1.13), RED-7 (LIMIT 20), FEAT-STOCK-SUMMARY-1 (v1.63),
-// FEAT-PHANTOM-INVENTORY-1 (v1.67), Step P2-BACKDATE-SIZE (v1.76)
+// FEAT-PHANTOM-INVENTORY-1 (v1.67), Step P2-BACKDATE-SIZE (v1.76),
+// P2-8 getByIdWithDesign (v2.37), P2-11 setSaleInvoiceId (v2.39).
 
 import { eq, and, sql, inArray, like, or, asc } from 'drizzle-orm';
 import { db } from '@/db/client';
 import { items, designs, categories } from '@/db/schema';
 import type {
-  DrizzleTransaction, Item, NewItem, UpdateableItemFields,
-  StockStatus, ItemSearchResult, StockWeightSummary
+  DrizzleTransaction,
+  Item,
+  ItemWithDesign,
+  NewItem,
+  UpdateableItemFields,
+  StockStatus,
+  ItemSearchResult,
+  StockWeightSummary,
 } from '@/types/phase2/phase2.types';
 import { now } from '@/utils/now';
 
@@ -15,8 +22,10 @@ export interface ItemRepository {
   getById(id: string): Promise<Item | null>;
   getById(firmId: string, id: string): Promise<Item | null>;
   getById(tx: DrizzleTransaction, id: string): Item | null;
-  getById(tx: DrizzleTransaction, firmId: string, id: string): Item | null;
-  getById(tx: DrizzleTransaction, id: string, firmId: string): Item | null;
+  getById(tx: DrizzleTransaction, idOrFirmId: string, firmIdOrId: string): Item | null;
+
+  // Seam P2-8 (FIX-ITEM-SALEVIEW-1, v2.37): firm-scoped read model joining designs.name as itemName
+  getByIdWithDesign(tx: DrizzleTransaction, id: string, firmId: string): ItemWithDesign | null;
 
   findBySku(firmId: string, sku: string): Promise<Item | null>;
   findBySku(tx: DrizzleTransaction, firmId: string, sku: string): Item | null;
@@ -45,6 +54,14 @@ export interface ItemRepository {
   updateStatus(tx: DrizzleTransaction, id: string, status: StockStatus): void;
   updateStatus(tx: DrizzleTransaction, firmId: string, id: string, status: StockStatus): void;
 
+  // Seam P2-11 (FIX-P2-SALELINK-1, v2.39): sole writer path for items.sale_invoice_id
+  setSaleInvoiceId(
+    tx: DrizzleTransaction,
+    firmId: string,
+    id: string,
+    saleInvoiceId: string | null
+  ): void;
+
   updateBarcodeReprintFlag(tx: DrizzleTransaction, itemId: string, required: boolean): void;
   updateBarcodeReprintFlag(tx: DrizzleTransaction, firmId: string, itemId: string, required: boolean): void;
 
@@ -59,18 +76,12 @@ export interface ItemRepository {
   delete(tx: DrizzleTransaction, firmId: string, id: string): void;
 
   getAvailableStockForDesign(designId: string, firmId: string): Promise<{ totalNetWeightMg: number; count: number }>;
-
   getStockWeightSummary(firmId: string): Promise<StockWeightSummary>;
-
   search(firmId: string, query: string): Promise<ItemSearchResult[]>;
 }
 
 export const itemRepository: ItemRepository = {
-  getById(
-    first: DrizzleTransaction | string,
-    second?: string,
-    third?: string
-  ): any {
+  getById(first: DrizzleTransaction | string, second?: string, third?: string): any {
     if (typeof first === 'string') {
       if (second !== undefined) {
         return db
@@ -92,6 +103,7 @@ export const itemRepository: ItemRepository = {
         .limit(1)
         .then((r) => r[0] || null);
     }
+
     const tx = first as DrizzleTransaction;
     if (third !== undefined) {
       const res = tx
@@ -106,54 +118,76 @@ export const itemRepository: ItemRepository = {
         .get();
       return (res as Item) || null;
     }
+
     const res = tx.select().from(items).where(eq(items.id, second!)).get();
     return (res as Item) || null;
   },
 
-  findBySku(
-    first: DrizzleTransaction | string,
-    second: string,
-    third?: string
-  ): any {
+  // Seam P2-8 (FIX-ITEM-SALEVIEW-1, v2.37)
+  getByIdWithDesign(tx: DrizzleTransaction, id: string, firmId: string): ItemWithDesign | null {
+    const row = tx
+      .select({
+        item: items,
+        itemName: designs.name,
+      })
+      .from(items)
+      .innerJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
+      .where(and(eq(items.id, id), eq(items.firmId, firmId)))
+      .limit(1)
+      .get();
+
+    if (!row) return null;
+    return { ...(row.item as Item), itemName: row.itemName };
+  },
+
+  findBySku(first: DrizzleTransaction | string, second: string, third?: string): any {
     if (typeof first === 'string') {
-      const firmId = first;
-      const sku = second;
       return db
         .select()
         .from(items)
-        .where(and(eq(items.sku, sku), eq(items.firmId, firmId)))
+        .where(and(eq(items.sku, second), eq(items.firmId, first)))
         .limit(1)
         .then((r) => r[0] || null);
     }
+
     const tx = first as DrizzleTransaction;
-    const firmId = second;
-    const sku = third!;
     const res = tx
       .select()
       .from(items)
-      .where(and(eq(items.sku, sku), eq(items.firmId, firmId)))
+      .where(and(eq(items.sku, third!), eq(items.firmId, second)))
       .get();
     return (res as Item) || null;
   },
 
   findByHUID(first: DrizzleTransaction | string, second?: string): any {
     if (typeof first === 'string') {
-      return db.select().from(items).where(eq(items.huid, first)).limit(1).then((r) => r[0] || null);
+      return db
+        .select()
+        .from(items)
+        .where(eq(items.huid, first))
+        .limit(1)
+        .then((r) => r[0] || null);
     }
+
     const tx = first as DrizzleTransaction;
-    const huid = second!;
-    const res = tx.select().from(items).where(eq(items.huid, huid)).get();
+    const res = tx.select().from(items).where(eq(items.huid, second!)).get();
     return (res as Item) || null;
   },
 
   findByStatus(first: DrizzleTransaction | string, second: string, third?: StockStatus): any {
     if (typeof first === 'string') {
-      return db.select().from(items).where(and(eq(items.firmId, first), eq(items.status, second as StockStatus)));
+      return db
+        .select()
+        .from(items)
+        .where(and(eq(items.firmId, first), eq(items.status, second as StockStatus)));
     }
+
     const tx = first as DrizzleTransaction;
-    const firmId = second;
-    const status = third!;
-    return tx.select().from(items).where(and(eq(items.firmId, firmId), eq(items.status, status))).all() as Item[];
+    return tx
+      .select()
+      .from(items)
+      .where(and(eq(items.firmId, second), eq(items.status, third!)))
+      .all() as Item[];
   },
 
   findByStatusTx(tx: DrizzleTransaction, firmId: string, status: StockStatus): Item[] {
@@ -162,22 +196,34 @@ export const itemRepository: ItemRepository = {
 
   findByCategoryId(first: DrizzleTransaction | string, second: string, third?: string): any {
     if (typeof first === 'string') {
-      return db.select().from(items).where(and(eq(items.categoryId, first), eq(items.firmId, second)));
+      return db
+        .select()
+        .from(items)
+        .where(and(eq(items.categoryId, first), eq(items.firmId, second)));
     }
+
     const tx = first as DrizzleTransaction;
-    const categoryId = second;
-    const firmId = third!;
-    return tx.select().from(items).where(and(eq(items.categoryId, categoryId), eq(items.firmId, firmId))).all() as Item[];
+    return tx
+      .select()
+      .from(items)
+      .where(and(eq(items.categoryId, second), eq(items.firmId, third!)))
+      .all() as Item[];
   },
 
   findByDesignId(first: DrizzleTransaction | string, second: string, third?: string): any {
     if (typeof first === 'string') {
-      return db.select().from(items).where(and(eq(items.designId, first), eq(items.firmId, second)));
+      return db
+        .select()
+        .from(items)
+        .where(and(eq(items.designId, first), eq(items.firmId, second)));
     }
+
     const tx = first as DrizzleTransaction;
-    const designId = second;
-    const firmId = third!;
-    return tx.select().from(items).where(and(eq(items.designId, designId), eq(items.firmId, firmId))).all() as Item[];
+    return tx
+      .select()
+      .from(items)
+      .where(and(eq(items.designId, second), eq(items.firmId, third!)))
+      .all() as Item[];
   },
 
   findByDesignIdTx(tx: DrizzleTransaction, designId: string, firmId: string): Item[] {
@@ -196,64 +242,70 @@ export const itemRepository: ItemRepository = {
 
   update(tx: DrizzleTransaction, second: string, third: string | Partial<Item>, fourth?: Partial<Item>): void {
     if (typeof third === 'object' && third !== null) {
-      const id = second;
-      const data = third as Partial<Item>;
-      tx.update(items).set(data).where(eq(items.id, id)).run();
+      tx.update(items).set(third).where(eq(items.id, second)).run();
     } else {
-      const a = second;
-      const b = third as string;
-      const data = fourth!;
-      tx.update(items).set(data).where(
-        or(
-          and(eq(items.id, a), eq(items.firmId, b)),
-          and(eq(items.id, b), eq(items.firmId, a))
-        )
-      ).run();
-    }
-  },
-
-  updateStatus(tx: DrizzleTransaction, second: string, third: string | StockStatus, fourth?: StockStatus): void {
-    if (fourth === undefined) {
-      const id = second;
-      const status = third as StockStatus;
       tx.update(items)
-        .set({ status, updatedAt: now() })
-        .where(eq(items.id, id))
-        .run();
-    } else {
-      const a = second;
-      const b = third as string;
-      const status = fourth;
-      tx.update(items)
-        .set({ status, updatedAt: now() })
+        .set(fourth!)
         .where(
           or(
-            and(eq(items.id, a), eq(items.firmId, b)),
-            and(eq(items.id, b), eq(items.firmId, a))
+            and(eq(items.id, second), eq(items.firmId, third as string)),
+            and(eq(items.id, third as string), eq(items.firmId, second))
           )
         )
         .run();
     }
   },
 
-  updateBarcodeReprintFlag(tx: DrizzleTransaction, second: string, third: string | boolean, fourth?: boolean): void {
-    if (typeof third === 'boolean') {
-      const itemId = second;
-      const flag = third;
+  updateStatus(tx: DrizzleTransaction, second: string, third: string | StockStatus, fourth?: StockStatus): void {
+    if (fourth === undefined) {
       tx.update(items)
-        .set({ barcodeReprintRequired: flag ? 1 : 0, updatedAt: now() })
-        .where(eq(items.id, itemId))
+        .set({ status: third as StockStatus, updatedAt: now() })
+        .where(eq(items.id, second))
         .run();
     } else {
-      const a = second;
-      const b = third as string;
-      const flag = fourth!;
       tx.update(items)
-        .set({ barcodeReprintRequired: flag ? 1 : 0, updatedAt: now() })
+        .set({ status: fourth, updatedAt: now() })
         .where(
           or(
-            and(eq(items.id, a), eq(items.firmId, b)),
-            and(eq(items.id, b), eq(items.firmId, a))
+            and(eq(items.id, second), eq(items.firmId, third as string)),
+            and(eq(items.id, third as string), eq(items.firmId, second))
+          )
+        )
+        .run();
+    }
+  },
+
+  // Seam P2-11 (FIX-P2-SALELINK-1, v2.39)
+  setSaleInvoiceId(
+    tx: DrizzleTransaction,
+    firmId: string,
+    id: string,
+    saleInvoiceId: string | null
+  ): void {
+    tx.update(items)
+      .set({ saleInvoiceId, updatedAt: now() })
+      .where(and(eq(items.id, id), eq(items.firmId, firmId)))
+      .run();
+  },
+
+  updateBarcodeReprintFlag(
+    tx: DrizzleTransaction,
+    second: string,
+    third: string | boolean,
+    fourth?: boolean
+  ): void {
+    if (typeof third === 'boolean') {
+      tx.update(items)
+        .set({ barcodeReprintRequired: third ? 1 : 0, updatedAt: now() })
+        .where(eq(items.id, second))
+        .run();
+    } else {
+      tx.update(items)
+        .set({ barcodeReprintRequired: fourth! ? 1 : 0, updatedAt: now() })
+        .where(
+          or(
+            and(eq(items.id, second), eq(items.firmId, third as string)),
+            and(eq(items.id, third as string), eq(items.firmId, second))
           )
         )
         .run();
@@ -285,18 +337,21 @@ export const itemRepository: ItemRepository = {
     if (third === undefined) {
       tx.delete(items).where(eq(items.id, second)).run();
     } else {
-      const a = second;
-      const b = third;
-      tx.delete(items).where(
-        or(
-          and(eq(items.id, a), eq(items.firmId, b)),
-          and(eq(items.id, b), eq(items.firmId, a))
+      tx.delete(items)
+        .where(
+          or(
+            and(eq(items.id, second), eq(items.firmId, third)),
+            and(eq(items.id, third), eq(items.firmId, second))
+          )
         )
-      ).run();
+        .run();
     }
   },
 
-  async getAvailableStockForDesign(designId: string, firmId: string): Promise<{ totalNetWeightMg: number; count: number }> {
+  async getAvailableStockForDesign(
+    designId: string,
+    firmId: string
+  ): Promise<{ totalNetWeightMg: number; count: number }> {
     const result = await db
       .select({
         totalNetWeightMg: sql<number>`SUM(${items.netWeightMg})`,
@@ -304,11 +359,7 @@ export const itemRepository: ItemRepository = {
       })
       .from(items)
       .where(
-        and(
-          eq(items.designId, designId),
-          eq(items.firmId, firmId),
-          eq(items.status, 'AVAILABLE')
-        )
+        and(eq(items.designId, designId), eq(items.firmId, firmId), eq(items.status, 'AVAILABLE'))
       );
     return {
       totalNetWeightMg: Number(result[0]?.totalNetWeightMg) || 0,
@@ -316,8 +367,7 @@ export const itemRepository: ItemRepository = {
     };
   },
 
-  // STEP 9-Lite & FEAT-PHANTOM-INVENTORY-1: Net weight of AVAILABLE stock minus unreconciled phantom debt
-  async getStockWeightSummary(firmId: string) {
+  async getStockWeightSummary(firmId: string): Promise<StockWeightSummary> {
     const rows = await db
       .select({
         metal: items.metal,
@@ -325,13 +375,15 @@ export const itemRepository: ItemRepository = {
         phantomDebtMg: sql<number>`SUM(CASE WHEN ${items.status} IN ('PHANTOM_AVAILABLE','PHANTOM_SOLD') AND ${items.phantomStockId} IS NULL THEN ${items.netWeightMg} ELSE 0 END)`,
       })
       .from(items)
-      .where(and(
-        eq(items.firmId, firmId),
-        inArray(items.status, ['AVAILABLE', 'PHANTOM_AVAILABLE', 'PHANTOM_SOLD'])
-      ))
+      .where(
+        and(
+          eq(items.firmId, firmId),
+          inArray(items.status, ['AVAILABLE', 'PHANTOM_AVAILABLE', 'PHANTOM_SOLD'])
+        )
+      )
       .groupBy(items.metal);
 
-    const summary = {
+    const summary: StockWeightSummary = {
       goldNetWeightMg: 0,
       goldPhantomDebtMg: 0,
       goldBalanceMg: 0,
@@ -359,14 +411,11 @@ export const itemRepository: ItemRepository = {
     return summary;
   },
 
-  // SEARCH-1 (v1.13) / RED-7 (LIMIT 20) / Step P2-BACKDATE-SIZE (v1.76)
-  // Supports compound search (e.g. "Ring 7") and pure numeric scans (e.g. "0001", "7")
   async search(firmId: string, query: string): Promise<ItemSearchResult[]> {
     const trimmedQuery = query.trim();
     const tokens = trimmedQuery.split(/\s+/).filter((t) => t.length > 0);
     const sizeToken = tokens.find((t) => /^\d+(\.\d+)?$/.test(t));
-    const textTokens = tokens.filter((t) => t !== sizeToken);
-    const textQuery = textTokens.join(' ');
+    const textQuery = tokens.filter((t) => t !== sizeToken).join(' ');
 
     const conditions: any[] = [
       eq(items.firmId, firmId),
@@ -374,7 +423,6 @@ export const itemRepository: ItemRepository = {
     ];
 
     if (textQuery.length > 0) {
-      // Compound search (e.g. "Ring 7" -> text "Ring" AND size 7)
       const safeText = `%${textQuery}%`;
       conditions.push(
         or(
@@ -385,13 +433,10 @@ export const itemRepository: ItemRepository = {
           like(categories.name, safeText)
         )
       );
-
       if (sizeToken) {
         conditions.push(eq(items.sizeValue, Number(sizeToken)));
       }
     } else if (sizeToken) {
-      // Pure numeric query (e.g. barcode scan "0001" or ring size "7")
-      // Simultaneously matches barcode, SKU, HUID, design name, OR exact numeric size
       const safeToken = `%${sizeToken}%`;
       conditions.push(
         or(
@@ -427,7 +472,7 @@ export const itemRepository: ItemRepository = {
       .innerJoin(categories, and(eq(items.categoryId, categories.id), eq(categories.firmId, items.firmId)))
       .where(and(...conditions))
       .orderBy(asc(designs.name), asc(items.sku))
-      .limit(20); // RED-7
+      .limit(20);
 
     return results.map((r) => ({
       ...r,

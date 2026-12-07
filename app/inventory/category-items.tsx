@@ -1,8 +1,18 @@
-// app/inventory/category-items.tsx — Phase 2 v2.34 Canonical Screen (Screen B)
-// Aligned with FEAT-DRILL-DOWN-1 (v1.65), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13), and MastersSyncStore
+// app/inventory/category-items.tsx — Phase 2 v2.59 Canonical Screen (Screen B)
+// Aligned with FEAT-DRILL-DOWN-1 (v1.65), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13),
+// FIX-DRILLDOWN-LOOSE-1 & FIX-LOWSTOCK-LOOSE-1 (v2.38), and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect, useMemo, memo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Modal, TextInput, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  Modal,
+  TextInput,
+  useWindowDimensions,
+} from 'react-native';
 import { FlashList } from '@shopify/flash-list';
 import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -13,106 +23,222 @@ import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
 import { designService } from '@/services/phase2/designService';
-import type { DesignCategoryStockResult } from '@/types/phase2/phase2.types';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
+import { UNCATEGORISED_CATEGORY_KEY } from '@/app/inventory/drill-down';
+import type { Metal } from '@/types/phase2/phase2.types';
 import { formatWeightMg as formatWeight, formatKaratBadge } from '@/utils/calculations';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { COLORS, getThemeColors } from '@/constants/theme';
-import { ChevronRight, Layers, Bell, X, AlertTriangle, Scale, Package, Tag, ShieldCheck } from 'lucide-react-native';
+import {
+  ChevronRight,
+  Layers,
+  Bell,
+  X,
+  AlertTriangle,
+  Scale,
+  Package,
+  Tag,
+  ShieldCheck,
+} from 'lucide-react-native';
 import { getJewelryCategoryIcon } from '@/utils/jewelryIcons';
 
+type CategoryVariantRow =
+  | {
+      kind: 'SERIALIZED';
+      key: string;
+      designId: string;
+      designName: string;
+      metal: Metal;
+      purityPercent: number;
+      purityKarat: number;
+      availableCount: number;
+      totalNetWeightMg: number;
+    }
+  | {
+      kind: 'LOOSE';
+      key: string;
+      lotId: string;
+      designId: string;
+      designName: string;
+      metal: Metal;
+      purityPercent: number;
+      purityKarat: number;
+      availableCount: number;
+      totalNetWeightMg: number;
+    };
+
 type DesignRowProps = {
-  item: DesignCategoryStockResult;
+  item: CategoryVariantRow;
   categoryName?: string;
   isLowStock: boolean;
   currentThreshold: number | null;
   colors: ReturnType<typeof getThemeColors>;
-  onPress: (designId: string, designName: string, purityPercent: number) => void;
-  onOpenLowStockModal: (designId: string, designName: string, purityPercent: number, currentThreshold: number | null) => void;
+  onPress: (item: CategoryVariantRow) => void;
+  onOpenLowStockModal: (
+    designId: string,
+    designName: string,
+    purityPercent: number,
+    currentThreshold: number | null
+  ) => void;
 };
 
-const DesignRow = memo(({ item, categoryName, isLowStock, currentThreshold, colors, onPress, onOpenLowStockModal }: DesignRowProps) => {
-  const metalColor = item.metal === 'GOLD' ? COLORS.bullionGold : COLORS.bullionSilver;
-  const isGold = item.metal === 'GOLD';
-  const karatBadge = formatKaratBadge(item.purityPercent, item.metal);
-  const purityLabel = isGold && karatBadge 
-    ? `${karatBadge} · ${item.purityPercent.toFixed(1)}%` 
-    : `${item.purityPercent.toFixed(1)}%`;
+const DesignRow = memo(
+  ({
+    item,
+    categoryName,
+    isLowStock,
+    currentThreshold,
+    colors,
+    onPress,
+    onOpenLowStockModal,
+  }: DesignRowProps) => {
+    const metalColor = item.metal === 'GOLD' ? COLORS.bullionGold : COLORS.bullionSilver;
+    const isGold = item.metal === 'GOLD';
+    const isLoose = item.kind === 'LOOSE';
+    const karatBadge = formatKaratBadge(item.purityPercent, item.metal);
+    const purityLabel =
+      isGold && karatBadge
+        ? `${karatBadge} · ${item.purityPercent.toFixed(1)}%`
+        : `${item.purityPercent.toFixed(1)}%`;
 
-  return (
-    <TouchableOpacity
-      testID={`design-row-${item.designId}-${item.purityPercent}`}
-      onPress={() => {
-        try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-        onPress(item.designId, item.designName, item.purityPercent);
-      }}
-      activeOpacity={0.8}
-      style={[
-        s.card,
-        {
-          borderColor: `${colors.vjAccent}22`,
-        },
-      ]}
-    >
-      <View style={[s.metalStripe, { backgroundColor: metalColor }]} />
+    return (
+      <TouchableOpacity
+        testID={
+          isLoose
+            ? `loose-lot-row-${item.lotId}`
+            : `design-row-${item.designId}-${item.purityPercent}`
+        }
+        onPress={() => {
+          try {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          } catch {}
+          onPress(item);
+        }}
+        activeOpacity={0.8}
+        style={[
+          s.card,
+          {
+            borderColor: isLoose ? 'rgba(217, 119, 6, 0.35)' : `${colors.vjAccent}22`,
+          },
+        ]}
+      >
+        <View style={[s.metalStripe, { backgroundColor: metalColor }]} />
 
-      <View style={[s.metalBadge, { backgroundColor: `${colors.vjAccent}12`, borderColor: `${colors.vjAccent}35` }]}>
-        {getJewelryCategoryIcon(categoryName, item.designName, item.metal, 32, colors.vjAccent)}
-      </View>
+        <View
+          style={[
+            s.metalBadge,
+            { backgroundColor: `${colors.vjAccent}12`, borderColor: `${colors.vjAccent}35` },
+          ]}
+        >
+          {getJewelryCategoryIcon(categoryName, item.designName, item.metal, 32, colors.vjAccent)}
+        </View>
 
-      <View style={s.cardBody}>
-        <View style={s.titleRow}>
-          <Text style={[s.designName, { color: colors.vjText }]} numberOfLines={1}>{item.designName}</Text>
-          <View style={[s.purityPill, { borderColor: `${colors.vjHeaderBg}35`, backgroundColor: `${colors.vjHeaderBg}14` }]}>
-            <Text style={[s.purityPillText, { color: colors.vjHeaderBg }]}>{purityLabel}</Text>
+        <View style={s.cardBody}>
+          <View style={s.titleRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Text style={[s.designName, { color: colors.vjText }]} numberOfLines={1}>
+                {item.designName}
+              </Text>
+              {isLoose && (
+                <View style={s.looseBadge}>
+                  <Text style={s.looseBadgeText}>LOOSE</Text>
+                </View>
+              )}
+            </View>
+            <View
+              style={[
+                s.purityPill,
+                { borderColor: `${colors.vjHeaderBg}35`, backgroundColor: `${colors.vjHeaderBg}14` },
+              ]}
+            >
+              <Text style={[s.purityPillText, { color: colors.vjHeaderBg }]}>{purityLabel}</Text>
+            </View>
+          </View>
+
+          <View style={s.metaRow}>
+            <View
+              style={[
+                s.weightBadge,
+                { backgroundColor: `${metalColor}10`, borderColor: `${metalColor}35` },
+              ]}
+            >
+              <Scale size={11} color={metalColor} />
+              <Text style={[s.weightText, { color: colors.vjText }]}>
+                {isLoose ? 'Wt: ' : 'Net: '}
+                {formatWeight(item.totalNetWeightMg)}
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              testID={`low-stock-bell-${item.designId}-${item.purityPercent}`}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                try {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                } catch {}
+                onOpenLowStockModal(
+                  item.designId,
+                  item.designName,
+                  item.purityPercent,
+                  currentThreshold
+                );
+              }}
+              activeOpacity={0.7}
+              style={[
+                s.lowStockPill,
+                { borderColor: colors.border },
+                isLowStock && s.lowStockPillActive,
+              ]}
+            >
+              <Bell
+                size={12}
+                color={
+                  isLowStock
+                    ? '#D97706'
+                    : currentThreshold !== null
+                      ? colors.vjAccent
+                      : colors.vjText
+                }
+                fill={
+                  isLowStock
+                    ? '#F59E0B'
+                    : currentThreshold !== null
+                      ? `${colors.vjAccent}33`
+                      : 'none'
+                }
+                style={{ opacity: isLowStock ? 1 : 0.6 }}
+              />
+              <Text
+                style={[
+                  s.lowStockPillText,
+                  { color: colors.vjText },
+                  isLowStock && s.lowStockPillTextActive,
+                ]}
+              >
+                {isLowStock
+                  ? 'Low Stock'
+                  : currentThreshold !== null
+                    ? `Min: ${currentThreshold}`
+                    : 'Limit'}
+              </Text>
+            </TouchableOpacity>
           </View>
         </View>
 
-        <View style={s.metaRow}>
-          <View style={[s.weightBadge, { backgroundColor: `${metalColor}10`, borderColor: `${metalColor}35` }]}>
-            <Scale size={11} color={metalColor} />
-            <Text style={[s.weightText, { color: colors.vjText }]}>Net: {formatWeight(item.totalNetWeightMg)}</Text>
-          </View>
-
-          <TouchableOpacity
-            testID={`low-stock-bell-${item.designId}-${item.purityPercent}`}
-            onPress={(e) => {
-              e?.stopPropagation?.();
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-              onOpenLowStockModal(item.designId, item.designName, item.purityPercent, currentThreshold);
-            }}
-            activeOpacity={0.7}
-            style={[
-              s.lowStockPill,
-              { borderColor: colors.border },
-              isLowStock && s.lowStockPillActive,
-            ]}
-          >
-            <Bell 
-              size={12} 
-              color={isLowStock ? '#D97706' : (currentThreshold !== null ? colors.vjAccent : colors.vjText)} 
-              fill={isLowStock ? '#F59E0B' : (currentThreshold !== null ? `${colors.vjAccent}33` : 'none')}
-              style={{ opacity: isLowStock ? 1 : 0.6 }}
-            />
-            <Text style={[
-              s.lowStockPillText,
-              { color: colors.vjText },
-              isLowStock && s.lowStockPillTextActive,
-            ]}>
-              {isLowStock ? 'Low Stock' : (currentThreshold !== null ? `Min: ${currentThreshold}` : 'Limit')}
-            </Text>
-          </TouchableOpacity>
+        <View
+          style={[s.countBadge, { backgroundColor: '#FFFFFF', borderColor: `${colors.vjAccent}30` }]}
+        >
+          <Text style={[s.countText, { color: colors.vjText }]}>{item.availableCount}</Text>
+          <Text style={[s.countLabel, { color: colors.vjText, opacity: 0.55 }]}>
+            {isLoose ? 'pcs' : 'items'}
+          </Text>
         </View>
-      </View>
 
-      <View style={[s.countBadge, { backgroundColor: '#FFFFFF', borderColor: `${colors.vjAccent}30` }]}>
-        <Text style={[s.countText, { color: colors.vjText }]}>{item.availableCount}</Text>
-        <Text style={[s.countLabel, { color: colors.vjText, opacity: 0.55 }]}>items</Text>
-      </View>
-
-      <ChevronRight size={18} color={colors.vjAccent} style={{ opacity: 0.5 }} />
-    </TouchableOpacity>
-  );
-});
+        <ChevronRight size={18} color={colors.vjAccent} style={{ opacity: 0.5 }} />
+      </TouchableOpacity>
+    );
+  }
+);
 
 export default function CategoryItemsScreen() {
   const router = useRouter();
@@ -121,15 +247,22 @@ export default function CategoryItemsScreen() {
   const isTablet = width >= 768;
   const params = useLocalSearchParams<{ categoryId: string; categoryName: string }>();
   const categoryId = Array.isArray(params.categoryId) ? params.categoryId[0] : params.categoryId;
-  const categoryName = Array.isArray(params.categoryName) ? params.categoryName[0] : params.categoryName;
+  const categoryName = Array.isArray(params.categoryName)
+    ? params.categoryName[0]
+    : params.categoryName;
 
   const { activeFirmId } = useFirmStore();
-  const [data, setData] = useState<DesignCategoryStockResult[]>([]);
+  const [data, setData] = useState<CategoryVariantRow[]>([]);
   const [lowStockVariantKeys, setLowStockVariantKeys] = useState<Set<string>>(new Set());
   const [variantThresholds, setVariantThresholds] = useState<Record<string, number | null>>({});
   const [loading, setLoading] = useState(true);
 
-  const [selectedVariant, setSelectedVariant] = useState<{ id: string; name: string; purityPercent: number; threshold: number | null } | null>(null);
+  const [selectedVariant, setSelectedVariant] = useState<{
+    id: string;
+    name: string;
+    purityPercent: number;
+    threshold: number | null;
+  } | null>(null);
   const [thresholdInput, setThresholdInput] = useState('');
   const [inputError, setInputError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -144,21 +277,56 @@ export default function CategoryItemsScreen() {
   const loadData = useCallback(async () => {
     if (!activeFirmId || !categoryId) return;
     try {
-      const [results, lowStockList] = await Promise.all([
-        inventoryDrillDownService.getDesignsByCategory(activeFirmId, categoryId),
+      const isUncategorised = categoryId === UNCATEGORISED_CATEGORY_KEY;
+      const looseLookupCategoryId = isUncategorised ? null : categoryId;
+
+      const [serializedResults, looseResults, lowStockList, thresholdRows] = await Promise.all([
+        isUncategorised
+          ? Promise.resolve([])
+          : inventoryDrillDownService.getDesignsByCategory(activeFirmId, categoryId),
+        inventoryDrillDownService.getLooseLotsByCategory(activeFirmId, looseLookupCategoryId),
         inventoryDrillDownService.getLowStockDesignPurityVariants(activeFirmId),
+        inventoryDrillDownService.getFirmThresholds(activeFirmId),
       ]);
 
-      const sorted = (results || []).sort((a, b) => {
-        const nameComp = a.designName.localeCompare(b.designName, undefined, { sensitivity: 'base', numeric: true });
+      const merged: CategoryVariantRow[] = [
+        ...(serializedResults || []).map(
+          (r): CategoryVariantRow => ({
+            kind: 'SERIALIZED',
+            key: `SER_${r.designId}_${r.purityPercent}`,
+            designId: r.designId,
+            designName: r.designName,
+            metal: r.metal,
+            purityPercent: r.purityPercent,
+            purityKarat: r.purityKarat,
+            availableCount: r.availableCount,
+            totalNetWeightMg: r.totalNetWeightMg,
+          })
+        ),
+        ...(looseResults || []).map(
+          (l): CategoryVariantRow => ({
+            kind: 'LOOSE',
+            key: `LOOSE_${l.lotId}`,
+            lotId: l.lotId,
+            designId: l.designId,
+            designName: l.designName,
+            metal: l.metal,
+            purityPercent: l.purityPercent,
+            purityKarat: l.purityKarat,
+            availableCount: l.pieceCount,
+            totalNetWeightMg: l.totalWeightMg,
+          })
+        ),
+      ].sort((a, b) => {
+        const nameComp = a.designName.localeCompare(b.designName, undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
         if (nameComp !== 0) return nameComp;
         return (b.purityPercent || 0) - (a.purityPercent || 0);
       });
 
-      setData(sorted);
-
-      // Fetch all configured thresholds for this firm so healthy items display their threshold
-      const thresholdRows = await inventoryDrillDownService.getFirmThresholds(activeFirmId);
+      setData(merged);
 
       const threshMap: Record<string, number | null> = {};
       thresholdRows.forEach((r) => {
@@ -180,27 +348,57 @@ export default function CategoryItemsScreen() {
   }, [activeFirmId, categoryId]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData, designVersion, categoryVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
+      void loadData();
     }, [loadData])
   );
 
-  const handleDesignPress = useCallback((designId: string, designName: string, purityPercent: number) => {
-    router.push({
-      pathname: '/inventory/design-items',
-      params: { designId, designName, purityPercent: String(purityPercent) },
-    });
-  }, [router]);
+  // FIX-DRILLDOWN-LOOSE-1 (v2.38): Serialized rows -> Screen C; Loose rows -> Screen E
+  const handleRowPress = useCallback(
+    (row: CategoryVariantRow) => {
+      if (row.kind === 'LOOSE') {
+        router.push({
+          pathname: '/inventory/loose-lot-detail',
+          params: { lotId: row.lotId },
+        });
+        return;
+      }
+      router.push({
+        pathname: '/inventory/design-items',
+        params: {
+          designId: row.designId,
+          designName: row.designName,
+          purityPercent: String(row.purityPercent),
+        },
+      });
+    },
+    [router]
+  );
 
-  const handleOpenLowStockModal = useCallback((designId: string, designName: string, purityPercent: number, currentThreshold: number | null) => {
-    setSelectedVariant({ id: designId, name: designName, purityPercent, threshold: currentThreshold });
-    setThresholdInput(currentThreshold !== null && currentThreshold !== undefined ? String(currentThreshold) : '');
-    setInputError(null);
-  }, []);
+  const handleOpenLowStockModal = useCallback(
+    (
+      designId: string,
+      designName: string,
+      purityPercent: number,
+      currentThreshold: number | null
+    ) => {
+      setSelectedVariant({
+        id: designId,
+        name: designName,
+        purityPercent,
+        threshold: currentThreshold,
+      });
+      setThresholdInput(
+        currentThreshold !== null && currentThreshold !== undefined ? String(currentThreshold) : ''
+      );
+      setInputError(null);
+    },
+    []
+  );
 
   const handleClearThreshold = async () => {
     if (!selectedVariant || !activeFirmId) return;
@@ -209,15 +407,15 @@ export default function CategoryItemsScreen() {
     setInputError(null);
     try {
       await designService.updateDesignPurityLowStockThreshold(
-        selectedVariant.id, 
-        activeFirmId, 
-        selectedVariant.purityPercent, 
+        selectedVariant.id,
+        activeFirmId,
+        selectedVariant.purityPercent,
         null
       );
       setSelectedVariant(null);
       await loadData();
-    } catch (e: any) {
-      setInputError(e.message || 'Failed to clear threshold');
+    } catch (e: unknown) {
+      setInputError(getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
@@ -242,15 +440,15 @@ export default function CategoryItemsScreen() {
     setInputError(null);
     try {
       await designService.updateDesignPurityLowStockThreshold(
-        selectedVariant.id, 
-        activeFirmId, 
-        selectedVariant.purityPercent, 
+        selectedVariant.id,
+        activeFirmId,
+        selectedVariant.purityPercent,
         num
       );
       setSelectedVariant(null);
       await loadData();
-    } catch (e: any) {
-      setInputError(e.message || 'Failed to update threshold');
+    } catch (e: unknown) {
+      setInputError(getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
@@ -260,7 +458,8 @@ export default function CategoryItemsScreen() {
   const totalWeightMg = data.reduce((sum, i) => sum + i.totalNetWeightMg, 0);
 
   const categoryLowCount = useMemo(() => {
-    return data.filter((item) => lowStockVariantKeys.has(`${item.designId}_${item.purityPercent}`)).length;
+    return data.filter((item) => lowStockVariantKeys.has(`${item.designId}_${item.purityPercent}`))
+      .length;
   }, [data, lowStockVariantKeys]);
 
   const headerCategoryCard = (
@@ -290,19 +489,35 @@ export default function CategoryItemsScreen() {
             <Text style={s.headerScaleLabel}>CATEGORY PHYSICAL NET WEIGHT</Text>
             <View style={s.heroScaleValueRow}>
               <Scale size={20} color={COLORS.bullionGold} style={{ marginRight: 6 }} />
-              <Text style={s.headerScaleDigits}>
-                {formatWeight(totalWeightMg)}
-              </Text>
+              <Text style={s.headerScaleDigits}>{formatWeight(totalWeightMg)}</Text>
             </View>
           </View>
 
           {categoryLowCount > 0 ? (
-            <View style={[s.statusCapsule, { backgroundColor: 'rgba(245, 158, 11, 0.20)', borderColor: 'rgba(245, 158, 11, 0.45)' }]}>
+            <View
+              style={[
+                s.statusCapsule,
+                {
+                  backgroundColor: 'rgba(245, 158, 11, 0.20)',
+                  borderColor: 'rgba(245, 158, 11, 0.45)',
+                },
+              ]}
+            >
               <AlertTriangle size={12} color="#FBBF24" />
-              <Text style={[s.statusCapsuleText, { color: '#FDE68A' }]}>{categoryLowCount} Low Stock</Text>
+              <Text style={[s.statusCapsuleText, { color: '#FDE68A' }]}>
+                {categoryLowCount} Low Stock
+              </Text>
             </View>
           ) : (
-            <View style={[s.statusCapsule, { backgroundColor: 'rgba(22, 163, 74, 0.18)', borderColor: 'rgba(74, 222, 128, 0.35)' }]}>
+            <View
+              style={[
+                s.statusCapsule,
+                {
+                  backgroundColor: 'rgba(22, 163, 74, 0.18)',
+                  borderColor: 'rgba(74, 222, 128, 0.35)',
+                },
+              ]}
+            >
               <ShieldCheck size={12} color="#4ADE80" />
               <Text style={[s.statusCapsuleText, { color: '#BBF7D0' }]}>Stock Optimal</Text>
             </View>
@@ -313,8 +528,14 @@ export default function CategoryItemsScreen() {
   );
 
   return (
-    <TwoToneWrapper title={categoryName || 'Category Items'} showBack headerContent={headerCategoryCard}>
-      <View style={[s.listContainer, isTablet && { maxWidth: 780, width: '100%', alignSelf: 'center' }]}>
+    <TwoToneWrapper
+      title={categoryName || 'Category Items'}
+      showBack
+      headerContent={headerCategoryCard}
+    >
+      <View
+        style={[s.listContainer, isTablet && { maxWidth: 780, width: '100%', alignSelf: 'center' }]}
+      >
         {loading ? (
           <View style={s.loadingContainer}>
             <ActivityIndicator size="large" color={colors.vjAccent} />
@@ -323,34 +544,36 @@ export default function CategoryItemsScreen() {
         ) : (
           <FlashList
             data={data}
-            keyExtractor={(item) => `${item.designId}_${item.purityPercent}`}
+            keyExtractor={(item) => item.key}
             renderItem={({ item }) => {
               const variantKey = `${item.designId}_${item.purityPercent}`;
               return (
-                <DesignRow 
-                  item={item} 
+                <DesignRow
+                  item={item}
                   categoryName={categoryName}
                   isLowStock={lowStockVariantKeys.has(variantKey)}
                   currentThreshold={variantThresholds[variantKey] ?? null}
                   colors={colors}
-                  onPress={handleDesignPress} 
+                  onPress={handleRowPress}
                   onOpenLowStockModal={handleOpenLowStockModal}
                 />
               );
             }}
             // @ts-ignore: estimatedItemSize required by FlashList
             estimatedItemSize={88}
-            contentContainerStyle={{ 
+            contentContainerStyle={{
               paddingHorizontal: 16,
               paddingTop: 16,
-              paddingBottom: Math.max(insets.bottom + 60, 90) 
+              paddingBottom: Math.max(insets.bottom + 60, 90),
             }}
             showsVerticalScrollIndicator={false}
             ListEmptyComponent={
               <View style={s.emptyContainer}>
                 <Layers size={48} color={colors.vjAccent} style={{ opacity: 0.3 }} />
-                <Text style={[s.emptyTitle, { color: colors.vjText }]}>No Designs Found</Text>
-                <Text style={[s.emptySubtitle, { color: colors.vjText, opacity: 0.5 }]}>This category has no available stock</Text>
+                <Text style={[s.emptyTitle, { color: colors.vjText }]}>No Stock Found</Text>
+                <Text style={[s.emptySubtitle, { color: colors.vjText, opacity: 0.5 }]}>
+                  This category has no available serialized items or active loose lots
+                </Text>
               </View>
             }
           />
@@ -358,13 +581,13 @@ export default function CategoryItemsScreen() {
       </View>
 
       <Modal visible={!!selectedVariant} transparent animationType="fade">
-        <TouchableOpacity 
-          style={s.modalOverlay} 
-          activeOpacity={1} 
+        <TouchableOpacity
+          style={s.modalOverlay}
+          activeOpacity={1}
           onPress={() => setSelectedVariant(null)}
         >
-          <TouchableOpacity 
-            activeOpacity={1} 
+          <TouchableOpacity
+            activeOpacity={1}
             style={[s.modalCard, { backgroundColor: colors.vjBg, borderColor: colors.border }]}
           >
             <View style={s.modalHeader}>
@@ -372,25 +595,39 @@ export default function CategoryItemsScreen() {
                 <Bell size={20} color={colors.vjAccent} />
                 <Text style={[s.modalTitle, { color: colors.vjText }]}>Set Low Stock Alert</Text>
               </View>
-              <TouchableOpacity onPress={() => setSelectedVariant(null)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <TouchableOpacity
+                onPress={() => setSelectedVariant(null)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
                 <X size={20} color={colors.vjText} style={{ opacity: 0.5 }} />
               </TouchableOpacity>
             </View>
 
             <Text style={[s.modalSubtitle, { color: colors.vjText, opacity: 0.7 }]}>
-              Variant: <Text style={{ fontWeight: '700', color: colors.vjText }}>{selectedVariant?.name} ({selectedVariant?.purityPercent}%)</Text>
+              Variant:{' '}
+              <Text style={{ fontWeight: '700', color: colors.vjText }}>
+                {selectedVariant?.name} ({selectedVariant?.purityPercent}%)
+              </Text>
             </Text>
 
-            <Text style={[s.label, { color: colors.vjText, opacity: 0.7 }]}>Alert Threshold (Available Count)</Text>
+            <Text style={[s.label, { color: colors.vjText, opacity: 0.7 }]}>
+              Alert Threshold (Available Count)
+            </Text>
             <TextInput
-              style={[s.input, { color: colors.vjText, borderColor: colors.border }, !!inputError && s.inputErrorBorder]}
+              style={[
+                s.input,
+                { color: colors.vjText, borderColor: colors.border },
+                !!inputError && s.inputErrorBorder,
+              ]}
               value={thresholdInput}
               onChangeText={(text) => {
                 setThresholdInput(text);
                 setInputError(null);
               }}
               placeholder="e.g. 5 (Leave blank for no alert)"
-              placeholderTextColor={isDark ? 'rgba(255, 255, 255, 0.35)' : 'rgba(92, 22, 35, 0.35)'}
+              placeholderTextColor={
+                isDark ? 'rgba(255, 255, 255, 0.35)' : 'rgba(92, 22, 35, 0.35)'
+              }
               keyboardType="number-pad"
               autoFocus
             />
@@ -404,8 +641,8 @@ export default function CategoryItemsScreen() {
 
             <View style={s.modalActionRow}>
               {selectedVariant?.threshold !== null && selectedVariant?.threshold !== undefined && (
-                <TouchableOpacity 
-                  style={s.clearBtn} 
+                <TouchableOpacity
+                  style={s.clearBtn}
                   onPress={handleClearThreshold}
                   disabled={isSubmitting}
                 >
@@ -413,8 +650,8 @@ export default function CategoryItemsScreen() {
                 </TouchableOpacity>
               )}
               <View style={{ flex: 1 }}>
-                <GlassButton 
-                  title={isSubmitting ? 'Saving...' : 'Save'} 
+                <GlassButton
+                  title={isSubmitting ? 'Saving...' : 'Save'}
                   onPress={handleSaveThreshold}
                   disabled={isSubmitting}
                 />
@@ -430,7 +667,6 @@ export default function CategoryItemsScreen() {
 const s = StyleSheet.create({
   listContainer: { flex: 1 },
 
-  // HEADER CATEGORY CARD STYLES (DARK GLASS STYLE)
   headerCategoryCard: {
     backgroundColor: 'rgba(255, 255, 255, 0.09)',
     borderRadius: 18,
@@ -533,7 +769,6 @@ const s = StyleSheet.create({
     letterSpacing: 0.3,
   },
 
-  // DESIGN ROW CARD STYLES
   card: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -579,6 +814,20 @@ const s = StyleSheet.create({
     fontWeight: '800',
     fontSize: 15.5,
     flexShrink: 1,
+  },
+  looseBadge: {
+    backgroundColor: 'rgba(217, 119, 6, 0.14)',
+    borderColor: 'rgba(217, 119, 6, 0.35)',
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+  },
+  looseBadgeText: {
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.6,
+    color: '#B45309',
   },
   purityPill: {
     paddingHorizontal: 7,
@@ -677,6 +926,8 @@ const s = StyleSheet.create({
   },
   emptySubtitle: {
     fontSize: 13,
+    textAlign: 'center',
+    paddingHorizontal: 24,
   },
   modalOverlay: {
     flex: 1,

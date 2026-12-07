@@ -12,7 +12,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Search, PackageSearch, Ghost, Hash, Sparkles, Coins, ScanLine, X, ShieldCheck } from 'lucide-react-native';
 import { inventorySearchService } from '@/services/phase2/inventorySearchService';
 import { formatWeightMg as formatWeight, formatKaratBadge } from '@/utils/purity.constants';
-import { formatSKUDisplay } from '@/services/phase2/skuEngine';
+import { formatSKUDisplay } from '@/utils/skuDisplay';
 import type { ItemSearchResult } from '@/types/phase2/phase2.types';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';

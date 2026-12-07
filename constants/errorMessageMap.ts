@@ -1,10 +1,130 @@
-// constants/errorMessageMap.ts — Phase 3 Canonical UI Error Message Registry
-// Strictly implements STEP E Registry & UI Obligation (v5.26 / v5.47)
+// constants/errorMessageMap.ts — Phase 1–4 Canonical UI Error Message Registry
+// Strictly implements Phase 2 v2.59 STEP EC & Phase 3 STEP E UI Obligation:
 // "The raw error code string must never be displayed to the shop owner."
 
-import { ERR, ErrorCode } from './errorCodes';
+import { ERR } from './errorCodes';
 
 export const ERROR_MESSAGES: Record<string, string> = {
+  // --- Phase 1 Core Guards ---
+  [ERR.LEASE_HELD]: 'Another write operation is currently in progress. Please wait a moment and try again.',
+  [ERR.SAFE_MODE_ACTIVE]: 'The app is in Safe Mode to protect your data. Resolve integrity issues in Verify Data before making changes.',
+  [ERR.FIRM_NOT_FOUND]: 'Firm not found. Please restart the app and try again.',
+  [ERR.ENTRY_DATE_IN_CLOSED_FY]: 'This date belongs to a closed financial year. You cannot add or modify entries in a closed FY.',
+  [ERR.INVALID_TEXT_CONTENT]: 'Text contains invalid characters or unsafe content. Please check and try again.',
+  [ERR.PIN_DATA_CORRUPTED]: 'Security PIN data is corrupted. Please reset your PIN in Settings.',
+
+  // --- Phase 2 v2.59 Inventory Truth Layer ---
+  [ERR.FIRM_ID_REQUIRED]: 'Active firm is required to complete this action.',
+  [ERR.FIRM_ID_AND_CATEGORY_ID_REQUIRED]: 'Both firm and category must be specified.',
+  [ERR.FIRM_ID_AND_DESIGN_ID_REQUIRED]: 'Both firm and design must be specified.',
+  [ERR.FIRM_ID_AND_ITEM_ID_REQUIRED]: 'Both firm and stock item must be specified.',
+
+  // Category
+  [ERR.CATEGORY_NOT_FOUND_OR_WRONG_FIRM]: 'Category not found for the active firm.',
+  [ERR.CATEGORY_HAS_ACTIVE_ITEMS]: 'Cannot delete this category while active stock items are linked to it.',
+  [ERR.CATEGORY_NAME_DUPLICATE]: 'A category with this name already exists for your firm.',
+  [ERR.CATEGORY_CODE_GENERATION_FAILED]: 'Unable to generate a unique category code. Please try again.',
+
+  // Design
+  [ERR.DESIGN_NOT_FOUND_OR_WRONG_FIRM]: 'Design not found for the active firm.',
+  [ERR.DESIGN_HAS_ACTIVE_ITEMS]: 'Cannot delete this design while active stock items or loose lots exist.',
+  [ERR.DESIGN_NAME_INVALID]: 'Design name must be 1 or 2 words containing letters only.',
+  [ERR.DESIGN_NAME_TAKEN]: 'A design with this name and metal already exists for your firm.',
+  [ERR.DESIGN_CODE_GENERATION_FAILED]: 'Unable to generate a unique design code. Please try again.',
+  [ERR.DESIGN_PURITY_LOW_STOCK_THRESHOLD_INVALID]: 'Low stock threshold must be a whole number (0 or greater).',
+
+  // Stone / Gemstone
+  [ERR.STONE_NOT_FOUND_OR_WRONG_FIRM]: 'Stone master not found for the active firm.',
+  [ERR.GEMSTONE_WEIGHT_INVALID]: 'Gemstone carat weight must be greater than zero.',
+  [ERR.GEMSTONE_QUANTITY_INVALID]: 'Gemstone quantity must be greater than zero.',
+  [ERR.GEMSTONE_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Gemstone lot not found for the active firm.',
+  [ERR.INVALID_GEMSTONE_TRANSITION]: 'This gemstone lot status change is not permitted.',
+
+  // HSN / SKU
+  [ERR.ITEM_HSN_MISSING]: 'A valid Chapter 71 HSN code is required.',
+  [ERR.SKU_GENERATION_FAILED]: 'Unable to generate a unique SKU. Please check sequence counters and try again.',
+
+  // Item core
+  [ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM]: 'Stock item not found for the active firm.',
+  [ERR.ITEM_GROSS_WEIGHT_INVALID]: 'Gross weight must be greater than zero.',
+  [ERR.ITEM_PURITY_PERCENT_INVALID]: 'Purity percentage must be greater than 0 and at most 100.',
+  [ERR.ITEM_NET_WEIGHT_INVALID]: 'Net weight must be greater than zero (stone + beads weight cannot exceed gross weight).',
+  [ERR.ITEM_NOT_AVAILABLE]: 'This stock item is not available in stock.',
+  [ERR.ITEM_ALREADY_SOLD]: 'This stock item has already been sold in another bill.',
+  [ERR.ITEM_NOT_DRAFT]: 'This action is allowed only while the item is in DRAFT status.',
+  [ERR.ITEM_DELETE_LOCKED_TERMINAL_STATUS]: 'Sold, melted, or returned items cannot be deleted.',
+  [ERR.ITEM_ACTION_REASON_REQUIRED]: 'Please enter a reason to record this action in the audit log.',
+  [ERR.INVALID_TRANSITION]: 'This stock status change is not permitted.',
+  [ERR.INVALID_KARAT]: 'Invalid gold karat value specified.',
+  [ERR.WEIGHT_EDIT_AFTER_DRAFT_FORBIDDEN]: 'Item cannot be edited once sold, melted, or returned.',
+  [ERR.ITEM_EDIT_LOCKED_TERMINAL_STATUS]: 'Item cannot be edited once sold, melted, or returned.',
+  [ERR.ITEM_SIZE_PAIRING_INVALID]: 'Size value and size unit must both be entered or both left blank.',
+  [ERR.BULK_ITEM_MAX_EXCEEDED]: 'You can add at most 50 items in a single bulk batch.',
+  [ERR.ITEM_DESIGN_IS_LOOSE_STOCK]: 'This design is configured as Loose Stock. Add it from the Loose Stock screen instead.',
+  [ERR.KARIGAR_LOOP_LIMIT_EXCEEDED]: 'Maximum issue-return cycle count reached (3 times).',
+
+  // HUID
+  [ERR.HUID_INVALID]: 'HUID must be exactly 6 uppercase alphanumeric characters (BIS format).',
+  [ERR.HUID_ALREADY_EXISTS]: 'This HUID already exists — check and re-enter.',
+  [ERR.HUID_ALREADY_SET]: 'HUID is already assigned to this item. Use Correct HUID to update it.',
+  [ERR.HUID_NOT_SET]: 'No HUID is set on this item yet. Use Add HUID first.',
+
+  // Phantom inventory
+  [ERR.PHANTOM_ITEM_NOT_FOUND]: 'Phantom item not found. Please check the entry and try again.',
+  [ERR.PHANTOM_NOT_YET_SOLD]: 'This phantom item has not been billed yet. Bill it first, then reconcile.',
+  [ERR.PHANTOM_ALREADY_RECONCILED]: 'This phantom item has already been reconciled with a real stock entry.',
+  [ERR.REAL_ITEM_NOT_FOUND]: 'Stock item not found. Please check the entry and try again.',
+  [ERR.REAL_ITEM_NOT_AVAILABLE_FOR_RECONCILE]: 'The selected stock item is not available for reconciliation. It may have already been sold.',
+  [ERR.REAL_ITEM_ALREADY_USED_FOR_RECONCILE]: 'This stock item is already linked to another phantom entry. Choose a different item.',
+  [ERR.RECONCILE_DESIGN_MISMATCH]: 'The selected item has a different design than the phantom entry. Please select a matching item.',
+  [ERR.RECONCILE_WEIGHT_MISMATCH]: "The selected item's weight does not match the phantom entry. Please select a matching item.",
+  [ERR.RECONCILE_PURITY_MISMATCH]: "The selected item's purity does not match the phantom entry. Please select a matching item.",
+  // Verify issue codes (not ERR keys — STEP EC v2.59)
+  FY_CLOSE_BLOCKED_PHANTOM_ITEMS: 'You have unreconciled phantom items. Please reconcile all phantom inventory before closing the financial year.',
+  STALE_PHANTOM_ITEMS: 'You have phantom items that have not been reconciled for over 30 days. Please review and reconcile them promptly.',
+  SEQUENCE_COUNTER_BEHIND: 'One or more sequence counters are behind the highest issued number. Run counter repair before issuing new numbers.',
+
+  // FY Close & Sequence Admin
+  [ERR.FY_OWNERSHIP_MISMATCH]: 'Financial year was not found or does not belong to this firm.',
+  [ERR.FY_NOT_ACTIVE]: 'This financial year is already closed and cannot be modified.',
+  [ERR.FY_CLOSE_BLOCKED_DRAFT_ITEMS]: 'Draft stock items still exist. Publish or delete them before closing the financial year.',
+  [ERR.FY_CLOSE_BLOCKED_DRAFT_URDS]: 'Draft URD purchases still exist in this financial year. Confirm or cancel them before closing.',
+  [ERR.FY_CLOSE_BLOCKED_CRITICAL_VERIFY]: 'Critical data verification issues must be resolved before closing the financial year.',
+  [ERR.ENTRY_DATE_IN_FUTURE]: 'Entry date cannot be in the future.',
+  [ERR.SEQUENCE_COUNTER_NOT_FOUND_OR_WRONG_FIRM]: 'Sequence counter not found for the active firm.',
+  [ERR.SEQUENCE_COUNTER_NO_REPAIR_NEEDED]: 'This sequence counter is already up to date and needs no repair.',
+
+  // Old Metal / URD
+  [ERR.OLD_METAL_PURITY_PERCENT_INVALID]: 'Old metal purity percentage must be greater than 0 and at most 100.',
+  [ERR.OLD_METAL_GROSS_WEIGHT_INVALID]: 'Old metal gross weight must be greater than zero.',
+  [ERR.OLD_METAL_TYPE_INVALID]: 'Old metal type must be GOLD or SILVER.',
+  [ERR.OLD_METAL_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Old metal lot not found for the active firm.',
+  [ERR.OLD_METAL_LINK_CONFLICT]: 'An old metal lot cannot link to both a sale invoice and a URD purchase.',
+  [ERR.INVALID_LOT_TRANSITION]: 'This old metal lot status change is not permitted.',
+  [ERR.ISSUED_TO_KARIGAR_REQUIRES_MELT_OUTPUT]: 'Only melted or refined fine-stage lots can be issued to a karigar.',
+  [ERR.URD_NOT_FOUND_OR_WRONG_FIRM]: 'URD purchase not found for the active firm.',
+  [ERR.URD_ALREADY_CONFIRMED]: 'This URD purchase is already confirmed.',
+  [ERR.URD_NOT_CONFIRMED]: 'Only confirmed URD purchases can be printed.',
+  [ERR.URD_CUSTOMER_NAME_REQUIRED]: 'Customer name is required for a URD purchase.',
+  [ERR.URD_GROSS_WEIGHT_INVALID]: 'URD gross weight must be greater than zero.',
+  [ERR.URD_PURITY_PERCENT_INVALID]: 'URD purity percentage must be greater than 0 and at most 100.',
+  [ERR.URD_RATE_INVALID]: 'URD rate per gram must be greater than zero.',
+  [ERR.URD_BANK_ACCOUNT_REQUIRED]: 'Please select a bank account for Bank/UPI payment mode.',
+  [ERR.URD_BANK_ACCOUNT_MUST_BE_NULL_FOR_CASH]: 'Bank account must not be selected for Cash payments.',
+  [ERR.URD_AMOUNT_EXCEEDS_MAX]: 'URD total amount exceeds the maximum printable limit.',
+  [ERR.URD_ALREADY_CANCELLED]: 'This URD purchase has already been cancelled.',
+  [ERR.URD_NOT_CANCELLABLE]: 'This URD purchase cannot be cancelled because its metal lot has already been sent to melt, refinery, or settled.',
+  [ERR.URD_CANCEL_VIA_PHASE3]: 'Confirmed URD purchases must be reversed from Billing so the payment is reversed together.',
+  [ERR.URD_CANCEL_REASON_REQUIRED]: 'Please enter a cancellation reason (1 to 200 characters).',
+
+  // Loose Stock
+  [ERR.LOOSE_STOCK_DESIGN_TYPE_MISMATCH]: 'Design must have stock type LOOSE to be entered as loose stock.',
+  [ERR.LOOSE_STOCK_QUANTITY_INVALID]: 'Piece count must be greater than zero.',
+  [ERR.LOOSE_STOCK_WEIGHT_INVALID]: 'Weight is invalid — weight must be positive, and selling the final piece must sell the entire remaining weight.',
+  [ERR.LOOSE_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Loose stock lot not found or is depleted.',
+  [ERR.LOOSE_LOT_INSUFFICIENT_QUANTITY]: 'Quantity sold exceeds available pieces in this loose stock lot.',
+  [ERR.LOOSE_LOT_INSUFFICIENT_WEIGHT]: 'Weight sold exceeds available weight in this loose stock lot.',
+
   // --- Phase 3 Step E Canonical User-Facing Error Messages ---
   [ERR.KARIGAR_NOT_FOUND]: 'Karigar not found. Please check the karigar details and try again.',
   [ERR.SETTLEMENT_WEIGHT_INVALID]: 'Settlement fine weight must be greater than zero.',
@@ -13,8 +133,6 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.SETTLEMENT_EXCEEDS_METAL_BALANCE]: 'Cannot settle more metal than is outstanding for this karigar.',
   [ERR.DUPLICATE_INVOICE_NUMBER]: 'This invoice number already exists. Please choose a different number or let the system generate one.',
   [ERR.INVOICE_NOT_DRAFT]: 'Only draft invoices can be modified or discarded.',
-  [ERR.ITEM_NOT_AVAILABLE]: 'This stock item is not available in stock.',
-  [ERR.ITEM_ALREADY_SOLD]: 'This stock item has already been sold in another bill.',
   [ERR.CREDIT_NOTE_NOT_VALID]: 'This credit note is invalid or does not link to the selected bill.',
   [ERR.ITEM_NOT_SOLD]: 'This item cannot be returned because it has not been marked as sold.',
   [ERR.ITEM_NOT_RETURNED]: 'This item has not been marked as returned.',
@@ -25,21 +143,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.SUPPLIER_SEARCH_QUERY_TOO_SHORT]: 'Please enter at least 2 characters to search suppliers.',
   [ERR.RATE_NOT_CONFIGURED]: "Today's gold/silver rates have not been entered. Please configure rates before billing.",
   [ERR.RATE_ENGINE_INVALID_INPUT]: 'All rate inputs must be positive integers in rupees.',
-  [ERR.URD_BANK_ACCOUNT_REQUIRED]: 'Please select a bank account for Bank/UPI payment mode.',
-  [ERR.OLD_METAL_TYPE_INVALID]: 'Old metal type must be GOLD or SILVER.',
-  [ERR.PHANTOM_ITEM_ALREADY_SOLD]: 'This item was already billed in another session. Please refresh and try again.',
-  [ERR.PHANTOM_NOT_YET_SOLD]: 'This phantom item has not been billed yet. Bill it first, then reconcile.',
-  [ERR.PHANTOM_ALREADY_RECONCILED]: 'This phantom item has already been reconciled with a real stock entry.',
-  [ERR.REAL_ITEM_NOT_AVAILABLE_FOR_RECONCILE]: 'The selected stock item is not available for reconciliation. It may have already been sold.',
-  [ERR.REAL_ITEM_ALREADY_USED_FOR_RECONCILE]: 'This stock item is already linked to another phantom entry. Choose a different item.',
-  [ERR.RECONCILE_DESIGN_MISMATCH]: 'The selected item has a different design than the phantom entry. Please select a matching item.',
-  [ERR.RECONCILE_WEIGHT_MISMATCH]: "The selected item's weight does not match the phantom entry. Please select a matching item.",
-  [ERR.RECONCILE_PURITY_MISMATCH]: "The selected item's purity does not match the phantom entry. Please select a matching item.",
-  [ERR.FY_CLOSE_BLOCKED_PHANTOM_ITEMS]: 'You have unreconciled phantom items. Please reconcile all phantom inventory before closing the financial year.',
-  [ERR.STALE_PHANTOM_ITEMS]: 'You have phantom items that have not been reconciled for over 30 days. Please review and reconcile them promptly.',
-  [ERR.PHANTOM_ITEM_NOT_FOUND]: 'Phantom item not found. Please check the entry and try again.',
-  [ERR.REAL_ITEM_NOT_FOUND]: 'Stock item not found. Please check the entry and try again.',
-  [ERR.ENTRY_DATE_IN_CLOSED_FY]: 'This date belongs to a closed financial year. You cannot add entries to a closed FY. Use a reversal entry to correct prior-period transactions.',
+  PHANTOM_ITEM_ALREADY_SOLD: 'This item was already billed in another session. Please refresh and try again.',
   [ERR.PAYMENT_INVOICE_MISMATCH]: 'This payment cannot be linked to the selected bill. The bill does not belong to this party.',
   [ERR.BANK_ACCOUNT_MUST_BE_NULL_FOR_CASH]: 'Bank account must not be provided for Cash payments.',
   [ERR.INVALID_PAYMENT_AMOUNT]: 'Payment amount must be greater than zero.',
@@ -51,19 +155,12 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.ESTIMATE_NOT_FOUND]: 'Estimate not found. It may have been deleted or does not belong to this account.',
   [ERR.ESTIMATE_EXPIRED]: 'This estimate has expired. Please create a new estimate with current prices.',
   [ERR.ESTIMATE_NOT_SAVED]: 'Only saved estimates can be converted to an invoice. Please save the estimate first.',
-  [ERR.FIRM_NOT_FOUND]: 'Firm not found. Please restart the app and try again.',
   [ERR.INVOICE_NOT_FOUND]: 'Invoice not found. The original invoice may have been deleted or does not belong to this firm.',
   [ERR.FIRM_INVOICE_MISMATCH]: 'This invoice does not belong to your account.',
   [ERR.INVOICE_NOT_POSTED]: 'Debit notes can only be raised against posted invoices.',
   [ERR.DEBIT_NOTE_AMOUNT_ZERO]: 'Debit note amount must be greater than zero.',
   [ERR.DEBIT_NOTE_REASON_EMPTY]: 'Please enter a reason for the debit note.',
   [ERR.TAXABLE_AMOUNT_ZERO]: 'Taxable amount must be greater than zero.',
-  [ERR.LOOSE_STOCK_DESIGN_TYPE_MISMATCH]: 'Design must have stock type LOOSE to be entered as loose stock.',
-  [ERR.LOOSE_STOCK_QUANTITY_INVALID]: 'Piece count must be greater than zero.',
-  [ERR.LOOSE_STOCK_WEIGHT_INVALID]: 'Total weight must be greater than zero.',
-  [ERR.LOOSE_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Loose stock lot not found or does not belong to this firm.',
-  [ERR.LOOSE_LOT_INSUFFICIENT_QUANTITY]: 'Quantity sold exceeds available pieces in this loose stock lot.',
-  [ERR.LOOSE_LOT_INSUFFICIENT_WEIGHT]: 'Weight sold exceeds available weight in this loose stock lot.',
 
   // --- Step 0 Tax Master Messages ---
   [ERR.TAX_GROUP_INVALID_COMPONENTS]: 'Tax Group must contain exactly one CGST and one SGST component.',
@@ -73,7 +170,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.DUPLICATE_TAX_RATE_NAME]: 'A tax rate with this name already exists for your firm.',
   [ERR.RATE_BPS_IMMUTABLE]: 'Tax rate basis points are immutable once created.',
 
-  // --- Step 19 Financial Integrity Checks (Checks 1 to 10) ---
+  // --- Step 19 Financial Integrity Checks ---
   [ERR.CHECK_1_INVOICE_NO_LEDGER]: 'Posted invoice has no ledger entry. Customer receivable not recorded. System has entered Safe Mode.',
   [ERR.CHECK_2_MONEY_OUT_STALE_30_DAYS]: 'Pending MONEY_OUT payment has remained uncompleted for over 30 days. System has entered Safe Mode.',
   [ERR.CHECK_3_PAYMENT_ORPHAN_PARTY]: 'Payment record references an invalid or non-existent party.',
@@ -99,14 +196,12 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.EMAIL_NOT_AVAILABLE]: 'Email service is not available or configured on this device.',
 
   // --- Phase 4 Step E Canonical User-Facing Error Messages ---
-  [ERR.INVALID_LOT_SOURCE]: 'Only melt output gold lots can be issued to a karigar. Raw customer gold must be melted and assayed first.',
+  [ERR.INVALID_LOT_SOURCE]: 'Only melted or refined fine-stage lots can be issued to a karigar. Raw old metal must be melted or refined first.',
   [ERR.KARIGAR_ISSUE_EXCEEDS_LOT]: 'Issued weight cannot exceed the total weight of the selected gold lot.',
   [ERR.KARIGAR_ISSUE_WEIGHT_INVALID]: 'Weight issued to karigar must be greater than zero.',
-  [ERR.KARIGAR_LOOP_LIMIT_EXCEEDED]: 'Maximum issue-return cycle count reached (3 times) for this karigar and lot combination.',
   [ERR.KARIGAR_RETURN_WEIGHT_INVALID]: 'Return gross weight from karigar must be greater than zero.',
   [ERR.KARIGAR_REVERSAL_HAS_RETURNS]: 'Cannot reverse gold issue because return records already exist for this issue.',
   [ERR.KARIGAR_REVERSAL_NOT_ISSUED]: 'Only gold issues in ISSUED status can be reversed.',
-  [ERR.INVALID_TEXT_CONTENT]: 'Text contains invalid characters or unsafe content. Please remove special characters and try again.',
   [ERR.REFINERY_OUTPUT_WEIGHT_INVALID]: 'Refinery output gross weight must be greater than zero.',
   [ERR.REFINERY_OUTPUT_PURITY_INVALID]: 'Refinery output purity percentage must be between 0 and 100.',
   [ERR.REFINERY_OUTPUT_EXCEEDS_INPUT]: 'Refinery output fine gold cannot exceed 110% of total fine gold sent.',
@@ -119,7 +214,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.MELT_OUTPUT_WEIGHT_INVALID]: 'Melt output gross weight must be greater than zero.',
   [ERR.REFINERY_SETTLEMENT_VARIANCE]: 'Refinery settlement fine weight deviates by more than 20% from its proportional share.',
 
-  // --- Phase 4 Verify-My-Data Integrity Checks (Step 12) ---
+  // --- Phase 4 Verify-My-Data Integrity Checks ---
   [ERR.OLD_METAL_SENT_TO_REFINERY_WITHOUT_OPEN_BATCH]: 'Old metal lot marked SENT_TO_REFINERY is not linked to any open refinery batch. System has entered Safe Mode.',
   [ERR.MELT_OUTPUT_LOT_IN_REFINERY_BATCH]: 'Old metal lot produced from melting was incorrectly assigned to a refinery batch. System has entered Safe Mode.',
   [ERR.MELT_BATCH_CLOSED_WITHOUT_OUTPUT_LOT]: 'A closed melt batch has no recorded output lot. System has entered Safe Mode.',
@@ -153,7 +248,6 @@ export function getUserFriendlyErrorMessage(error: unknown): string {
     code = String((error as any).message).trim();
   }
 
-  // Handle prefix patterns like "ILLEGAL_OPERATION: CODE" or "ERROR: CODE"
   if (code.includes(':')) {
     const parts = code.split(':');
     const potentialCode = parts[parts.length - 1].trim();
@@ -170,8 +264,12 @@ export function getUserFriendlyErrorMessage(error: unknown): string {
     return ERROR_MESSAGES[code];
   }
 
-  // Fallback to error message if it's already a full sentence, or generic message
-  if (typeof error === 'object' && error instanceof Error && error.message.length > 20 && error.message.includes(' ')) {
+  if (
+    typeof error === 'object' &&
+    error instanceof Error &&
+    error.message.length > 20 &&
+    error.message.includes(' ')
+  ) {
     return error.message;
   }
 

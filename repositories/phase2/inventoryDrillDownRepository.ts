@@ -1,25 +1,397 @@
-// repositories/phase2/inventoryDrillDownRepository.ts — Phase 2 v2.34 Canonical Repository
-// FEAT-DRILL-DOWN-1 (v1.65) / FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13) / FEAT-SCREEN-C-SIZE-1 (v2.13) / FIX-OLDMETAL-RENAME-1 (v2.32)
-// All methods read-only. No DrizzleTransaction param.
+// repositories/phase2/inventoryDrillDownRepository.ts — Phase 2 v2.59 Canonical Repository
+// FEAT-DRILL-DOWN-1 (v1.65), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13), FEAT-SCREEN-C-SIZE-1 (v2.13),
+// FIX-INVSUMMARY-LOOSE-1 + FIX-DRILLDOWN-LOOSE-1 + FIX-LOWSTOCK-LOOSE-1 (v2.38),
+// FIX-SCREENC-COLS-1 + FIX-ITEMDETAIL-REPRINT-1 + FIX-TIMELINE-FANOUT-1 (v2.41),
+// FIX-OLDMETAL-STAGES-1 (v2.55). All methods are strictly read-only.
 
-import { sql, eq, and, or, desc, asc, inArray } from 'drizzle-orm';
-import { db } from '@/db/client';
-import { categories, items, designs, designPurityThresholds, itemEvents, auditLogs, oldMetalLots, looseStockLots } from '@/db/schema';
-import type { 
-  ItemSearchResult, 
-  DesignCategoryStockResult, 
-  ItemDetail, 
-  ItemTimelineEvent, 
-  MetalSourceStockResult, 
-  StockStatus, 
+import { sql, eq, and, or, desc, asc, inArray, isNull } from 'drizzle-orm';
+import { db, expoDb } from '@/db/client';
+import {
+  categories,
+  items,
+  designs,
+  designPurityThresholds,
+  itemEvents,
+  auditLogs,
+  oldMetalLots,
+  looseStockLots,
+  looseStockEvents,
+} from '@/db/schema';
+import type {
+  ItemSearchResult,
+  DesignCategoryStockResult,
+  ItemDetail,
+  ItemTimelineEvent,
+  MetalSourceStockResult,
+  StockStatus,
   LowStockDesignPurityVariant,
   KarigarIssuedItem,
   OldMetalLot,
-  Metal
+  OldMetalStage,
+  LooseStockEvent,
+  LooseStockLot,
+  Metal,
 } from '@/types/phase2/phase2.types';
 
+export interface OldMetalStageSummaryRow {
+  metal: Metal;
+  stage: OldMetalStage;
+  grossWeightMg: number;
+  fineWeightMg: number;
+  lotCount: number;
+}
+
+export interface InventoryExtraStockSummary {
+  looseGold: { pieceCount: number; totalWeightMg: number; lotCount: number };
+  looseSilver: { pieceCount: number; totalWeightMg: number; lotCount: number };
+  oldMetalByStage: OldMetalStageSummaryRow[];
+  oldGold: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  oldSilver: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  meltedGold: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  meltedSilver: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  fineGold: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  fineSilver: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  totalOldMetalGrossWeightMg: number;
+  totalOldMetalFineWeightMg: number;
+  totalOldMetalLotCount: number;
+}
+
+export interface LooseStockCategorySummary {
+  categoryId: string | null;
+  categoryName: string;
+  lotCount: number;
+  totalPieceCount: number;
+  totalWeightMg: number;
+}
+
+export interface LooseLotCategoryItem {
+  lotId: string;
+  designId: string;
+  designName: string;
+  categoryId: string | null;
+  metal: Metal;
+  purityPercent: number;
+  purityKarat: number;
+  pieceCount: number;
+  totalWeightMg: number;
+  hsnCode: string;
+  status: 'ACTIVE' | 'DEPLETED';
+  updatedAt: string;
+}
+
+export interface LooseLotDetail extends LooseStockLot {
+  designName: string;
+  categoryName: string;
+  events: LooseStockEvent[];
+}
+
+function toOldMetalStage(metalSource: string): OldMetalStage {
+  if (metalSource === 'REFINERY_OUTPUT') return 'FINE';
+  if (metalSource === 'MELT_OUTPUT') return 'MELTED';
+  return 'OLD';
+}
+
+/**
+ * FIX-TIMELINE-FANOUT-1 (v2.41): Pairs item_events with audit_logs in chronological order
+ * per eventType without SQL cartesian fan-out, so repeated edits/karigar cycles each get
+ * their own matching payload instead of cloning the first audit row.
+ */
+function buildTimelineFromRows(
+  eventRows: Array<{
+    id: string;
+    eventType: string;
+    severity: string;
+    timestamp: string;
+    oldValue: string | null;
+    newValue: string | null;
+    reason: string | null;
+    performedBy: string;
+    karigarId: string | null;
+  }>,
+  auditRows: Array<{ eventType: string; payload: string | null }>
+): ItemTimelineEvent[] {
+  const auditQueues = new Map<string, Array<string | null>>();
+  for (const a of auditRows) {
+    const list = auditQueues.get(a.eventType) ?? [];
+    list.push(a.payload);
+    auditQueues.set(a.eventType, list);
+  }
+  const auditCursors = new Map<string, number>();
+
+  return eventRows.map((r) => {
+    const queue = auditQueues.get(r.eventType);
+    const idx = auditCursors.get(r.eventType) ?? 0;
+    const rawPayload = queue && idx < queue.length ? queue[idx] : null;
+    if (queue && idx < queue.length) {
+      auditCursors.set(r.eventType, idx + 1);
+    }
+
+    let karigarName: string | undefined;
+    let outcome: string | undefined;
+    let changes: Record<string, { old: unknown; new: unknown }> | undefined;
+
+    if (rawPayload) {
+      try {
+        const parsed = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+        if (r.eventType === 'ITEM_SENT_TO_KARIGAR' || r.eventType === 'ITEM_RETURNED_FROM_KARIGAR') {
+          if (parsed.karigarName) karigarName = parsed.karigarName;
+          if (parsed.outcome) outcome = parsed.outcome;
+        } else if (r.eventType === 'ITEM_EDITED' && parsed.changes) {
+          changes = parsed.changes;
+        }
+      } catch {
+        // Ignore malformed legacy payload JSON
+      }
+    }
+
+    return {
+      id: r.id,
+      eventType: r.eventType as ItemTimelineEvent['eventType'],
+      severity: r.severity as 'INFO' | 'WARNING' | 'ERROR',
+      timestamp: r.timestamp,
+      oldValue: r.oldValue,
+      newValue: r.newValue,
+      reason: r.reason,
+      performedBy: r.performedBy,
+      karigarId: r.karigarId ?? null,
+      ...(karigarName !== undefined ? { karigarName } : {}),
+      ...(outcome !== undefined ? { outcome } : {}),
+      ...(changes !== undefined ? { changes } : {}),
+    };
+  });
+}
+
 export const inventoryDrillDownRepository = {
-  // Screen A (Category Browse — getCategoriesWithStock)
+  // --- Synchronous Fast Helpers (strictly inside repository layer) ---
+
+  getDraftCountSync(firmId: string): number {
+    try {
+      const res = expoDb.getFirstSync<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM items WHERE firm_id = ? AND status = 'DRAFT'`,
+        [firmId]
+      );
+      return Number(res?.count) || 0;
+    } catch {
+      return 0;
+    }
+  },
+
+  getItemDetailSync(firmId: string, itemId: string): ItemDetail | null {
+    const item = expoDb.getFirstSync<any>(
+      `
+      SELECT
+        i.id,
+        i.sku,
+        i.barcode,
+        i.barcode_reprint_required AS barcodeReprintRequired,
+        i.huid,
+        i.design_id AS designId,
+        i.category_id AS categoryId,
+        i.firm_id AS firmId,
+        i.primary_stone_id AS primaryStoneId,
+        i.metal,
+        i.purity_percent AS purityPercent,
+        i.purity_karat AS purityKarat,
+        i.gross_weight_mg AS grossWeightMg,
+        i.stone_weight_mg AS stoneWeightMg,
+        i.beads_weight_mg AS beadsWeightMg,
+        i.net_weight_mg AS netWeightMg,
+        i.fine_weight_mg AS fineWeightMg,
+        i.purity_rounding_delta_mg AS purityRoundingDeltaMg,
+        i.wastage_percent AS wastagePercent,
+        i.fine_gold_charged_mg AS fineGoldChargedMg,
+        i.purchase_rate_paise AS purchaseRatePaise,
+        i.making_charge_paise AS makingChargePaise,
+        i.stone_cost_paise AS stoneCostPaise,
+        i.location,
+        i.sale_invoice_id AS saleInvoiceId,
+        i.purchase_invoice_id AS purchaseInvoiceId,
+        i.phantom_stock_id AS phantomStockId,
+        i.hsn_code AS hsnCode,
+        i.size_value AS sizeValue,
+        i.size_unit AS sizeUnit,
+        i.metal_source AS metalSource,
+        i.status,
+        i.created_at AS createdAt,
+        i.updated_at AS updatedAt,
+        d.name AS designName,
+        c.name AS categoryName
+      FROM items i
+      JOIN designs d ON i.design_id = d.id AND d.firm_id = i.firm_id
+      JOIN categories c ON i.category_id = c.id AND c.firm_id = i.firm_id
+      WHERE i.id = ? AND i.firm_id = ?
+      LIMIT 1
+      `,
+      [itemId, firmId]
+    );
+
+    if (!item) return null;
+
+    // FIX-TIMELINE-FANOUT-1 (v2.41): 2 indexed queries paired in order — zero cartesian join
+    const eventRows = expoDb.getAllSync<any>(
+      `
+      SELECT
+        id,
+        event_type AS eventType,
+        severity,
+        timestamp,
+        old_value AS oldValue,
+        new_value AS newValue,
+        reason,
+        performed_by AS performedBy,
+        karigar_id AS karigarId
+      FROM item_events
+      WHERE item_id = ? AND firm_id = ?
+      ORDER BY timestamp ASC
+      `,
+      [itemId, firmId]
+    );
+
+    const auditRows = expoDb.getAllSync<any>(
+      `
+      SELECT event_type AS eventType, payload
+      FROM audit_logs
+      WHERE entity_id = ? AND firm_id = ?
+      ORDER BY created_at ASC
+      `,
+      [itemId, firmId]
+    );
+
+    return {
+      ...item,
+      barcodeReprintRequired: Boolean(item.barcodeReprintRequired),
+      timeline: buildTimelineFromRows(eventRows, auditRows),
+    };
+  },
+
+  // --- Inventory Header Extra Stock Summary (FIX-INVSUMMARY-LOOSE-1 v2.38 + FIX-OLDMETAL-STAGES-1 v2.55) ---
+  // Display-only extra header rows: Loose Gold/Silver + on-hand Old Metal grouped by metal & stage.
+  // Positive selection of RECEIVED and PENDING excludes SENT_TO_REFINERY, SENT_TO_MELT,
+  // ISSUED_TO_KARIGAR, SETTLED, VOIDED, and GIVEN_TO_SUPPLIER.
+  async getInventoryExtraStockSummary(firmId: string): Promise<InventoryExtraStockSummary> {
+    const looseRows = await db
+      .select({
+        metal: looseStockLots.metal,
+        pieceCount: sql<number>`SUM(${looseStockLots.pieceCount})`,
+        totalWeightMg: sql<number>`SUM(${looseStockLots.totalWeightMg})`,
+        lotCount: sql<number>`COUNT(${looseStockLots.id})`,
+      })
+      .from(looseStockLots)
+      .where(and(eq(looseStockLots.firmId, firmId), eq(looseStockLots.status, 'ACTIVE')))
+      .groupBy(looseStockLots.metal);
+
+    const looseGold = { pieceCount: 0, totalWeightMg: 0, lotCount: 0 };
+    const looseSilver = { pieceCount: 0, totalWeightMg: 0, lotCount: 0 };
+
+    for (const r of looseRows) {
+      const entry = {
+        pieceCount: Number(r.pieceCount) || 0,
+        totalWeightMg: Number(r.totalWeightMg) || 0,
+        lotCount: Number(r.lotCount) || 0,
+      };
+      if (r.metal === 'GOLD') Object.assign(looseGold, entry);
+      else if (r.metal === 'SILVER') Object.assign(looseSilver, entry);
+    }
+
+    const onHandLots = await db
+      .select({
+        metal: oldMetalLots.metal,
+        metalSource: oldMetalLots.metalSource,
+        grossWeightMg: oldMetalLots.grossWeightMg,
+        fineWeightMg: oldMetalLots.fineWeightMg,
+      })
+      .from(oldMetalLots)
+      .where(
+        and(
+          eq(oldMetalLots.firmId, firmId),
+          inArray(oldMetalLots.status, ['RECEIVED', 'PENDING'])
+        )
+      );
+
+    const buckets: Record<`${Metal}_${OldMetalStage}`, OldMetalStageSummaryRow> = {
+      GOLD_OLD: { metal: 'GOLD', stage: 'OLD', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
+      SILVER_OLD: { metal: 'SILVER', stage: 'OLD', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
+      GOLD_MELTED: { metal: 'GOLD', stage: 'MELTED', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
+      SILVER_MELTED: {
+        metal: 'SILVER',
+        stage: 'MELTED',
+        grossWeightMg: 0,
+        fineWeightMg: 0,
+        lotCount: 0,
+      },
+      GOLD_FINE: { metal: 'GOLD', stage: 'FINE', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
+      SILVER_FINE: { metal: 'SILVER', stage: 'FINE', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
+    };
+
+    let totalOldMetalGrossWeightMg = 0;
+    let totalOldMetalFineWeightMg = 0;
+
+    for (const lot of onHandLots) {
+      const metal = lot.metal as Metal;
+      const stage = toOldMetalStage(lot.metalSource);
+      const key = `${metal}_${stage}` as keyof typeof buckets;
+      const gross = Number(lot.grossWeightMg) || 0;
+      const fine = Number(lot.fineWeightMg) || 0;
+
+      buckets[key].grossWeightMg += gross;
+      buckets[key].fineWeightMg += fine;
+      buckets[key].lotCount += 1;
+
+      totalOldMetalGrossWeightMg += gross;
+      totalOldMetalFineWeightMg += fine;
+    }
+
+    // Old Gold & Old Silver always shown; Melted & Fine included only while they hold lots (v2.55)
+    const oldMetalByStage: OldMetalStageSummaryRow[] = [
+      buckets.GOLD_OLD,
+      buckets.SILVER_OLD,
+      ...(buckets.GOLD_MELTED.lotCount > 0 ? [buckets.GOLD_MELTED] : []),
+      ...(buckets.SILVER_MELTED.lotCount > 0 ? [buckets.SILVER_MELTED] : []),
+      ...(buckets.GOLD_FINE.lotCount > 0 ? [buckets.GOLD_FINE] : []),
+      ...(buckets.SILVER_FINE.lotCount > 0 ? [buckets.SILVER_FINE] : []),
+    ];
+
+    return {
+      looseGold,
+      looseSilver,
+      oldMetalByStage,
+      oldGold: {
+        grossWeightMg: buckets.GOLD_OLD.grossWeightMg,
+        fineWeightMg: buckets.GOLD_OLD.fineWeightMg,
+        lotCount: buckets.GOLD_OLD.lotCount,
+      },
+      oldSilver: {
+        grossWeightMg: buckets.SILVER_OLD.grossWeightMg,
+        fineWeightMg: buckets.SILVER_OLD.fineWeightMg,
+        lotCount: buckets.SILVER_OLD.lotCount,
+      },
+      meltedGold: {
+        grossWeightMg: buckets.GOLD_MELTED.grossWeightMg,
+        fineWeightMg: buckets.GOLD_MELTED.fineWeightMg,
+        lotCount: buckets.GOLD_MELTED.lotCount,
+      },
+      meltedSilver: {
+        grossWeightMg: buckets.SILVER_MELTED.grossWeightMg,
+        fineWeightMg: buckets.SILVER_MELTED.fineWeightMg,
+        lotCount: buckets.SILVER_MELTED.lotCount,
+      },
+      fineGold: {
+        grossWeightMg: buckets.GOLD_FINE.grossWeightMg,
+        fineWeightMg: buckets.GOLD_FINE.fineWeightMg,
+        lotCount: buckets.GOLD_FINE.lotCount,
+      },
+      fineSilver: {
+        grossWeightMg: buckets.SILVER_FINE.grossWeightMg,
+        fineWeightMg: buckets.SILVER_FINE.fineWeightMg,
+        lotCount: buckets.SILVER_FINE.lotCount,
+      },
+      totalOldMetalGrossWeightMg,
+      totalOldMetalFineWeightMg,
+      totalOldMetalLotCount: onHandLots.length,
+    };
+  },
+
+  // --- Screen A: Serialized Categories with Stock ---
   async getCategoriesWithStock(firmId: string) {
     const results = await db
       .select({
@@ -41,7 +413,7 @@ export const inventoryDrillDownRepository = {
       .groupBy(categories.id)
       .orderBy(sql`${categories.name} COLLATE NOCASE ASC`);
 
-    return results.map(r => ({
+    return results.map((r) => ({
       id: r.id,
       name: r.name,
       availableCount: Number(r.availableCount) || 0,
@@ -49,7 +421,133 @@ export const inventoryDrillDownRepository = {
     }));
   },
 
-  // FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13) / STEP 6.9 (FEAT-LOOSE-STOCK-1): Grouped by (designId, purityPercent)
+  // --- Screen A Merge: Loose Stock Grouped by Category (FIX-DRILLDOWN-LOOSE-1, v2.38) ---
+  // Lots created before v2.38 with categoryId = NULL appear under 'Uncategorised'.
+  async getLooseStockByCategory(firmId: string): Promise<LooseStockCategorySummary[]> {
+    const rows = await db
+      .select({
+        categoryId: looseStockLots.categoryId,
+        categoryName: categories.name,
+        lotCount: sql<number>`COUNT(${looseStockLots.id})`,
+        totalPieceCount: sql<number>`SUM(${looseStockLots.pieceCount})`,
+        totalWeightMg: sql<number>`SUM(${looseStockLots.totalWeightMg})`,
+      })
+      .from(looseStockLots)
+      .leftJoin(
+        categories,
+        and(
+          eq(categories.id, looseStockLots.categoryId),
+          eq(categories.firmId, looseStockLots.firmId)
+        )
+      )
+      .where(and(eq(looseStockLots.firmId, firmId), eq(looseStockLots.status, 'ACTIVE')))
+      .groupBy(looseStockLots.categoryId, categories.name)
+      .orderBy(sql`COALESCE(${categories.name}, 'Uncategorised') COLLATE NOCASE ASC`);
+
+    return rows.map((r) => ({
+      categoryId: r.categoryId ?? null,
+      categoryName: r.categoryName ?? 'Uncategorised',
+      lotCount: Number(r.lotCount) || 0,
+      totalPieceCount: Number(r.totalPieceCount) || 0,
+      totalWeightMg: Number(r.totalWeightMg) || 0,
+    }));
+  },
+
+  // --- Screen B Merge: Loose Lots Under a Category (FIX-DRILLDOWN-LOOSE-1, v2.38) ---
+  async getLooseLotsByCategory(
+    firmId: string,
+    categoryId: string | null
+  ): Promise<LooseLotCategoryItem[]> {
+    const categoryCondition =
+      categoryId === null
+        ? isNull(looseStockLots.categoryId)
+        : eq(looseStockLots.categoryId, categoryId);
+
+    const rows = await db
+      .select({
+        lotId: looseStockLots.id,
+        designId: looseStockLots.designId,
+        designName: designs.name,
+        categoryId: looseStockLots.categoryId,
+        metal: looseStockLots.metal,
+        purityPercent: looseStockLots.purityPercent,
+        purityKarat: looseStockLots.purityKarat,
+        pieceCount: looseStockLots.pieceCount,
+        totalWeightMg: looseStockLots.totalWeightMg,
+        hsnCode: looseStockLots.hsnCode,
+        status: looseStockLots.status,
+        updatedAt: looseStockLots.updatedAt,
+      })
+      .from(looseStockLots)
+      .innerJoin(
+        designs,
+        and(eq(designs.id, looseStockLots.designId), eq(designs.firmId, looseStockLots.firmId))
+      )
+      .where(
+        and(
+          eq(looseStockLots.firmId, firmId),
+          eq(looseStockLots.status, 'ACTIVE'),
+          categoryCondition
+        )
+      )
+      .orderBy(sql`${designs.name} COLLATE NOCASE ASC`, desc(looseStockLots.purityPercent));
+
+    return rows.map((r) => ({
+      lotId: r.lotId,
+      designId: r.designId,
+      designName: r.designName,
+      categoryId: r.categoryId ?? null,
+      metal: r.metal as Metal,
+      purityPercent: Number(r.purityPercent),
+      purityKarat: Number(r.purityKarat) || 0,
+      pieceCount: Number(r.pieceCount) || 0,
+      totalWeightMg: Number(r.totalWeightMg) || 0,
+      hsnCode: r.hsnCode,
+      status: r.status as 'ACTIVE' | 'DEPLETED',
+      updatedAt: r.updatedAt,
+    }));
+  },
+
+  // --- Screen E: Loose Lot Detail + Events Timeline (STEP 16.5, FIX-DRILLDOWN-LOOSE-1 v2.38) ---
+  async getLooseLotDetail(firmId: string, lotId: string): Promise<LooseLotDetail | null> {
+    const [row] = await db
+      .select({
+        lot: looseStockLots,
+        designName: designs.name,
+        categoryName: categories.name,
+      })
+      .from(looseStockLots)
+      .innerJoin(
+        designs,
+        and(eq(designs.id, looseStockLots.designId), eq(designs.firmId, looseStockLots.firmId))
+      )
+      .leftJoin(
+        categories,
+        and(
+          eq(categories.id, looseStockLots.categoryId),
+          eq(categories.firmId, looseStockLots.firmId)
+        )
+      )
+      .where(and(eq(looseStockLots.id, lotId), eq(looseStockLots.firmId, firmId)))
+      .limit(1);
+
+    if (!row) return null;
+
+    const events = await db
+      .select()
+      .from(looseStockEvents)
+      .where(and(eq(looseStockEvents.lotId, lotId), eq(looseStockEvents.firmId, firmId)))
+      .orderBy(desc(looseStockEvents.timestamp));
+
+    return {
+      ...(row.lot as LooseStockLot),
+      designName: row.designName,
+      categoryName: row.categoryName ?? 'Uncategorised',
+      events: events as LooseStockEvent[],
+    };
+  },
+
+  // --- Low Stock at (Design, Purity) Grain Including Loose Stock (v2.13 + FIX-LOWSTOCK-LOOSE-1 v2.38) ---
   async getLowStockDesignPurityVariants(firmId: string): Promise<LowStockDesignPurityVariant[]> {
     const results = await db
       .select({
@@ -57,7 +555,7 @@ export const inventoryDrillDownRepository = {
         designName: designs.name,
         purityPercent: designPurityThresholds.purityPercent,
         lowStockThreshold: designPurityThresholds.lowStockThreshold,
-        availableCount: sql<number>`CASE WHEN ${designs.stockType} = 'LOOSE' THEN COALESCE(${looseStockLots.pieceCount}, 0) ELSE COUNT(${items.id}) END`,
+        availableCount: sql<number>`COUNT(DISTINCT ${items.id}) + COALESCE(MAX(${looseStockLots.pieceCount}), 0)`,
       })
       .from(designPurityThresholds)
       .innerJoin(
@@ -87,11 +585,11 @@ export const inventoryDrillDownRepository = {
         )
       )
       .where(eq(designs.firmId, firmId))
-      .groupBy(designPurityThresholds.designId, designPurityThresholds.purityPercent, designs.stockType, looseStockLots.pieceCount)
+      .groupBy(designPurityThresholds.designId, designPurityThresholds.purityPercent)
       .having(({ availableCount, lowStockThreshold }) => sql`${availableCount} <= ${lowStockThreshold}`)
       .orderBy(({ availableCount }) => asc(availableCount));
 
-    return results.map(r => ({
+    return results.map((r) => ({
       designId: r.designId,
       designName: r.designName,
       purityPercent: Number(r.purityPercent),
@@ -104,8 +602,9 @@ export const inventoryDrillDownRepository = {
     return this.getLowStockDesignPurityVariants(firmId);
   },
 
-  // Configured low stock thresholds across firm designs
-  async getFirmThresholds(firmId: string): Promise<Array<{ designId: string; purityPercent: number; lowStockThreshold: number }>> {
+  async getFirmThresholds(
+    firmId: string
+  ): Promise<Array<{ designId: string; purityPercent: number; lowStockThreshold: number }>> {
     const rows = await db
       .select({
         designId: designPurityThresholds.designId,
@@ -116,14 +615,14 @@ export const inventoryDrillDownRepository = {
       .innerJoin(designs, eq(designs.id, designPurityThresholds.designId))
       .where(eq(designs.firmId, firmId));
 
-    return rows.map(r => ({
+    return rows.map((r) => ({
       designId: r.designId,
       purityPercent: Number(r.purityPercent),
       lowStockThreshold: Number(r.lowStockThreshold),
     }));
   },
 
-  // FEAT-GAP4-METALSOURCE-1 (v1.66)
+  // FEAT-GAP4-METALSOURCE-1 (v1.66) + FIX-METALSOURCE-LOOSE-1 (v2.38: serialized-only by decision)
   async getStockByMetalSource(firmId: string): Promise<MetalSourceStockResult[]> {
     const results = await db
       .select({
@@ -133,24 +632,18 @@ export const inventoryDrillDownRepository = {
         itemCount: sql<number>`COUNT(*)`,
       })
       .from(items)
-      .where(
-        and(
-          eq(items.firmId, firmId),
-          eq(items.status, 'AVAILABLE')
-        )
-      )
+      .where(and(eq(items.firmId, firmId), eq(items.status, 'AVAILABLE')))
       .groupBy(items.metalSource, items.metal)
       .orderBy(asc(items.metal), desc(sql`SUM(${items.netWeightMg})`));
 
-    return results.map(r => ({
+    return results.map((r) => ({
       metalSource: r.metalSource as string,
-      metal: r.metal as 'GOLD' | 'SILVER',
+      metal: r.metal as Metal,
       totalNetWeightMg: Number(r.totalNetWeightMg) || 0,
       itemCount: Number(r.itemCount) || 0,
     }));
   },
 
-  // FEAT-GAP5-REFINERYPENDING-1 (v1.66) / FIX-OLDMETAL-RENAME-1 (v2.32)
   async getPendingRefineryLots(firmId: string): Promise<OldMetalLot[]> {
     return db
       .select()
@@ -164,7 +657,6 @@ export const inventoryDrillDownRepository = {
       .orderBy(desc(oldMetalLots.receivedDate));
   },
 
-  // FEAT-GAP6-KARIGAR-SUMMARY-1 (v1.66) / FIX-KARIGAR-DUPES-1 (v1.71)
   async getKarigarIssuedItems(firmId: string): Promise<KarigarIssuedItem[]> {
     const rows = await db
       .select({
@@ -232,7 +724,7 @@ export const inventoryDrillDownRepository = {
         sku: r.sku,
         barcode: r.barcode,
         designName: r.designName,
-        metal: r.metal as 'GOLD' | 'SILVER',
+        metal: r.metal as Metal,
         purityPercent: Number(r.purityPercent),
         purityKarat: Number(r.purityKarat) || 0,
         grossWeightMg: Number(r.grossWeightMg),
@@ -246,7 +738,7 @@ export const inventoryDrillDownRepository = {
     return result;
   },
 
-  // Screen B (Design List Under Category — getDesignsByCategory)
+  // Screen B: Serialized Designs Under Category
   async getDesignsByCategory(first: string, second: string): Promise<DesignCategoryStockResult[]> {
     const results = await db
       .select({
@@ -271,18 +763,15 @@ export const inventoryDrillDownRepository = {
         )
       )
       .where(
-        and(
-          or(eq(designs.firmId, first), eq(designs.firmId, second)),
-          eq(designs.isActive, 1)
-        )
+        and(or(eq(designs.firmId, first), eq(designs.firmId, second)), eq(designs.isActive, 1))
       )
       .groupBy(designs.id, items.purityPercent)
       .orderBy(sql`${designs.name} COLLATE NOCASE ASC`, desc(items.purityPercent));
 
-    return results.map(r => ({
+    return results.map((r) => ({
       designId: r.designId,
       designName: r.designName,
-      metal: r.metal as 'GOLD' | 'SILVER',
+      metal: r.metal as Metal,
       purityPercent: Number(r.purityPercent),
       purityKarat: Number(r.purityKarat) || 0,
       availableCount: Number(r.availableCount) || 0,
@@ -290,16 +779,18 @@ export const inventoryDrillDownRepository = {
     }));
   },
 
-  // Screen C (Individual Items Under Design — getItemsByDesign)
-  // FIX-SCREENC-PHANTOM-DOC-1 (v1.70): Strictly filters status = 'AVAILABLE', excluding phantom stock
-  // FEAT-SCREEN-C-SIZE-1 (v2.13): Sort order purityPercent DESC, sizeValue ASC, created_at DESC
-  async getItemsByDesign(first: string, second: string, purityPercent?: number): Promise<ItemSearchResult[]> {
+  // Screen C: Individual Serialized Items Under Design (excludes phantoms)
+  async getItemsByDesign(
+    first: string,
+    second: string,
+    purityPercent?: number
+  ): Promise<ItemSearchResult[]> {
     const conditions = [
       or(
         and(eq(items.firmId, first), eq(items.designId, second)),
         and(eq(items.firmId, second), eq(items.designId, first))
       ),
-      eq(items.status, 'AVAILABLE')
+      eq(items.status, 'AVAILABLE'),
     ];
 
     if (purityPercent !== undefined && purityPercent !== null && !isNaN(purityPercent)) {
@@ -325,10 +816,7 @@ export const inventoryDrillDownRepository = {
         sizeUnit: items.sizeUnit,
       })
       .from(items)
-      .innerJoin(
-        designs,
-        and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId))
-      )
+      .innerJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
       .innerJoin(
         categories,
         and(eq(categories.id, items.categoryId), eq(categories.firmId, items.firmId))
@@ -336,11 +824,11 @@ export const inventoryDrillDownRepository = {
       .where(and(...conditions))
       .orderBy(desc(items.purityPercent), asc(items.sizeValue), desc(items.createdAt));
 
-    return results.map(r => ({
+    return results.map((r) => ({
       ...r,
-      metal: r.metal as 'GOLD' | 'SILVER',
+      metal: r.metal as Metal,
       status: r.status as 'AVAILABLE' | 'PHANTOM_AVAILABLE',
-      sizeUnit: r.sizeUnit as 'INCH'|'MM'|'CM'|'RING_SIZE'|null,
+      sizeUnit: r.sizeUnit as 'INCH' | 'MM' | 'CM' | 'RING_SIZE' | null,
     }));
   },
 
@@ -365,26 +853,27 @@ export const inventoryDrillDownRepository = {
       })
       .from(items)
       .leftJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
-      .leftJoin(categories, and(eq(categories.id, items.categoryId), eq(categories.firmId, items.firmId)))
-      .where(
-        and(
-          eq(items.firmId, firmId),
-          eq(items.status, 'DRAFT')
-        )
+      .leftJoin(
+        categories,
+        and(eq(categories.id, items.categoryId), eq(categories.firmId, items.firmId))
       )
+      .where(and(eq(items.firmId, firmId), eq(items.status, 'DRAFT')))
       .orderBy(desc(items.createdAt));
 
-    return results.map(r => ({
+    return results.map((r) => ({
       ...r,
       designName: r.designName || 'Unknown Design',
       categoryName: r.categoryName || 'Unknown Category',
-      metal: r.metal as 'GOLD' | 'SILVER',
+      metal: r.metal as Metal,
       status: r.status as 'AVAILABLE' | 'PHANTOM_AVAILABLE' | 'DRAFT',
-      sizeUnit: r.sizeUnit as 'INCH'|'MM'|'CM'|'RING_SIZE'|null,
+      sizeUnit: r.sizeUnit as 'INCH' | 'MM' | 'CM' | 'RING_SIZE' | null,
     }));
   },
 
-  async getItemWithNames(firmId: string, itemId: string): Promise<Omit<ItemDetail, 'timeline'> | null> {
+  async getItemWithNames(
+    firmId: string,
+    itemId: string
+  ): Promise<Omit<ItemDetail, 'timeline'> | null> {
     const [result] = await db
       .select({
         item: items,
@@ -392,20 +881,12 @@ export const inventoryDrillDownRepository = {
         categoryName: categories.name,
       })
       .from(items)
-      .innerJoin(
-        designs,
-        and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId))
-      )
+      .innerJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
       .innerJoin(
         categories,
         and(eq(categories.id, items.categoryId), eq(categories.firmId, items.firmId))
       )
-      .where(
-        and(
-          eq(items.id, itemId),
-          eq(items.firmId, firmId)
-        )
-      )
+      .where(and(eq(items.id, itemId), eq(items.firmId, firmId)))
       .limit(1);
 
     if (!result) return null;
@@ -422,86 +903,41 @@ export const inventoryDrillDownRepository = {
     };
   },
 
+  // FIX-TIMELINE-FANOUT-1 (v2.41): Two indexed queries paired per eventType — zero cartesian fan-out
   async getItemTimeline(firmId: string, itemId: string): Promise<ItemTimelineEvent[]> {
-    const results = await db
-      .select({
-        id: itemEvents.id,
-        eventType: itemEvents.eventType,
-        severity: itemEvents.severity,
-        timestamp: itemEvents.timestamp,
-        oldValue: itemEvents.oldValue,
-        newValue: itemEvents.newValue,
-        reason: itemEvents.reason,
-        performedBy: itemEvents.performedBy,
-        karigarId: itemEvents.karigarId,
-        payload: auditLogs.payload,
-      })
-      .from(itemEvents)
-      .leftJoin(
-        auditLogs,
-        and(
-          eq(auditLogs.entityId, itemEvents.itemId),
-          eq(auditLogs.eventType, itemEvents.eventType),
-          eq(auditLogs.firmId, itemEvents.firmId)
-        )
-      )
-      .where(
-        and(
-          eq(itemEvents.itemId, itemId),
-          eq(itemEvents.firmId, firmId)
-        )
-      )
-      .orderBy(asc(itemEvents.timestamp));
+    const [eventRows, auditRows] = await Promise.all([
+      db
+        .select({
+          id: itemEvents.id,
+          eventType: itemEvents.eventType,
+          severity: itemEvents.severity,
+          timestamp: itemEvents.timestamp,
+          oldValue: itemEvents.oldValue,
+          newValue: itemEvents.newValue,
+          reason: itemEvents.reason,
+          performedBy: itemEvents.performedBy,
+          karigarId: itemEvents.karigarId,
+        })
+        .from(itemEvents)
+        .where(and(eq(itemEvents.itemId, itemId), eq(itemEvents.firmId, firmId)))
+        .orderBy(asc(itemEvents.timestamp)),
+      db
+        .select({
+          eventType: auditLogs.eventType,
+          payload: auditLogs.payload,
+        })
+        .from(auditLogs)
+        .where(and(eq(auditLogs.entityId, itemId), eq(auditLogs.firmId, firmId)))
+        .orderBy(asc(auditLogs.createdAt)),
+    ]);
 
-    const seenEventIds = new Set<string>();
-    const timeline: ItemTimelineEvent[] = [];
-
-    for (const r of results) {
-      if (seenEventIds.has(r.id)) continue;
-      seenEventIds.add(r.id);
-
-      let karigarName: string | undefined = undefined;
-      let outcome: string | undefined = undefined;
-      let changes: Record<string, { old: unknown; new: unknown }> | undefined = undefined;
-
-      if (r.payload) {
-        try {
-          const parsed = JSON.parse(r.payload as string);
-          if (r.eventType === 'ITEM_SENT_TO_KARIGAR' || r.eventType === 'ITEM_RETURNED_FROM_KARIGAR') {
-            karigarName = parsed.karigarName;
-            outcome = parsed.outcome;
-          } else if (r.eventType === 'ITEM_EDITED') {
-            changes = parsed.changes;
-          }
-        } catch {
-          // ignore JSON parse errors on payloads
-        }
-      }
-
-      timeline.push({
-        id: r.id,
-        eventType: r.eventType as any,
-        severity: r.severity as 'INFO' | 'WARNING' | 'ERROR',
-        timestamp: r.timestamp,
-        oldValue: r.oldValue,
-        newValue: r.newValue,
-        reason: r.reason,
-        performedBy: r.performedBy,
-        karigarId: r.karigarId ?? null,
-        ...(karigarName !== undefined ? { karigarName } : {}),
-        ...(outcome !== undefined ? { outcome } : {}),
-        ...(changes !== undefined ? { changes } : {}),
-      });
-    }
-
-    return timeline;
+    return buildTimelineFromRows(eventRows, auditRows);
   },
 
-  // Screen D (Item Detail + Timeline — getItemDetail)
   async getItemDetail(firmId: string, itemId: string): Promise<ItemDetail | null> {
     const item = await this.getItemWithNames(firmId, itemId);
     if (!item) return null;
     const timeline = await this.getItemTimeline(firmId, itemId);
     return { ...item, timeline };
-  }
+  },
 };

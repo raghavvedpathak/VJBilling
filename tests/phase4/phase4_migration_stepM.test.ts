@@ -1,6 +1,7 @@
 // tests/phase4/phase4_migration_stepM.test.ts
 // STEP M — MIGRATION & DEPLOYMENT ORDER TEST SUITE
 // Tests P4-M1 through P4-M6, 0006_phase4_gold_intelligence.sql, indexes, and idempotency.
+// Aligned with Phase 2 v2.59 (FIX-OLDMETAL-SUPPLIER-1 v2.55 + FIX-OLDMETAL-SUPPLIER-REV-1 v2.56).
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -15,7 +16,6 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   beforeEach(() => {
     sqlite = new Database(':memory:');
 
-    // Create minimal prerequisite tables from Phase 1, Phase 2, Phase 3
     sqlite.exec(`
       CREATE TABLE IF NOT EXISTS firms (
         id TEXT PRIMARY KEY NOT NULL,
@@ -89,11 +89,9 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
       path.join(process.cwd(), 'drizzle', '0006_phase4_gold_intelligence.sql'),
       'utf8'
     );
-    // Phase 4 MUST NOT create these
     expect(p4Sql).not.toMatch(/CREATE\s+INDEX[^\n]+idx_karigar_ledger_firm_karigar/i);
     expect(p4Sql).not.toMatch(/CREATE\s+INDEX[^\n]+idx_karigar_ledger_firm_type/i);
 
-    // But Phase 3 migration file MUST define both
     const p3Sql = fs.readFileSync(
       path.join(process.cwd(), 'drizzle', '0002_phase3_billing.sql'),
       'utf8'
@@ -106,25 +104,33 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   // Test 3: P4-M1: karigar_ledger.type enum extension
   // ---------------------------------------------------------------------------
   test('P4-M1: karigar_ledger accepts LABOUR_IN_GOLD and METAL_OUT_REVERSAL', () => {
-    sqlite.prepare('INSERT INTO firms (id, name, firm_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+    sqlite
+      .prepare(
+        'INSERT INTO firms (id, name, firm_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
       .run('f1', 'Firm 1', 'F1', '2026-01-01', '2026-01-01');
-    sqlite.prepare('INSERT INTO karigar (id, firm_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+    sqlite
+      .prepare(
+        'INSERT INTO karigar (id, firm_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
       .run('k1', 'f1', 'Ramesh', '2026-01-01', '2026-01-01');
 
-    // Insert LABOUR_IN_GOLD
     expect(() => {
-      sqlite.prepare(`
+      sqlite
+        .prepare(`
         INSERT INTO karigar_ledger (id, firm_id, karigar_id, type, weight_mg, purity_pct, amount_paise, created_at)
         VALUES ('kl-1', 'f1', 'k1', 'LABOUR_IN_GOLD', 500, 100.0, 0, '2026-04-01')
-      `).run();
+      `)
+        .run();
     }).not.toThrow();
 
-    // Insert METAL_OUT_REVERSAL
     expect(() => {
-      sqlite.prepare(`
+      sqlite
+        .prepare(`
         INSERT INTO karigar_ledger (id, firm_id, karigar_id, type, weight_mg, purity_pct, amount_paise, created_at)
         VALUES ('kl-2', 'f1', 'k1', 'METAL_OUT_REVERSAL', 5000, 91.6, 0, '2026-04-01')
-      `).run();
+      `)
+        .run();
     }).not.toThrow();
 
     const rows = sqlite.prepare('SELECT type FROM karigar_ledger ORDER BY id ASC').all();
@@ -162,7 +168,8 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
     expect(p4Events).toHaveLength(12);
 
     for (const ev of p4Events) {
-      sqlite.prepare('INSERT INTO item_events (id, event_type, created_at) VALUES (?, ?, ?)')
+      sqlite
+        .prepare('INSERT INTO item_events (id, event_type, created_at) VALUES (?, ?, ?)')
         .run(`ev-${ev}`, ev, '2026-04-01');
     }
 
@@ -171,16 +178,23 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Test 5: P4-M3: VALID_LOT_TRANSITIONS adherence
+  // Test 5: P4-M3: VALID_LOT_TRANSITIONS adherence (aligned with Phase 2 v2.55/v2.56)
   // ---------------------------------------------------------------------------
-  test('P4-M3: VALID_LOT_TRANSITIONS matches Phase 4 specification exactly', () => {
-    expect(VALID_LOT_TRANSITIONS.RECEIVED).toEqual(['PENDING', 'SENT_TO_MELT', 'ISSUED_TO_KARIGAR', 'VOIDED']);
+  test('P4-M3: VALID_LOT_TRANSITIONS matches Phase 2 v2.59 / Phase 4 specification exactly', () => {
+    expect(VALID_LOT_TRANSITIONS.RECEIVED).toEqual([
+      'PENDING',
+      'SENT_TO_MELT',
+      'ISSUED_TO_KARIGAR',
+      'VOIDED',
+      'GIVEN_TO_SUPPLIER',
+    ]);
     expect(VALID_LOT_TRANSITIONS.PENDING).toEqual(['SENT_TO_REFINERY', 'RECEIVED', 'VOIDED']);
     expect(VALID_LOT_TRANSITIONS.SENT_TO_REFINERY).toEqual(['SETTLED']);
     expect(VALID_LOT_TRANSITIONS.SENT_TO_MELT).toEqual([]);
     expect(VALID_LOT_TRANSITIONS.ISSUED_TO_KARIGAR).toEqual(['RECEIVED']);
     expect(VALID_LOT_TRANSITIONS.SETTLED).toEqual([]);
     expect(VALID_LOT_TRANSITIONS.VOIDED).toEqual([]);
+    expect(VALID_LOT_TRANSITIONS.GIVEN_TO_SUPPLIER).toEqual(['RECEIVED']);
   });
 
   // ---------------------------------------------------------------------------
@@ -189,16 +203,20 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   test('P4-M5: stepMMigrationPhase4Service adds wastage columns to karigar', () => {
     stepMMigrationPhase4Service.runP4M5KarigarWastageColumns(sqlite);
 
-    const cols = sqlite.prepare('PRAGMA table_info(karigar)').all().map((c: any) => c.name);
+    const cols = sqlite
+      .prepare('PRAGMA table_info(karigar)')
+      .all()
+      .map((c: any) => c.name);
     expect(cols).toContain('allowed_wastage_pct');
     expect(cols.includes('wastage_type') || cols.includes('wastageType')).toBe(true);
     expect(cols.includes('wastage_fixed_mg') || cols.includes('wastageFixedMg')).toBe(true);
 
-    // Verify insertion with default and custom values
-    sqlite.prepare(`
+    sqlite
+      .prepare(`
       INSERT INTO karigar (id, firm_id, name, allowed_wastage_pct, wastage_type, wastage_fixed_mg, created_at, updated_at)
       VALUES ('k-waste', 'f1', 'Hari Goldsmith', 1.75, 'FIXED_MG', 250, '2026-04-01', '2026-04-01')
-    `).run();
+    `)
+      .run();
 
     const row = sqlite.prepare('SELECT * FROM karigar WHERE id = ?').get('k-waste');
     expect(row.allowed_wastage_pct).toBe(1.75);
@@ -212,10 +230,10 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   test('P4-M6: Creates all 7 Phase 4 tables and all 16 DB indexes', () => {
     stepMMigrationPhase4Service.runP4M6CreateTablesAndIndexes(sqlite);
 
-    // Check 7 tables
-    const tableNames = sqlite.prepare(
-      "SELECT name FROM sqlite_master WHERE type='table'"
-    ).all().map((t: any) => t.name);
+    const tableNames = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+      .all()
+      .map((t: any) => t.name);
 
     const expectedTables = [
       'refinery_batches',
@@ -231,13 +249,12 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
       expect(tableNames).toContain(t);
     }
 
-    // Check all 16 indexes
-    const indexNames = sqlite.prepare(
-      "SELECT name FROM sqlite_master WHERE type='index'"
-    ).all().map((i: any) => i.name);
+    const indexNames = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+      .all()
+      .map((i: any) => i.name);
 
     const expectedIndexes = [
-      // 9 single-column
       'idx_refinery_batches_firm',
       'idx_refinery_batch_lots_batch',
       'idx_refinery_batch_lots_lot',
@@ -247,14 +264,12 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
       'idx_karigar_issues_firm',
       'idx_karigar_issues_karigar',
       'idx_karigar_returns_issue',
-      // 6 composite (IDX-COMPOSITE-6 v1.9)
       'idx_refinery_batches_firm_status',
       'idx_refinery_batch_lots_settled',
       'idx_melt_batches_firm_status',
       'idx_karigar_issues_status_date',
       'idx_karigar_returns_issue_created',
       'idx_refinery_output_lots_batch_received',
-      // 1 source lot (IDX-SOURCE-LOT v1.9)
       'idx_karigar_issues_source_lot',
     ];
 
@@ -269,21 +284,19 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   // Test 8: End-to-end Step M runner and Idempotency
   // ---------------------------------------------------------------------------
   test('stepMMigrationPhase4Service.runAllStepMMigrations is idempotent and records in migration_log', () => {
-    // Run first time
     const status1 = stepMMigrationPhase4Service.runAllStepMMigrations(sqlite);
     expect(status1.deployComplete).toBe(true);
     expect(status1.migrationLogEntries).toContain('STEP_P4_M5_KARIGAR_COLUMNS');
     expect(status1.migrationLogEntries).toContain('STEP_P4_M6_TABLES_AND_INDEXES');
     expect(status1.migrationLogEntries).toContain('STEP_P4_MIGRATION_ORDER');
 
-    // Run second time (idempotency check)
     expect(() => {
       const status2 = stepMMigrationPhase4Service.runAllStepMMigrations(sqlite);
       expect(status2.deployComplete).toBe(true);
     }).not.toThrow();
 
-    // Verify row count in migration_log
-    const count = sqlite.prepare('SELECT COUNT(*) as c FROM migration_log WHERE step_key LIKE ?')
+    const count = sqlite
+      .prepare('SELECT COUNT(*) as c FROM migration_log WHERE step_key LIKE ?')
       .get('STEP_P4_%').c;
     expect(count).toBe(3);
   });

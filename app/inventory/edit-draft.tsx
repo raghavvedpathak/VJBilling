@@ -150,7 +150,7 @@ export default function EditDraftScreen() {
     const { fineWeightMg } = resolveFineWeightMg(netWeightMg, purity, metal);
     const vaultTruth = computeVaultTruthGrams(fineWeightMg);
 
-    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purity, wastage);
+    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purity, wastage, metal);
     const costTruth = computeCostTruthGrams(fineGoldChargedMg, fineWeightMg);
     const wastageMetal = computeWastageGoldGrams(costTruth, vaultTruth);
     

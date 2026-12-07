@@ -1,5 +1,6 @@
-// services/phase1/fyService.ts — Phase 1 v8.0 & Phase 2 Canonical Financial Year Core Service
-// Implements Step 5 (RESOLVE-TRANSACTION-FYID), Step 5.5 (CLOSE-FY-FLOW), FIX-V710-3/4, FIX-V715-15
+// services/phase1/fyService.ts — Phase 1 v8.1 & Phase 2 v2.59 Financial Year Core Service
+// Implements Step 5 (RESOLVE-TRANSACTION-FYID), Step 5.5 (CLOSE-FY-FLOW), FIX-V710-3/4,
+// FIX-V715-15, and Phase 2 FIX-HOOKIDEM-1 (v2.41: idempotent registerFYCloseHook).
 
 import db, { db as dbNamed } from '@/db/client';
 import { eq, and, lte, gte } from 'drizzle-orm';
@@ -29,11 +30,13 @@ function getDb(customTx?: any): DbOrTx {
   return (fallback as any)?.db ? (fallback as any).db : fallback;
 }
 
-// GAP-FY-HOOK-TYPE v1.8 — FYCloseHook return type and registration pattern
 export const fyCloseHooks: Array<FYCloseHook> = [];
 
+// FIX-HOOKIDEM-1 (v2.41): Idempotent — registering the same hook function twice is a no-op
 export function registerFYCloseHook(fn: FYCloseHook): void {
-  fyCloseHooks.push(fn);
+  if (!fyCloseHooks.includes(fn)) {
+    fyCloseHooks.push(fn);
+  }
 }
 
 export function clearFYCloseHooks(): void {
@@ -42,11 +45,9 @@ export function clearFYCloseHooks(): void {
 
 /**
  * Core Phase 1/2 Year-End status finalizer (runs inside caller's safeTransaction).
- * Updates FY status to CLOSED, dispatches extension hooks, logs FY_CLOSED,
- * and records the archive metadata in audit_archive_index.
- *
- * NOTE (FIX-V710-4 & FIX-V715-15): The superseded v7.7 bespoke DELETE SQL is removed.
- * The async closeFY() orchestrator MUST call purgeExpiredAuditLogs() AFTER this tx commits.
+ * Updates FY status to CLOSED, logs FY_CLOSED, inserts audit_archive_index, and logs FY_ARCHIVE_INDEXED.
+ * NOTE (FIX-V710-4 / FIX-CLOSEFY-AUDITGATE-1): Never runs DELETE FROM audit_logs inside tx.
+ * The async closeFY() orchestrator calls purgeExpiredAuditLogs() after commit & lease release.
  */
 export function closeCoreFY(
   tx: DrizzleTransaction,
@@ -64,7 +65,6 @@ export function closeCoreFY(
   if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
   if (fy.status !== 'ACTIVE') throw new Error(ERR.FY_NOT_ACTIVE);
 
-  // Close FY in repository
   if (typeof (fyRepository as any).close === 'function') {
     (fyRepository as any).close(targetTx, fyId, firmId);
   } else if ((fyRepository as any).updateStatus.length >= 4) {
@@ -73,16 +73,10 @@ export function closeCoreFY(
     (fyRepository as any).updateStatus(targetTx, fyId, 'CLOSED');
   }
 
-  // Dispatch registered extension hooks if not skipped
   if (!skipHooks) {
     for (const hook of fyCloseHooks) {
       try {
-        const res = hook(targetTx, firmId, fyId);
-        if (res && typeof (res as any).catch === 'function') {
-          (res as any).catch((err: any) => {
-            console.error('[closeCoreFY] FY close hook error:', err);
-          });
-        }
+        hook(targetTx, firmId, fyId);
       } catch (err) {
         console.error('[closeCoreFY] FY close hook error:', err);
       }
@@ -120,10 +114,6 @@ export function closeCoreFY(
   });
 }
 
-/**
- * Canonical FY resolution function (RESOLVE-TRANSACTION-FYID / Step 2 & 5)
- * Disallows entries in closed financial years.
- */
 export function resolveTransactionFyId(
   firmId: string,
   entryDate: string,

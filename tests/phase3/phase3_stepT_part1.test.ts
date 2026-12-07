@@ -608,6 +608,7 @@ describe('STEP T — TEST SUITE — Part 1 (T1–T21)', () => {
         id TEXT PRIMARY KEY NOT NULL,
         firm_id TEXT NOT NULL,
         design_id TEXT NOT NULL,
+        category_id TEXT,
         purity_percent REAL NOT NULL,
         purity_karat REAL NOT NULL,
         metal TEXT NOT NULL,
@@ -629,6 +630,7 @@ describe('STEP T — TEST SUITE — Part 1 (T1–T21)', () => {
         reason TEXT,
         quantity INTEGER,
         weight_mg INTEGER,
+        credit_note_id TEXT,
         timestamp TEXT NOT NULL
       );
 

@@ -1,15 +1,10 @@
-// app/settings/close-fy.tsx — Phase 1 v8.0 & Phase 2 Canonical Screen
-// Implements CLOSE-FY-FLOW (Step 5), FIX-V710-4, FIX-V742-3 (share: false), FIX-V745-1/2 (kind: 'FYCLOSE'), FIX-V80-8
+// app/settings/close-fy.tsx — Phase 1 v8.1 & Phase 2 v2.59 Canonical Screen
+// Implements STEP 5.5 CLOSE-FY-FLOW, FIX-BANNER-SETSTATE-1 (v1.83), FIX-P2-MIRROR-DIALOG-1 (v2.02),
+// FIX-CLOSEFY-PURGECALL-1 (v2.43: purge runs inside closeFY() only), FIX-FYCLOSE-BACKUP-ARGS-1 (v2.50),
+// FIX-FYCLOSE-DRAFTURD-1 (v2.58).
 
 import React, { useState, useEffect } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ActivityIndicator,
-  Alert,
-  TextInput,
-} from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator, Alert, TextInput } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -22,7 +17,7 @@ import { useSession } from '@/hooks/useSession';
 import { useFyBannerStore } from '@/store/phase1/fyBannerStore';
 import { fyInventoryService } from '@/services/phase2/fyInventoryService';
 import { backupService } from '@/services/phase1/backupService';
-import { purgeExpiredAuditLogs } from '@/services/phase1/auditRetentionService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import '@/services/phase2/inventoryBackupService';
 import '@/services/phase3/billingBackupService';
 import '@/services/phase4/goldIntelligenceBackupService';
@@ -72,12 +67,9 @@ export default function CloseFYScreen() {
           setIssues(result.issues);
           setCanClose(result.canClose);
         }
-      } catch (e: any) {
+      } catch (e: unknown) {
         if (mounted) {
-          Alert.alert(
-            'Verification Error',
-            e.message || 'Failed to complete pre-close audit.'
-          );
+          Alert.alert('Verification Error', getUserFriendlyErrorMessage(e));
         }
       } finally {
         if (mounted) setLoading(false);
@@ -111,11 +103,8 @@ export default function CloseFYScreen() {
         : '';
       setBackupPathInfo(`${result.filePath} · ${kbSize}${mirrorText}`);
       setStep(3);
-    } catch (e: any) {
-      Alert.alert(
-        'Backup Failed',
-        e.message || 'Backup failed. Financial year closing cancelled for database safety.'
-      );
+    } catch (e: unknown) {
+      Alert.alert('Backup Failed', getUserFriendlyErrorMessage(e));
     } finally {
       setIsBackingUp(false);
     }
@@ -133,20 +122,16 @@ export default function CloseFYScreen() {
 
     setIsClosing(true);
     try {
+      // closeFY() executes the single post-commit purgeExpiredAuditLogs() call internally (FIX-CLOSEFY-PURGECALL-1)
       await fyInventoryService.closeFY(activeFY.id, activeFirmId);
 
-      // FIX-V710-4: Run canonical gated audit retention purge after FY close commits (non-blocking)
-      void purgeExpiredAuditLogs().catch(console.error);
-
+      // FIX-BANNER-SETSTATE-1 (v1.83): strictly after awaited closeFY() resolves
       useFyBannerStore.getState().setBannerVisible(false);
 
       await refreshSession();
       setStep(4);
-    } catch (e: any) {
-      Alert.alert(
-        'Close Operation Failed',
-        e.message || 'An error occurred while locking the financial year.'
-      );
+    } catch (e: unknown) {
+      Alert.alert('Close Operation Failed', getUserFriendlyErrorMessage(e));
       setIsClosing(false);
     }
   };
@@ -185,9 +170,7 @@ export default function CloseFYScreen() {
         <View style={[s.stepIconCircle, { backgroundColor: `${colors.vjAccent}15` }]}>
           <ShieldCheck size={32} color={colors.vjAccent} />
         </View>
-        <Text style={[s.headerTitle, { color: colors.vjText }]}>
-          Step 1: Database Integrity
-        </Text>
+        <Text style={[s.headerTitle, { color: colors.vjText }]}>Step 1: Database Integrity</Text>
         <Text style={[s.headerDesc, { color: colors.vjText }]}>
           Running constitutional pre-close checks for {activeFY.label}
         </Text>
@@ -204,14 +187,14 @@ export default function CloseFYScreen() {
         ) : issues.length === 0 ? (
           <View style={s.successBox}>
             <CheckCircle2 size={24} color="#15803d" />
-            <Text style={s.successText}>
-              All checks passed. Ready to proceed with backup.
-            </Text>
+            <Text style={s.successText}>All checks passed. Ready to proceed with backup.</Text>
           </View>
         ) : (
           <View>
             <Text style={[s.issueWarningTitle, { color: colors.vjText }]}>
-              Please resolve these ledger discrepancies first:
+              {canClose
+                ? 'Advisory warnings (closing permitted):'
+                : 'Please resolve these blocking items first:'}
             </Text>
             {issues.map((i, idx) => (
               <View
@@ -224,8 +207,17 @@ export default function CloseFYScreen() {
                   <AlertTriangle size={18} color="#D97706" style={{ marginTop: 2 }} />
                 )}
                 <View style={{ flex: 1 }}>
-                  <Text style={[s.issueCode, { color: colors.vjText }]}>{i.code}</Text>
-                  <Text style={[s.issueMessage, { color: colors.vjText }]}>{i.message}</Text>
+                  <Text
+                    style={[
+                      s.issueSeverityLabel,
+                      { color: i.severity === 'CRITICAL' ? '#ef4444' : '#B45309' },
+                    ]}
+                  >
+                    {i.severity === 'CRITICAL' ? 'Blocking Issue' : 'Warning'}
+                  </Text>
+                  <Text style={[s.issueMessage, { color: colors.vjText }]}>
+                    {i.message || getUserFriendlyErrorMessage(i.code)}
+                  </Text>
                 </View>
               </View>
             ))}
@@ -276,9 +268,7 @@ export default function CloseFYScreen() {
         <View style={[s.stepIconCircle, { backgroundColor: '#fee2e2' }]}>
           <ShieldAlert size={32} color="#ef4444" />
         </View>
-        <Text style={[s.headerTitle, { color: '#ef4444' }]}>
-          Step 3: Point of No Return
-        </Text>
+        <Text style={[s.headerTitle, { color: '#ef4444' }]}>Step 3: Point of No Return</Text>
         <Text style={[s.headerDesc, { color: colors.vjText }]}>
           Type CLOSE below to permanently finalize and lock {activeFY.label}.
         </Text>
@@ -312,7 +302,6 @@ export default function CloseFYScreen() {
           </View>
         )}
 
-        {/* FIX-V80-8: Non-blocking notice when FY-close backup has no public mirror copy */}
         {!mirroredToPublic && (
           <View style={s.localOnlyNotice}>
             <AlertTriangle size={16} color="#B45309" style={{ marginTop: 1 }} />
@@ -386,11 +375,7 @@ export default function CloseFYScreen() {
               ]}
             >
               <Text
-                style={[
-                  s.stepText,
-                  { color: colors.vjText },
-                  step >= num && s.stepTextActive,
-                ]}
+                style={[s.stepText, { color: colors.vjText }, step >= num && s.stepTextActive]}
               >
                 {num}
               </Text>
@@ -481,8 +466,14 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     paddingBottom: 12,
   },
-  issueCode: { fontSize: 12, fontWeight: '800', marginBottom: 2, fontFamily: 'monospace' },
-  issueMessage: { fontSize: 12.5, lineHeight: 18, opacity: 0.75 },
+  issueSeverityLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+    marginBottom: 2,
+  },
+  issueMessage: { fontSize: 12.5, lineHeight: 18, opacity: 0.8 },
   infoCardText: {
     textAlign: 'center',
     marginBottom: 20,

@@ -324,6 +324,36 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      CREATE TABLE IF NOT EXISTS urd_purchases (
+        id TEXT PRIMARY KEY NOT NULL,
+        firm_id TEXT NOT NULL,
+        fy_id TEXT NOT NULL,
+        urd_number TEXT,
+        purchase_date TEXT NOT NULL,
+        customer_id TEXT,
+        customer_name TEXT NOT NULL,
+        customer_address TEXT,
+        customer_mobile TEXT,
+        customer_aadhaar TEXT,
+        customer_pan TEXT,
+        metal_type TEXT NOT NULL,
+        gross_weight_mg INTEGER NOT NULL,
+        purity_percent REAL NOT NULL,
+        fine_weight_mg INTEGER NOT NULL,
+        purity_rounding_delta_mg INTEGER NOT NULL DEFAULT 0,
+        rate_per_gram_paise INTEGER NOT NULL,
+        total_value_paise INTEGER NOT NULL,
+        payment_mode TEXT NOT NULL,
+        bank_account_id TEXT,
+        old_metal_lot_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'DRAFT',
+        cancelled_at TEXT,
+        cancel_reason TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS financial_years (
         id TEXT PRIMARY KEY NOT NULL,
         firm_id TEXT NOT NULL,

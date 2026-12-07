@@ -1,41 +1,35 @@
-// services/phase2/fyInventoryService.ts — Phase 2 v2.34 Canonical Inventory FY Service
-// Implements Step 5.5 (CLOSE-FY-FLOW), FIX-CLOSEF-1 (v1.37), FIX-CLOSEF-2 (v1.95),
-// FIX-OLDGOLD-METAL-CLOSEFY-1 (v2.26), FIX-CLOSEFY-VERIFY-SYNC-1 (v1.82), FIX-P2-SYNC-CONTRACT-1 (v1.81),
-// and FIX-OLDMETAL-VOID-1 (v2.33 / v2.34)
+// services/phase2/fyInventoryService.ts — Phase 2 v2.59 Canonical Inventory FY Service
+// Implements STEP 5.5, P2-13 FY close hook summing + silver block (v2.39/v2.42/v2.49),
+// FIX-CLOSEFY-PURGECALL-1 (v2.43), FIX-SAFETX-1 (v2.50), FIX-FYCLOSE-DRAFTURD-1 (v2.58).
 
-import db, { db as dbNamed } from '@/db/client';
+import db from '@/db/client';
+import { safeTransaction } from '@/db/safeTransaction';
 import { fyRepository } from '@/repositories/phase1/fyRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { fyInventoryRepository } from '@/repositories/phase2/fyInventoryRepository';
+import { urdPurchaseRepository } from '@/repositories/phase2/urdPurchaseRepository';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
 import { phase2VerifyService } from '@/services/phase2/inventoryVerifyService';
 import { fyCoreService, fyCloseHooks } from '@/services/phase1/fyService';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
-import type { DrizzleTransaction, VerifyIssue } from '@/types/phase2/phase2.types';
+import type {
+  DrizzleTransaction,
+  FYCloseHookResult,
+  VerifyIssue,
+} from '@/types/phase2/phase2.types';
 import { ERR } from '@/constants/errorCodes';
 
-type DbOrTx = any;
+const PHANTOM_VERIFY_CODE = 'FY_CLOSE_BLOCKED_PHANTOM_ITEMS';
 
-function getDb(customTx?: any): DbOrTx {
-  if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
-    return customTx;
-  }
-  const fallback = dbNamed || db;
-  return (fallback as any)?.db ? (fallback as any).db : fallback;
-}
-
-/**
- * Computes opening fine weight balances across Karigars, Refineries, and Old Metal Lots.
- * Delegated to fyInventoryRepository.getYearEndFineBalances.
- */
 export function computeFYInventoryBalances(tx: DrizzleTransaction, firmId: string) {
   return fyInventoryRepository.getYearEndFineBalances(tx, firmId);
 }
 
 /**
- * Pre-close checks verifying no DRAFT items or critical inventory verification issues exist.
+ * Pre-close checks verifying FY ownership/status, zero DRAFT items, zero DRAFT URDs (v2.58),
+ * zero unreconciled phantoms, and zero CRITICAL verify findings.
  */
 export async function preCloseChecks(
   fyId: string,
@@ -65,40 +59,49 @@ export async function preCloseChecks(
     });
   }
 
+  // Blocking condition 1: DRAFT items (resolve via publish or deleteItem())
   const draftCount = fyInventoryRepository.getDraftItemCount(db, firmId);
   if (draftCount > 0) {
     issues.push({
       code: ERR.FY_CLOSE_BLOCKED_DRAFT_ITEMS,
       severity: 'CRITICAL',
-      message: `${draftCount} DRAFT items exist. Discard or publish before close.`,
+      message: `${draftCount} DRAFT item(s) exist. Publish or delete via deleteItem() before closing FY.`,
     });
   }
 
+  // Blocking condition 2 (FIX-FYCLOSE-DRAFTURD-1, v2.58): DRAFT URD purchases in this FY
+  const draftUrds = await urdPurchaseRepository.findDraftByFyId(firmId, fyId);
+  if (draftUrds.length > 0) {
+    issues.push({
+      code: ERR.FY_CLOSE_BLOCKED_DRAFT_URDS,
+      severity: 'CRITICAL',
+      message: `${draftUrds.length} DRAFT URD purchase(s) exist in this FY. Confirm or cancel them before closing FY.`,
+    });
+  }
+
+  // Blocking condition 3: Phantom items + other CRITICAL verify issues
   const verifyResult = await phase2VerifyService.runVerify(firmId);
   const criticalIssues = verifyResult.filter((i: VerifyIssue) => i.severity === 'CRITICAL');
 
-  const phantomBlock = criticalIssues.find((i: VerifyIssue) => i.code === ERR.FY_CLOSE_BLOCKED_PHANTOM_ITEMS);
+  const phantomBlock = criticalIssues.find((i: VerifyIssue) => i.code === PHANTOM_VERIFY_CODE);
   if (phantomBlock) {
     issues.push({
-      code: ERR.FY_CLOSE_BLOCKED_PHANTOM_ITEMS,
+      code: PHANTOM_VERIFY_CODE,
       severity: 'CRITICAL',
       message: phantomBlock.message,
     });
   }
 
-  const remainingCritical = criticalIssues.filter(
-    (i: VerifyIssue) => i.code !== ERR.FY_CLOSE_BLOCKED_PHANTOM_ITEMS
-  );
+  const remainingCritical = criticalIssues.filter((i: VerifyIssue) => i.code !== PHANTOM_VERIFY_CODE);
   if (remainingCritical.length > 0) {
     issues.push({
       code: ERR.FY_CLOSE_BLOCKED_CRITICAL_VERIFY,
       severity: 'CRITICAL',
-      message: `${remainingCritical.length} CRITICAL verify issues must be resolved first.`,
+      message: `${remainingCritical.length} CRITICAL verify issue(s) must be resolved first.`,
     });
   }
 
-  // FIX-MIGRATION-CROSSFY-1 (v5.18): Karigar outstanding balances carry forward across FYs.
-  // Emits WARNING (not CRITICAL) so FY close is not blocked.
+  // Non-blocking WARNING: karigar outstanding balances carry forward across FY
   try {
     const karigarBal = fyInventoryRepository.getKarigarOutstandingFineWeightMg(db, firmId);
     if (karigarBal > 0) {
@@ -108,35 +111,28 @@ export async function preCloseChecks(
         message: `Karigars have ${karigarBal}mg fine metal outstanding. Balances will carry forward across FY.`,
       });
     }
-  } catch {}
+  } catch {
+    // Non-fatal advisory check
+  }
 
   const hasCritical = issues.some((i: VerifyIssue) => i.severity === 'CRITICAL');
   return { canClose: !hasCritical, issues };
 }
 
 /**
- * Executes the complete Year-End Financial Year close orchestrator with Phase 2 inventory accounting.
+ * Year-End Financial Year close orchestrator (STEP 5.5, v2.59).
+ * Acquires LeaseType.WRITE, runs verify outside tx, executes all DB mutations synchronously inside
+ * safeTransaction(), releases the lease, and runs one post-commit purgeExpiredAuditLogs() call.
  */
 export async function closeFY(fyId: string, firmId: string): Promise<void> {
   await leaseService.assertNoActiveLease(); // GUARD 1
   safeModeService.assertNotInSafeMode();     // GUARD 2
 
-  let leaseId: string;
-  try {
-    leaseId = await leaseService.acquire('WRITE', firmId);
-  } catch (err: any) {
-    if (
-      err?.message === ERR.WRITE_LEASE_NOT_IMPLEMENTED ||
-      err?.message?.startsWith(ERR.WRITE_LEASE_NOT_IMPLEMENTED)
-    ) {
-      leaseId = await leaseService.acquire('FY_CLOSE' as any, firmId);
-    } else {
-      throw err;
-    }
-  }
+  const leaseId = await leaseService.acquire('WRITE', firmId);
+  let committed = false;
 
   try {
-    // FIX-CLOSEFY-VERIFY-SYNC-1 (v1.82): Pre-close verify runs OUTSIDE transaction
+    // FIX-CLOSEFY-VERIFY-SYNC-1 (v1.82): async verify runs outside tx while WRITE lease is held
     const verifyIssues = await phase2VerifyService.runVerify(firmId);
     if (verifyIssues.some((i: VerifyIssue) => i.severity === 'CRITICAL')) {
       throw new Error(ERR.FY_CLOSE_BLOCKED_CRITICAL_VERIFY);
@@ -144,14 +140,13 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
 
     let deviceId: string;
     try {
-      deviceId = await getDeviceId();
+      deviceId = getDeviceId();
     } catch {
       deviceId = 'DEV-DEVICE-ID';
     }
 
-    const targetDb = getDb();
-
-    await targetDb.transaction(async (tx: any) => {
+    // FIX-SAFETX-1 (v2.50): strictly synchronous safeTransaction() callback
+    safeTransaction((tx) => {
       const fy =
         fyRepository.getById(tx, firmId, fyId) ??
         fyRepository.getById(tx, fyId, firmId) ??
@@ -163,37 +158,46 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
       const draftCount = fyInventoryRepository.getDraftItemCount(tx, firmId);
       if (draftCount > 0) throw new Error(ERR.FY_CLOSE_BLOCKED_DRAFT_ITEMS);
 
-      // Phase 2 Fine Metal Inventory Balances via native repository aggregation
-      const fineBalances = fyInventoryRepository.getYearEndFineBalances(tx, firmId);
+      // FIX-FYCLOSE-DRAFTURD-1 (v2.58): block closing FY if any DRAFT URD exists in this year
+      const draftUrds = urdPurchaseRepository.findDraftByFyId(tx, firmId, fyId);
+      if (draftUrds.length > 0) throw new Error(ERR.FY_CLOSE_BLOCKED_DRAFT_URDS);
 
-      // GAP-FY-HOOK-TYPE v1.8 — FYCloseHook return type and registration pattern
-      // closeFY() hook loop — accumulates results before writing FY_CLOSE_FINE_BALANCE audit:
-      let karigarOutstandingFineMg = fineBalances.karigarOutstandingFineMg ?? 0;
-      let refineryOutstandingFineMg = fineBalances.refineryOutstandingFineMg ?? 0;
-      for (const hook of fyCloseHooks) {
-        const result = await hook(tx, firmId, fyId);
-        if (result && typeof result === 'object') {
-          if (result.karigarOutstandingFineMg !== undefined) {
-            karigarOutstandingFineMg = result.karigarOutstandingFineMg;
-          }
-          if (result.refineryOutstandingFineMg !== undefined) {
-            refineryOutstandingFineMg = result.refineryOutstandingFineMg;
+      // Open lot fine weights (RECEIVED + PENDING only, stored fineWeightMg verbatim)
+      const openGoldLotFineMg = fyInventoryRepository.getOpenGoldLotFineWeightMg(tx, firmId);
+      const openSilverLotFineMg = fyInventoryRepository.getOpenSilverLotFineWeightMg(tx, firmId);
+
+      // GAP-I4 + FIX-P2-FYHOOK-1 (v2.39) + FIX-KARIGAR-TESTGAP-1 (v2.19):
+      // Sum per-metal outstanding fine figures across registered Phase 4 hooks (0 when none registered)
+      let karigarOutstandingFineMg = 0;
+      let refineryOutstandingFineMg = 0;
+      let silverKarigarOutstandingFineMg = 0;
+      let silverRefineryOutstandingFineMg = 0;
+
+      if (fyCloseHooks.length === 0) {
+        console.warn(
+          '[FY_CLOSE_NO_HOOKS] closeFY() running with zero registered FY close hooks — karigar/refinery opening fine balances default to 0.'
+        );
+      } else {
+        for (const hook of fyCloseHooks) {
+          const result = hook(tx as any, firmId, fyId) as FYCloseHookResult | void;
+          if (result && typeof result === 'object') {
+            karigarOutstandingFineMg += Number(result.karigarOutstandingFineMg) || 0;
+            refineryOutstandingFineMg += Number(result.refineryOutstandingFineMg) || 0;
+            if (result.silver) {
+              silverKarigarOutstandingFineMg += Number(result.silver.karigarOutstandingFineMg) || 0;
+              silverRefineryOutstandingFineMg +=
+                Number(result.silver.refineryOutstandingFineMg) || 0;
+            }
           }
         }
       }
 
       const totalOpeningFineMg =
-        karigarOutstandingFineMg +
-        refineryOutstandingFineMg +
-        (fineBalances.openGoldLotFineMg ?? 0);
+        karigarOutstandingFineMg + refineryOutstandingFineMg + openGoldLotFineMg;
+      const silverTotalOpeningFineMg =
+        silverKarigarOutstandingFineMg + silverRefineryOutstandingFineMg + openSilverLotFineMg;
 
-      const fineBalanceComponents = {
-        ...fineBalances,
-        karigarOutstandingFineMg,
-        refineryOutstandingFineMg,
-        totalOpeningFineMg,
-      };
-
+      // FIX-FYCLOSE-AUDIT-SILVER-1 (v2.42) + FIX-STEPR-FYCLOSE-NAMES-1 (v2.49)
       auditRepository.log(tx, {
         eventType: 'FY_CLOSE_FINE_BALANCE',
         firmId,
@@ -202,15 +206,47 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
         payload: {
           fyId,
           closedAt: now(),
-          fineBalanceComponents,
+          fineBalanceComponents: {
+            karigarOutstandingFineMg,
+            refineryOutstandingFineMg,
+            openGoldLotFineMg,
+            totalOpeningFineMg,
+            silver: {
+              karigarOutstandingFineMg: silverKarigarOutstandingFineMg,
+              refineryOutstandingFineMg: silverRefineryOutstandingFineMg,
+              openLotFineMg: openSilverLotFineMg,
+              totalOpeningFineMg: silverTotalOpeningFineMg,
+            },
+          },
         },
       });
 
-      // Core Phase 1 status transition, archive indexing, hook dispatch, and audit prune
-      fyCoreService.closeCoreFY(tx, firmId, fyId, deviceId, true);
+      // Phase 1 status update -> CLOSED, FY_CLOSED log, audit_archive_index insert, FY_ARCHIVE_INDEXED log
+      fyCoreService.closeCoreFY(tx as any, firmId, fyId, deviceId, true);
     });
+
+    committed = true;
   } finally {
     await leaseService.release(leaseId);
+  }
+
+  // FIX-CLOSEFY-PURGECALL-1 (v2.43): ONE post-commit, post-lease call to purgeExpiredAuditLogs().
+  // Non-fatal on error because app bootstrap retries it; never runs if FY close failed.
+  if (committed) {
+    try {
+      const retentionMod = require('@/services/phase1/auditRetentionService');
+      const purgeFn =
+        retentionMod.purgeExpiredAuditLogs ??
+        retentionMod.auditRetentionService?.purgeExpiredAuditLogs;
+      if (typeof purgeFn === 'function') {
+        await purgeFn();
+      }
+    } catch (err) {
+      console.warn(
+        '[closeFY] Post-commit purgeExpiredAuditLogs() failed (non-fatal; retries at bootstrap):',
+        err
+      );
+    }
   }
 }
 

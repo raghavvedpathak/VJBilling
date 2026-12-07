@@ -1,4 +1,4 @@
-// services/index.ts — Phase 1–4 Barrel Exports
+// services/index.ts — Phase 1–4 Barrel Exports (Phase 2 v2.59 Seams Wired)
 
 export * from './phase1/auditRetentionService';
 export * from './phase1/auditService';
@@ -56,13 +56,24 @@ export {
   karigarService,
   type KarigarOutcome,
 } from './phase2/karigarService';
-export * from './phase2/looseStockService';
+export {
+  looseStockService,
+  getLooseStockLots,
+  getLooseStockLotById,
+  getLooseStockLotEvents,
+} from './phase2/looseStockService';
 export {
   oldMetalLotService,
   oldGoldLotService,
+  computeOldMetalStage,
+  getOldMetalLotsForInventory,
   findAvailableForIssuance,
+  findAvailableForRefinery,
+  findBySaleInvoiceId,
+  createOldMetalLotTx,
   createOldMetalLot,
   createOldGoldLot,
+  updateOldMetalLotStatusTx,
   updateOldMetalLotStatus,
   updateOldGoldLotStatus,
   getOldMetalLotById,

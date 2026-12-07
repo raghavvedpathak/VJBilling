@@ -1,6 +1,6 @@
-// app/settings/audit-logs.tsx — Phase 1 v8.0 & Phase 2 Canonical Screen
+// app/settings/audit-logs.tsx — Phase 1 v8.1 & Phase 2 v2.59 Canonical Screen
 // Obeys Step 1 Layer Hierarchy (UI -> auditService -> auditRepository)
-// Enhanced: Modern Luxury UI, Timeline Date Grouping, Real-time Search & Multi-format Export (PDF, TXT, CSV)
+// Aligned with STEP R Audit Viewer Label Requirements (FIX-AUDITLABEL-LOOSE-1, FIX-AUDITLABEL-URD-1).
 
 import React, { useState, useEffect, useMemo, memo, useRef } from 'react';
 import {
@@ -50,15 +50,17 @@ import {
   CheckCircle2,
 } from 'lucide-react-native';
 import { format, parseISO } from 'date-fns';
-import { getThemeColors, COLORS } from '@/constants/theme';
+import { getThemeColors } from '@/constants/theme';
 import { HeaderPill, GlassCard } from '@/components/ui/Glass';
 
 const ToggleHandlerRef = React.createContext<React.MutableRefObject<(id: string) => void> | null>(
   null
 );
 
-// Canonical Plain English Event Title Mapping (Phase 1 v8.0 + Phase 2)
+// Canonical Plain English Event Title Mapping (Phase 1 v8.1 + Phase 2 v2.59 STEP R)
+// Any unmapped token falls back to the raw token verbatim per FIX-AUDITLABEL-URD-1.
 const EVENT_MAPPING: Record<string, string> = {
+  // Phase 1 Core
   FIRM_CREATED: 'New Firm Profile Created',
   FIRM_UPDATED: 'Firm Profile Details Updated',
   FIRM_SWITCHED: 'Switched Active Firm',
@@ -91,9 +93,7 @@ const EVENT_MAPPING: Record<string, string> = {
   PIN_CHANGED: 'Security PIN Updated',
   PIN_SKIPPED: 'Security PIN Deferred',
 
-  // Phase 2 Stock & Transactions
-  URD_PURCHASE_CREATED: 'Unregistered Purchase Logged',
-  URD_PURCHASE_CONFIRMED: 'Unregistered Purchase Confirmed',
+  // Phase 2 v2.59 Stock, Loose Stock, URD, Phantom & Sequence Admin (STEP R Exact Labels)
   CATEGORY_CREATED: 'New Category Added',
   CATEGORY_UPDATED: 'Category Details Updated',
   CATEGORY_SOFT_DELETED: 'Category Removed',
@@ -101,23 +101,39 @@ const EVENT_MAPPING: Record<string, string> = {
   DESIGN_UPDATED: 'Design Details Updated',
   DESIGN_SOFT_DELETED: 'Design Removed',
   STONE_CREATED: 'Stone Master Added',
+  GEMSTONE_LOT_CREATED: 'Gemstone Lot Added',
+  GEMSTONE_LOT_STATUS_CHANGED: 'Gemstone Lot Status Updated',
   ITEM_CREATED: 'New Stock Item Added',
   HUID_ADDED: 'HUID Tag Assigned',
+  HUID_CORRECTED: 'HUID Tag Corrected',
   ITEM_STATUS_CHANGED: 'Stock Item Status Updated',
   WEIGHT_ADJUSTED: 'Stock Weight Adjusted',
   BARCODE_REPRINTED: 'Barcode Label Reprinted',
-  OLD_GOLD_LOT_CREATED: 'Old Gold Lot Added',
-  OLD_GOLD_LOT_STATUS_CHANGED: 'Old Gold Lot Status Updated',
-  FY_CLOSE_FINE_BALANCE: 'Fine Gold Balance Closed',
-  FY_ARCHIVE_INDEXED: 'Financial Year Archived',
-  ITEM_DELETED: 'Stock Item Deleted',
-  METAL_SOURCE_CORRECTED: 'Metal Source Corrected',
-  HUID_CORRECTED: 'HUID Tag Corrected',
-  GEMSTONE_LOT_CREATED: 'Gemstone Lot Added',
-  GEMSTONE_LOT_STATUS_CHANGED: 'Gemstone Lot Status Updated',
   ITEM_EDITED: 'Stock Item Details Edited',
+  ITEM_DELETED: 'Stock Item Deleted',
+  DRAFT_ITEM_DISCARDED: 'Draft Item Discarded',
+  METAL_SOURCE_CORRECTED: 'Metal Source Corrected',
   ITEM_SENT_TO_KARIGAR: 'Item Issued to Karigar',
   ITEM_RETURNED_FROM_KARIGAR: 'Item Received from Karigar',
+  OLD_METAL_LOT_CREATED: 'Old Metal Lot Added',
+  OLD_METAL_LOT_STATUS_CHANGED: 'Old Metal Lot Status Updated',
+  OLD_GOLD_LOT_CREATED: 'Old Metal Lot Added',
+  OLD_GOLD_LOT_STATUS_CHANGED: 'Old Metal Lot Status Updated',
+  FY_CLOSE_FINE_BALANCE: 'Fine Metal Balance Closed',
+  FY_ARCHIVE_INDEXED: 'Financial Year Archived',
+
+  // FIX-AUDITLABEL-LOOSE-1 (v2.36/v2.37) & FIX-AUDITLABEL-URD-1 (v2.57) Required Labels
+  LOOSE_STOCK_ADDED: 'Loose Stock Added',
+  LOOSE_STOCK_SOLD: 'Loose Stock Sold',
+  LOOSE_STOCK_RESTORED: 'Loose Stock Restored',
+  URD_PURCHASE_CREATED: 'URD Purchase Created',
+  URD_PURCHASE_CONFIRMED: 'URD Purchase Confirmed',
+  URD_PURCHASE_CANCELLED: 'URD Purchase Cancelled',
+  SEQUENCE_COUNTER_REPAIRED: 'Sequence Counter Repaired',
+  SKU_CHANGED: 'SKU Changed',
+  ITEM_ENTRY_DATE_CORRECTED: 'Item Entry Date Corrected',
+  PHANTOM_ITEM_CREATED: 'Phantom Item Created',
+  PHANTOM_RECONCILED: 'Phantom Item Reconciled',
 };
 
 const formatBytes = (bytes?: number): string => {
@@ -205,9 +221,16 @@ function getEventMeta(type: string, colors: ReturnType<typeof getThemeColors>) {
     type.includes('DESIGN') ||
     type.includes('KARIGAR') ||
     type.includes('GOLD') ||
+    type.includes('METAL') ||
     type.includes('GEMSTONE') ||
+    type.includes('STONE') ||
     type.includes('WEIGHT') ||
-    type.includes('HUID')
+    type.includes('HUID') ||
+    type.includes('LOOSE_STOCK') ||
+    type.includes('PHANTOM') ||
+    type.includes('SKU') ||
+    type.includes('BARCODE') ||
+    type.includes('SEQUENCE_COUNTER')
   ) {
     return {
       category: 'Stock & Inventory',
@@ -279,11 +302,45 @@ function getHumanSummary(eventType: string, payload: Record<string, any>): strin
     case 'PIN_SKIPPED':
       return 'PIN setup deferred during initial boot.';
     case 'URD_PURCHASE_CREATED':
-      return `Logged unregistered purchase for customer ${
+      return `Created URD purchase for ${
         payload.customerName || 'Customer'
-      } (${formatCurrencyPaise(payload.totalValuePaise)}).`;
+      } (${formatWeightMg(payload.grossWeightMg)} · ${formatCurrencyPaise(payload.totalValuePaise)}).`;
     case 'URD_PURCHASE_CONFIRMED':
-      return `Confirmed URD purchase voucher for customer ${payload.customerName || 'Customer'}.`;
+      return `Confirmed URD voucher ${payload.urdNumber || ''} (${formatCurrencyPaise(
+        payload.totalValuePaise
+      )}).`;
+    case 'URD_PURCHASE_CANCELLED':
+      return `Cancelled URD ${payload.urdNumber || 'draft'} (${formatCurrencyPaise(
+        payload.totalValuePaise
+      )}). Reason: ${payload.reason || 'Not specified'}.`;
+    case 'LOOSE_STOCK_ADDED':
+      return `Added ${payload.pieceCount || 0} pcs (${formatWeightMg(
+        payload.totalWeightMg
+      )}) to loose stock pool.`;
+    case 'LOOSE_STOCK_SOLD':
+      return `Sold ${payload.qtySold || 0} pcs (${formatWeightMg(
+        payload.weightSoldMg
+      )}) from loose stock pool.`;
+    case 'LOOSE_STOCK_RESTORED':
+      return `Restored ${payload.qtyReturned || 0} pcs (${formatWeightMg(
+        payload.weightReturnedMg
+      )}) to loose stock pool via credit note.`;
+    case 'SEQUENCE_COUNTER_REPAIRED':
+      return `Raised sequence counter ${payload.counterId || ''} from ${payload.oldSeq ?? 0} to ${
+        payload.newSeq ?? 0
+      }.`;
+    case 'SKU_CHANGED':
+      return `Updated SKU from ${payload.oldSku || 'N/A'} to ${payload.newSku || 'N/A'} after entry date correction.`;
+    case 'ITEM_ENTRY_DATE_CORRECTED':
+      return `Corrected item entry date (${payload.skuChanged ? 'SKU updated' : 'same month, SKU unchanged'}).`;
+    case 'PHANTOM_ITEM_CREATED':
+      return `Created phantom stock item (SKU: ${payload.sku || 'N/A'}, Net: ${formatWeightMg(
+        payload.netWeightMg
+      )}).`;
+    case 'PHANTOM_RECONCILED':
+      return `Reconciled phantom ${payload.phantomSku || ''} with real stock ${
+        payload.realItemSku || ''
+      } (${formatWeightMg(payload.netWeightMg)}).`;
     case 'CATEGORY_CREATED':
       return `Added new product category "${payload.name || 'Category'}" to store master.`;
     case 'DESIGN_CREATED':
@@ -291,17 +348,51 @@ function getHumanSummary(eventType: string, payload: Record<string, any>): strin
         payload.code || 'N/A'
       }) to store master.`;
     case 'ITEM_CREATED':
-      return `Added new stock item (SKU: ${payload.sku || 'N/A'}, Gross: ${formatWeightMg(
-        payload.grossWeightMg
-      )}) to inventory.`;
+      return `Added new stock item (SKU: ${payload.sku || 'N/A'}, Net: ${formatWeightMg(
+        payload.netWeightMg
+      )}, Fine: ${formatWeightMg(payload.fineWeightMg)}) to inventory.`;
     case 'HUID_ADDED':
       return `Assigned HUID tag "${payload.huid || 'N/A'}" to stock item ${payload.sku || ''}.`;
+    case 'HUID_CORRECTED':
+      return `Updated HUID on ${payload.sku || 'item'} from ${payload.oldHuid || 'none'} to ${
+        payload.newHuid || 'N/A'
+      }.`;
     case 'ITEM_STATUS_CHANGED':
-      return `Item status for ${payload.sku || 'stock item'} updated to ${payload.status || 'NEW'}.`;
+      return `Item status for ${payload.sku || 'stock item'} changed from ${
+        payload.oldStatus || 'PREV'
+      } to ${payload.newStatus || payload.status || 'NEW'}.`;
+    case 'WEIGHT_ADJUSTED':
+      return `Adjusted gross weight on ${payload.sku || 'item'} from ${formatWeightMg(
+        payload.oldGrossWeightMg
+      )} to ${formatWeightMg(payload.newGrossWeightMg)}.`;
+    case 'ITEM_DELETED':
+      return `Deleted stock item ${payload.sku || ''} (was ${payload.priorStatus || 'DRAFT'}). Reason: ${
+        payload.reason || 'Not specified'
+      }.`;
+    case 'METAL_SOURCE_CORRECTED':
+      return `Updated metal source on ${payload.sku || 'item'} from ${
+        payload.oldMetalSource || ''
+      } to ${payload.newMetalSource || ''}.`;
+    case 'OLD_METAL_LOT_CREATED':
+    case 'OLD_GOLD_LOT_CREATED':
+      return `Logged ${payload.metal || 'GOLD'} lot from ${
+        payload.receivedFrom || 'source'
+      } (Gross: ${formatWeightMg(payload.grossWeightMg)}, Fine: ${formatWeightMg(
+        payload.fineWeightMg
+      )}).`;
+    case 'OLD_METAL_LOT_STATUS_CHANGED':
+    case 'OLD_GOLD_LOT_STATUS_CHANGED':
+      return `Old metal lot status changed from ${payload.oldStatus || ''} to ${
+        payload.newStatus || ''
+      }.`;
     case 'ITEM_SENT_TO_KARIGAR':
-      return `Issued stock item ${payload.sku || 'item'} to karigar for manufacturing/polishing.`;
+      return `Issued stock item ${payload.sku || 'item'} to ${
+        payload.karigarName || 'karigar'
+      } for repair.`;
     case 'ITEM_RETURNED_FROM_KARIGAR':
-      return `Received stock item ${payload.sku || 'item'} back from karigar.`;
+      return `Received stock item ${payload.sku || 'item'} back from ${
+        payload.karigarName || 'karigar'
+      } (${payload.outcome || 'RETURNED'}).`;
     case 'AUDIT_RETENTION_PURGE_EXECUTED':
       return `Auto-cleanup purged ${payload.deletedCount || 0} expired log record(s) older than ${
         payload.auditRetentionDays || 30
@@ -311,7 +402,7 @@ function getHumanSummary(eventType: string, payload: Record<string, any>): strin
     case 'DEVICE_ID_CHANGED':
       return 'Linked restored database to this device identity after reinstall or migration.';
     default:
-      return `${EVENT_MAPPING[eventType] || eventType.replace(/_/g, ' ')} recorded in system log.`;
+      return `${EVENT_MAPPING[eventType] || eventType} recorded in system log.`;
   }
 }
 
@@ -352,10 +443,23 @@ const KEY_LABEL_MAPPING: Record<string, string> = {
   skippedAt: 'Skipped Timestamp',
   customerName: 'Customer Name',
   customerMobile: 'Customer Phone',
+  urdNumber: 'URD Number',
+  previousStatus: 'Previous Status',
   grossWeightMg: 'Gross Weight',
   netWeightMg: 'Net Weight',
   fineWeightMg: 'Fine Weight',
   stoneWeightMg: 'Stone Weight',
+  totalWeightMg: 'Total Weight',
+  weightSoldMg: 'Weight Sold',
+  weightReturnedMg: 'Weight Returned',
+  pieceCount: 'Piece Count',
+  qtySold: 'Qty Sold',
+  qtyReturned: 'Qty Returned',
+  counterId: 'Counter ID',
+  oldSeq: 'Previous Sequence',
+  newSeq: 'New Sequence',
+  oldSku: 'Previous SKU',
+  newSku: 'New SKU',
   ratePerGramPaise: 'Rate / Gram',
   purchaseRatePaise: 'Purchase Rate',
   totalValuePaise: 'Total Amount',
@@ -367,6 +471,8 @@ const KEY_LABEL_MAPPING: Record<string, string> = {
   metalType: 'Metal Category',
   metal: 'Metal Category',
   status: 'Current Status',
+  oldStatus: 'Previous Status',
+  newStatus: 'New Status',
   deletedCount: 'Records Cleaned',
   auditRetentionDays: 'Retention Window',
   executedAt: 'Execution Time',
@@ -394,8 +500,8 @@ const INTERNAL_KEYS_TO_HIDE = new Set([
 function getDateGroupLabel(isoStr: string, dateFormatToken: string): string {
   try {
     const d = parseISO(isoStr);
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const nowDate = new Date();
+    const today = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
     const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
     const diffDays = Math.round((today.getTime() - target.getTime()) / (1000 * 60 * 60 * 24));
 
@@ -429,7 +535,7 @@ function generateAuditPdfHtml(
       try {
         dateStr = format(parseISO(l.createdAt), `${dateFormatToken}, hh:mm a`);
       } catch {}
-      const title = EVENT_MAPPING[l.eventType] || l.eventType.replace(/_/g, ' ');
+      const title = EVENT_MAPPING[l.eventType] || l.eventType;
       let payloadObj: Record<string, any> = {};
       try {
         payloadObj = typeof l.payload === 'string' ? JSON.parse(l.payload) : l.payload || {};
@@ -507,7 +613,6 @@ function generateAuditPdfHtml(
             <span><strong>Total Records:</strong> ${logs.length}</span>
           </div>
         </div>
-
         <table>
           <thead>
             <tr>
@@ -521,7 +626,6 @@ function generateAuditPdfHtml(
             ${rows}
           </tbody>
         </table>
-
         <div class="footer">
           Confidential • Generated by VJ Billing Security Subsystem • Tamper-Evident Audit Record
         </div>
@@ -552,7 +656,7 @@ function generateAuditTxt(
     try {
       dateStr = format(parseISO(l.createdAt), `${dateFormatToken}, hh:mm a`);
     } catch {}
-    const title = EVENT_MAPPING[l.eventType] || l.eventType.replace(/_/g, ' ');
+    const title = EVENT_MAPPING[l.eventType] || l.eventType;
     let payloadObj: Record<string, any> = {};
     try {
       payloadObj = typeof l.payload === 'string' ? JSON.parse(l.payload) : l.payload || {};
@@ -650,11 +754,9 @@ const AuditLogItem = memo(
   }: AuditLogItemProps) => {
     const toggleRef = React.useContext(ToggleHandlerRef);
 
-    let dateStr = 'Unknown Date';
     let timeStr = 'Unknown Time';
     try {
       const parsedDate = parseISO(itemCreatedAt);
-      dateStr = format(parsedDate, dateFormatToken);
       timeStr = format(parsedDate, 'hh:mm a');
     } catch {
       console.error('Date formatting failed:', itemCreatedAt);
@@ -670,7 +772,8 @@ const AuditLogItem = memo(
     }
 
     const meta = getEventMeta(itemEventType, colors);
-    const humanTitle = EVENT_MAPPING[itemEventType] || itemEventType.replace(/_/g, ' ');
+    // STEP R requirement: unmapped tokens fall back to the raw token verbatim
+    const humanTitle = EVENT_MAPPING[itemEventType] || itemEventType;
     const humanSummary = getHumanSummary(itemEventType, parsedPayload);
 
     const isCurrentDevice = itemDeviceId === currentDeviceId;
@@ -703,7 +806,16 @@ const AuditLogItem = memo(
               isHighlight = true;
             } else if (k.endsWith('At') || k.endsWith('Date')) {
               formattedVal = formatIsoDateTime(String(v), dateFormatToken);
-            } else if (k === 'sku' || k === 'huid' || k === 'firmCode' || k === 'code') {
+            } else if (
+              k === 'sku' ||
+              k === 'oldSku' ||
+              k === 'newSku' ||
+              k === 'huid' ||
+              k === 'firmCode' ||
+              k === 'code' ||
+              k === 'urdNumber' ||
+              k === 'counterId'
+            ) {
               formattedVal = String(v);
               isMonospace = true;
             } else if (typeof v === 'boolean') {
@@ -742,12 +854,10 @@ const AuditLogItem = memo(
           }}
           activeOpacity={0.7}
         >
-          {/* Card Top Row */}
           <View style={s.cardHeaderRow}>
             <View style={[s.eventIconBox, { backgroundColor: meta.iconBg }]}>{meta.icon}</View>
 
             <View style={{ flex: 1, marginRight: 8 }}>
-              {/* Category & Time Line */}
               <View style={s.metaTopRow}>
                 <View
                   style={[
@@ -762,18 +872,15 @@ const AuditLogItem = memo(
                 <Text style={[s.timeText, { color: colors.vjText }]}>{timeStr}</Text>
               </View>
 
-              {/* Event Title */}
               <Text style={[s.eventTitle, { color: colors.vjText }]} numberOfLines={1}>
                 {humanTitle}
               </Text>
 
-              {/* 1-Line Preview Subtitle */}
               <Text style={[s.previewSubtitle, { color: colors.vjText }]} numberOfLines={1}>
                 {humanSummary}
               </Text>
             </View>
 
-            {/* Chevron Action */}
             <View
               style={[
                 s.chevronBox,
@@ -790,10 +897,8 @@ const AuditLogItem = memo(
             </View>
           </View>
 
-          {/* Expanded Drawer (Executive Dossier) */}
           {isExpanded && (
             <View style={[s.drawerContainer, { borderTopColor: `${colors.vjAccent}20` }]}>
-              {/* Summary Box with Accent Left Border */}
               <View
                 style={[
                   s.summaryBox,
@@ -812,7 +917,6 @@ const AuditLogItem = memo(
                 <Text style={[s.summaryText, { color: colors.vjText }]}>{humanSummary}</Text>
               </View>
 
-              {/* Recorded Particulars Grid */}
               {detailEntries.length > 0 && (
                 <View style={[s.particularsBox, { borderColor: `${colors.vjAccent}18` }]}>
                   <Text style={[s.particularsLabel, { color: colors.vjText }]}>
@@ -825,7 +929,9 @@ const AuditLogItem = memo(
                         s.particularRow,
                         {
                           borderBottomColor:
-                            idx === detailEntries.length - 1 ? 'transparent' : `${colors.vjAccent}12`,
+                            idx === detailEntries.length - 1
+                              ? 'transparent'
+                              : `${colors.vjAccent}12`,
                         },
                       ]}
                     >
@@ -852,7 +958,6 @@ const AuditLogItem = memo(
                 </View>
               )}
 
-              {/* Device & Provenance Footer */}
               <View style={[s.deviceBadgeBox, { borderColor: `${colors.vjAccent}20` }]}>
                 <View style={s.deviceBadgeLeft}>
                   <Smartphone size={13} color={colors.vjText} style={{ opacity: 0.6 }} />
@@ -918,7 +1023,6 @@ export default function AuditLogScreen() {
       }
       if (!activeFirmId) return;
       try {
-        // Step 1 Layer Hierarchy: Fetch via auditService instead of calling auditRepository directly
         const combined = await auditService.getEvents(activeFirmId);
         setLogs(combined);
       } catch (e) {
@@ -928,41 +1032,39 @@ export default function AuditLogScreen() {
     void loadInitialData();
   }, [activeFirmId]);
 
-  // Filter logs by Category, Date Range, and Search Query
   const filteredLogs = useMemo(() => {
-    const now = new Date();
+    const nowDate = new Date();
     const query = searchQuery.trim().toLowerCase();
 
     return logs.filter((log) => {
-      // 1. Category Filter
       if (categoryFilter !== 'ALL') {
         const meta = getEventMeta(log.eventType, colors);
         if (meta.category !== categoryFilter) return false;
       }
 
-      // 2. Date Filter
       const logDate = new Date(log.createdAt);
-      if (dateFilter === 'TODAY' && logDate.toDateString() !== now.toDateString()) {
+      if (dateFilter === 'TODAY' && logDate.toDateString() !== nowDate.toDateString()) {
         return false;
       }
       if (
         dateFilter === 'LAST_7' &&
-        logDate < new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
+        logDate < new Date(nowDate.getTime() - 7 * 24 * 60 * 60 * 1000)
       ) {
         return false;
       }
       if (
         dateFilter === 'LAST_30' &&
-        logDate < new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
+        logDate < new Date(nowDate.getTime() - 30 * 24 * 60 * 60 * 1000)
       ) {
         return false;
       }
 
-      // 3. Search Query
       if (query) {
         const title = (EVENT_MAPPING[log.eventType] || log.eventType).toLowerCase();
         const payloadStr =
-          typeof log.payload === 'string' ? log.payload.toLowerCase() : JSON.stringify(log.payload || {}).toLowerCase();
+          typeof log.payload === 'string'
+            ? log.payload.toLowerCase()
+            : JSON.stringify(log.payload || {}).toLowerCase();
         const device = String(log.deviceId || '').toLowerCase();
         const refId = String(log.id || '').toLowerCase();
 
@@ -978,7 +1080,6 @@ export default function AuditLogScreen() {
     });
   }, [logs, dateFilter, categoryFilter, searchQuery, colors]);
 
-  // Group filtered logs into Timeline Sections (e.g. "Today", "Yesterday", "22 November 2026")
   const groupedSections = useMemo(() => {
     const groups: { [key: string]: any[] } = {};
     const order: string[] = [];
@@ -998,7 +1099,6 @@ export default function AuditLogScreen() {
     }));
   }, [filteredLogs, dateFormatToken]);
 
-  // Category counts for quick-pills
   const categoryCounts = useMemo(() => {
     const counts: { [key: string]: number } = {};
     logs.forEach((l) => {
@@ -1008,9 +1108,7 @@ export default function AuditLogScreen() {
     return counts;
   }, [logs, colors]);
 
-  const uniqueCategories = useMemo(() => {
-    return Object.keys(categoryCounts).sort();
-  }, [categoryCounts]);
+  const uniqueCategories = useMemo(() => Object.keys(categoryCounts).sort(), [categoryCounts]);
 
   const filterSummaryText = useMemo(() => {
     const dateLabels: Record<string, string> = {
@@ -1019,13 +1117,17 @@ export default function AuditLogScreen() {
       LAST_7: 'Last 7 Days',
       LAST_30: 'Last 30 Days',
     };
-    return `${dateLabels[dateFilter]} • ${categoryFilter === 'ALL' ? 'All Categories' : categoryFilter}`;
+    return `${dateLabels[dateFilter]} • ${
+      categoryFilter === 'ALL' ? 'All Categories' : categoryFilter
+    }`;
   }, [dateFilter, categoryFilter]);
 
-  // Multi-Format Export Handler: PDF, TXT, CSV
   const handleExport = async (formatType: 'PDF' | 'TXT' | 'CSV') => {
     if (filteredLogs.length === 0) {
-      Alert.alert('No Records Found', 'There are no audit logs matching your current filter criteria.');
+      Alert.alert(
+        'No Records Found',
+        'There are no audit logs matching your current filter criteria.'
+      );
       return;
     }
 
@@ -1141,7 +1243,6 @@ export default function AuditLogScreen() {
         headerContent={auditHeaderPills}
       >
         <View style={s.container}>
-          {/* Quick Search Bar */}
           <View style={s.searchSection}>
             <View
               style={[
@@ -1174,9 +1275,7 @@ export default function AuditLogScreen() {
             </View>
           </View>
 
-          {/* Filter Chips Section */}
           <View style={s.filterSection}>
-            {/* Time Filter Scroll */}
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
@@ -1217,7 +1316,6 @@ export default function AuditLogScreen() {
               </View>
             </ScrollView>
 
-            {/* Category Filter Scroll with Counts */}
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               <View style={s.filterRow}>
                 <FilterChip
@@ -1241,7 +1339,6 @@ export default function AuditLogScreen() {
             </ScrollView>
           </View>
 
-          {/* Grouped Timeline SectionList */}
           <SectionList
             sections={groupedSections}
             keyExtractor={(item) => String(item.id)}
@@ -1308,14 +1405,15 @@ export default function AuditLogScreen() {
                     onPress={() => setSearchQuery('')}
                     style={[s.clearSearchPill, { borderColor: `${colors.vjAccent}40` }]}
                   >
-                    <Text style={[s.clearSearchText, { color: colors.vjAccent }]}>Clear Search</Text>
+                    <Text style={[s.clearSearchText, { color: colors.vjAccent }]}>
+                      Clear Search
+                    </Text>
                   </TouchableOpacity>
                 )}
               </View>
             }
           />
 
-          {/* Export Options Modal (PDF, TXT, CSV) */}
           <Modal
             animationType="fade"
             transparent={true}
@@ -1359,13 +1457,17 @@ export default function AuditLogScreen() {
                   </View>
                 ) : (
                   <View style={s.exportOptionsContainer}>
-                    {/* PDF Export Option */}
                     <TouchableOpacity
                       onPress={() => handleExport('PDF')}
                       activeOpacity={0.7}
                       style={[s.exportOptionCard, { borderColor: `${colors.vjAccent}30` }]}
                     >
-                      <View style={[s.exportOptionIconBox, { backgroundColor: 'rgba(239, 68, 68, 0.14)' }]}>
+                      <View
+                        style={[
+                          s.exportOptionIconBox,
+                          { backgroundColor: 'rgba(239, 68, 68, 0.14)' },
+                        ]}
+                      >
                         <FileText size={22} color="#DC2626" />
                       </View>
                       <View style={{ flex: 1 }}>
@@ -1373,23 +1475,30 @@ export default function AuditLogScreen() {
                           <Text style={[s.exportOptionTitle, { color: colors.vjText }]}>
                             PDF Report
                           </Text>
-                          <View style={[s.formatBadge, { backgroundColor: 'rgba(239, 68, 68, 0.12)' }]}>
+                          <View
+                            style={[s.formatBadge, { backgroundColor: 'rgba(239, 68, 68, 0.12)' }]}
+                          >
                             <Text style={[s.formatBadgeText, { color: '#DC2626' }]}>.PDF</Text>
                           </View>
                         </View>
                         <Text style={[s.exportOptionDesc, { color: colors.vjText }]}>
-                          Formal formatted document with store header, timeline & signatures. Ready to print or submit for compliance.
+                          Formal formatted document with store header, timeline &amp; signatures.
+                          Ready to print or submit for compliance.
                         </Text>
                       </View>
                     </TouchableOpacity>
 
-                    {/* TXT Export Option */}
                     <TouchableOpacity
                       onPress={() => handleExport('TXT')}
                       activeOpacity={0.7}
                       style={[s.exportOptionCard, { borderColor: `${colors.vjAccent}30` }]}
                     >
-                      <View style={[s.exportOptionIconBox, { backgroundColor: 'rgba(37, 99, 235, 0.14)' }]}>
+                      <View
+                        style={[
+                          s.exportOptionIconBox,
+                          { backgroundColor: 'rgba(37, 99, 235, 0.14)' },
+                        ]}
+                      >
                         <FileType size={22} color="#2563EB" />
                       </View>
                       <View style={{ flex: 1 }}>
@@ -1397,23 +1506,33 @@ export default function AuditLogScreen() {
                           <Text style={[s.exportOptionTitle, { color: colors.vjText }]}>
                             Plain Text File
                           </Text>
-                          <View style={[s.formatBadge, { backgroundColor: 'rgba(37, 99, 235, 0.12)' }]}>
+                          <View
+                            style={[
+                              s.formatBadge,
+                              { backgroundColor: 'rgba(37, 99, 235, 0.12)' },
+                            ]}
+                          >
                             <Text style={[s.formatBadgeText, { color: '#2563EB' }]}>.TXT</Text>
                           </View>
                         </View>
                         <Text style={[s.exportOptionDesc, { color: colors.vjText }]}>
-                          Clean structured log file. Light, portable, and easy to read or attach to notes and messages.
+                          Clean structured log file. Light, portable, and easy to read or attach to
+                          notes and messages.
                         </Text>
                       </View>
                     </TouchableOpacity>
 
-                    {/* CSV Export Option */}
                     <TouchableOpacity
                       onPress={() => handleExport('CSV')}
                       activeOpacity={0.7}
                       style={[s.exportOptionCard, { borderColor: `${colors.vjAccent}30` }]}
                     >
-                      <View style={[s.exportOptionIconBox, { backgroundColor: 'rgba(5, 150, 105, 0.14)' }]}>
+                      <View
+                        style={[
+                          s.exportOptionIconBox,
+                          { backgroundColor: 'rgba(5, 150, 105, 0.14)' },
+                        ]}
+                      >
                         <FileSpreadsheet size={22} color="#059669" />
                       </View>
                       <View style={{ flex: 1 }}>
@@ -1421,12 +1540,15 @@ export default function AuditLogScreen() {
                           <Text style={[s.exportOptionTitle, { color: colors.vjText }]}>
                             CSV Spreadsheet
                           </Text>
-                          <View style={[s.formatBadge, { backgroundColor: 'rgba(5, 150, 105, 0.12)' }]}>
+                          <View
+                            style={[s.formatBadge, { backgroundColor: 'rgba(5, 150, 105, 0.12)' }]}
+                          >
                             <Text style={[s.formatBadgeText, { color: '#059669' }]}>.CSV</Text>
                           </View>
                         </View>
                         <Text style={[s.exportOptionDesc, { color: colors.vjText }]}>
-                          Raw tabular data with column headers. Directly opens in Microsoft Excel, Google Sheets, or CA audit tools.
+                          Raw tabular data with column headers. Directly opens in Microsoft Excel,
+                          Google Sheets, or CA audit tools.
                         </Text>
                       </View>
                     </TouchableOpacity>

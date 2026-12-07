@@ -20,7 +20,7 @@ import { GlassCard, FixedGlassBar } from '@/components/ui/Glass';
 import { GlassDatePickerModal } from '@/components/ui/GlassDatePickerModal';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
 import { itemService } from '@/services/phase2/itemService';
-import { formatSKUDisplay } from '@/services/phase2/skuEngine';
+import { formatSKUDisplay } from '@/utils/skuDisplay';
 import { COLORS, getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import {
@@ -435,7 +435,7 @@ export default function ItemDetailScreen() {
       : (item.wastagePercent || 0);
 
     const { fineWeightMg } = resolveFineWeightMg(netWeightMg, livePurityPercent, item.metal);
-    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, livePurityPercent, wastagePercent);
+    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, livePurityPercent, wastagePercent, item.metal);
 
     const vaultTruth = computeVaultTruthGrams(fineWeightMg);
     const costTruth = computeCostTruthGrams(fineGoldChargedMg, fineWeightMg);

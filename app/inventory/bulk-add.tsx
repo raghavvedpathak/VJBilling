@@ -96,7 +96,7 @@ const BulkItemRow = React.memo(({ index, row, updateRow, removeRow, stones, meta
     const { fineWeightMg } = resolveFineWeightMg(netWeightMg, purity, metal || 'GOLD');
     const vaultTruth = computeVaultTruthGrams(fineWeightMg);
 
-    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purity, wastage);
+    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purity, wastage, metal || 'GOLD');
     const costTruth = computeCostTruthGrams(fineGoldChargedMg, fineWeightMg);
     const wastageMetal = computeWastageGoldGrams(costTruth, vaultTruth);
     

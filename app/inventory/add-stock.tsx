@@ -134,11 +134,7 @@ export default function AddStockScreen() {
   const loadData = useCallback(async () => {
     if (!activeFirmId) return;
     try {
-      let h = await hsnMasterRepository.findByChapter('71');
-      if (h.length === 0) {
-        await hsnMasterRepository.seedDefaults();
-        h = await hsnMasterRepository.findByChapter('71');
-      }
+      const h = await hsnMasterRepository.findByChapter('71');
       const d = await designRepository.findByFirmId(activeFirmId);
       const c = await categoryRepository.findByFirmId(activeFirmId);
       const s = await stoneRepository.findByFirmId(activeFirmId);
@@ -195,7 +191,7 @@ export default function AddStockScreen() {
     const { fineWeightMg } = resolveFineWeightMg(netWeightMg, p, metal);
     const vaultTruth = computeVaultTruthGrams(fineWeightMg);
 
-    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, p, w);
+    const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, p, w, metal);
     const costTruth = computeCostTruthGrams(fineGoldChargedMg, fineWeightMg);
     const wastageGold = computeWastageGoldGrams(costTruth, vaultTruth);
     

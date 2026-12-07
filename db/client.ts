@@ -68,6 +68,43 @@ export async function runDatabaseMigrations(): Promise<void> {
       console.warn('[DB Client] Self-healing design_purity_thresholds check:', e);
     }
 
+    // 3b. Self-healing schema check for Phase 2 v2.59 column & index upgrades on existing DBs
+    try {
+      const looseLotCols = sqlite.getAllSync<{ name: string }>('PRAGMA table_info(loose_stock_lots)');
+      if (looseLotCols.length > 0 && !looseLotCols.some((c) => c.name === 'category_id')) {
+        sqlite.execSync('ALTER TABLE loose_stock_lots ADD COLUMN category_id TEXT;');
+      }
+      const looseEventCols = sqlite.getAllSync<{ name: string }>('PRAGMA table_info(loose_stock_events)');
+      if (looseEventCols.length > 0 && !looseEventCols.some((c) => c.name === 'credit_note_id')) {
+        sqlite.execSync('ALTER TABLE loose_stock_events ADD COLUMN credit_note_id TEXT;');
+      }
+      const urdCols = sqlite.getAllSync<{ name: string }>('PRAGMA table_info(urd_purchases)');
+      if (urdCols.length > 0 && !urdCols.some((c) => c.name === 'cancelled_at')) {
+        sqlite.execSync('ALTER TABLE urd_purchases ADD COLUMN cancelled_at TEXT;');
+      }
+      if (urdCols.length > 0 && !urdCols.some((c) => c.name === 'cancel_reason')) {
+        sqlite.execSync('ALTER TABLE urd_purchases ADD COLUMN cancel_reason TEXT;');
+      }
+      sqlite.execSync(`
+        CREATE INDEX IF NOT EXISTS idx_item_events_karigar ON item_events(firm_id, karigar_id) WHERE karigar_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_firm_status ON loose_stock_lots(firm_id, status);
+        CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_category ON loose_stock_lots(firm_id, category_id);
+      `);
+      for (const uqSql of [
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_design_firm_name ON designs (firm_id, lower(name), metal);',
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_items_firm_sku ON items (firm_id, sku);',
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_items_firm_barcode ON items (firm_id, barcode);',
+      ]) {
+        try {
+          sqlite.execSync(uqSql);
+        } catch {
+          /* ignore if existing data has legacy collisions */
+        }
+      }
+    } catch (e) {
+      console.warn('[DB Client] Self-healing Phase 2 v2.59 upgrade check:', e);
+    }
+
     // 4. Self-healing schema check for rate_engine_config (Phase 3 Step RE)
     try {
       sqlite.execSync(`
@@ -575,6 +612,21 @@ export async function runDatabaseMigrations(): Promise<void> {
           VALUES (1, ?, ?, ?, NULL, ?, ?, ?, ?, ?);`,
         ['dd/MM/yyyy', 'system', 30, 'INR', '\u20B9', 2, 1, isoNow]
       );
+    }
+
+    // 11b. Phase 2 Chapter 71 HSN Seed Fallback (since hsnMasterRepository is strictly read-only)
+    try {
+      const { CANONICAL_HSN_CODES } = require('./seed');
+      const hsnNow = new Date().toISOString();
+      for (const hsn of CANONICAL_HSN_CODES) {
+        sqlite.runSync(
+          `INSERT OR IGNORE INTO hsn_codes (id, code, description, chapter, is_active, created_at)
+           VALUES (?, ?, ?, '71', 1, ?);`,
+          [`hsn_${hsn.code}`, hsn.code, hsn.description, hsnNow]
+        );
+      }
+    } catch (e) {
+      console.warn('[DB Client] HSN Seed Fallback check:', e);
     }
 
     isDbInitialized = true;
