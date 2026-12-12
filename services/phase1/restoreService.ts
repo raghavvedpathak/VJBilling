@@ -44,7 +44,7 @@ export const MAX_BACKUP_FILE_CHARS = MAX_BACKUP_FILE_BYTES;
 const UUID_SAFE_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 const INSERT_CHUNK_SIZE = 100;
 
-// FIX-V740-2 & FIX-V741-5: Runtime zod validation (passthrough preserves Phase 2–4 extension fields)
+// FIX-V740-2 & FIX-V741-5: Runtime zod validation (loose() preserves Phase 2–4 extension fields)
 const EnvelopeV2Schema = z
   .object({
     encryptionVersion: z.literal(2),
@@ -60,24 +60,24 @@ const EnvelopeV2Schema = z
     iv: z.string().min(1),
     ciphertext: z.string().min(1),
   })
-  .passthrough()
+  .loose()
   .superRefine((val, ctx) => {
     if (val.passwordProtected) {
       if (val.kdf !== 'PBKDF2-SHA256') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid KDF for password backup' });
+        ctx.addIssue({ code: 'custom', message: 'invalid KDF for password backup' });
       }
       if (val.kdfIterations < MIN_KDF_ITERATIONS || val.kdfIterations > MAX_KDF_ITERATIONS) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'KDF iterations out of bounds' });
+        ctx.addIssue({ code: 'custom', message: 'KDF iterations out of bounds' });
       }
       if (!val.salt) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'missing salt for password backup' });
+        ctx.addIssue({ code: 'custom', message: 'missing salt for password backup' });
       }
     } else {
       if (val.kdf !== 'APP_KEY' && val.kdf !== 'DEVICE_KEY') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid passwordless KDF' });
+        ctx.addIssue({ code: 'custom', message: 'invalid passwordless KDF' });
       }
       if (val.kdfIterations !== 0 || val.salt !== '') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid passwordless KDF header' });
+        ctx.addIssue({ code: 'custom', message: 'invalid passwordless KDF header' });
       }
     }
   });
@@ -94,7 +94,7 @@ const EnvelopeV1Schema = z
     iv: z.string().min(1),
     ciphertext: z.string().min(1),
   })
-  .passthrough();
+  .loose();
 
 const PayloadCoreSchema = z
   .object({
@@ -106,7 +106,7 @@ const PayloadCoreSchema = z
             name: z.string().min(1),
             firmCode: z.string().min(1),
           })
-          .passthrough()
+          .loose()
       )
       .max(3),
     financialYears: z
@@ -117,10 +117,10 @@ const PayloadCoreSchema = z
             firmId: z.string().min(1),
             status: z.string().min(1),
           })
-          .passthrough()
+          .loose()
       )
       .optional(),
-    settings: z.array(z.object({}).passthrough()).max(1).optional(),
+    settings: z.array(z.object({}).loose()).max(1).optional(),
     auditLogs: z
       .array(
         z
@@ -128,7 +128,7 @@ const PayloadCoreSchema = z
             id: z.string().min(1),
             eventType: z.string().min(1),
           })
-          .passthrough()
+          .loose()
       )
       .optional(),
     bisLogos: z
@@ -139,11 +139,11 @@ const PayloadCoreSchema = z
             firmId: z.string().min(1),
             fileRef: z.string().min(1),
           })
-          .passthrough()
+          .loose()
       )
       .optional(),
   })
-  .passthrough();
+  .loose();
 
 export interface BackupHeaderPeek {
   encryptionVersion: 1 | 2;
