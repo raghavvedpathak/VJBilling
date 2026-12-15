@@ -80,7 +80,7 @@ import {
   getDisplayPurity,
 } from '@/utils/purity.constants';
 import { gemstoneLotService } from '@/services/phase2/gemstoneLotService';
-import { oldMetalLotService } from '@/services/phase2/oldGoldLotService';
+import { oldMetalLotService } from '@/services/phase2/oldMetalLotService';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
 import { itemService } from '@/services/phase2/itemService';
 import { looseStockService } from '@/services/phase2/looseStockService';
@@ -91,7 +91,7 @@ import { inventoryVerifyService } from '@/services/phase2/inventoryVerifyService
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';
 import { looseStockLotRepository } from '@/repositories/phase2/looseStockLotRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { fyInventoryService as fyService } from '@/services/phase2/fyInventoryService';
 import { urdPurchaseService, URD_MAX_TOTAL_PAISE } from '@/services/phase2/urdPurchaseService';
 import { urdPrintService } from '@/services/phase2/urdPrintService';

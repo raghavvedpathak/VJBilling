@@ -23,6 +23,11 @@ import { ERR } from '@/constants/errorCodes';
 
 const PHANTOM_VERIFY_CODE = 'FY_CLOSE_BLOCKED_PHANTOM_ITEMS';
 
+type NestedFYCloseHookResult = {
+  GOLD?: { karigarOutstandingFineMg?: number; refineryOutstandingFineMg?: number };
+  SILVER?: { karigarOutstandingFineMg?: number; refineryOutstandingFineMg?: number };
+};
+
 export function computeFYInventoryBalances(tx: DrizzleTransaction, firmId: string) {
   return fyInventoryRepository.getYearEndFineBalances(tx, firmId);
 }
@@ -167,7 +172,7 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
       const openSilverLotFineMg = fyInventoryRepository.getOpenSilverLotFineWeightMg(tx, firmId);
 
       // GAP-I4 + FIX-P2-FYHOOK-1 (v2.39) + FIX-KARIGAR-TESTGAP-1 (v2.19):
-      // Sum per-metal outstanding fine figures across registered Phase 4 hooks (0 when none registered)
+      // Supports both canonical v2.59 { GOLD, SILVER } and current Phase 4 flat hook return shapes.
       let karigarOutstandingFineMg = 0;
       let refineryOutstandingFineMg = 0;
       let silverKarigarOutstandingFineMg = 0;
@@ -179,8 +184,18 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
         );
       } else {
         for (const hook of fyCloseHooks) {
-          const result = hook(tx as any, firmId, fyId) as FYCloseHookResult | void;
-          if (result && typeof result === 'object') {
+          const result = hook(tx as any, firmId, fyId) as
+            | (FYCloseHookResult & NestedFYCloseHookResult)
+            | void;
+          if (!result || typeof result !== 'object') continue;
+
+          if (result.GOLD || result.SILVER) {
+            karigarOutstandingFineMg += Number(result.GOLD?.karigarOutstandingFineMg) || 0;
+            refineryOutstandingFineMg += Number(result.GOLD?.refineryOutstandingFineMg) || 0;
+            silverKarigarOutstandingFineMg += Number(result.SILVER?.karigarOutstandingFineMg) || 0;
+            silverRefineryOutstandingFineMg +=
+              Number(result.SILVER?.refineryOutstandingFineMg) || 0;
+          } else {
             karigarOutstandingFineMg += Number(result.karigarOutstandingFineMg) || 0;
             refineryOutstandingFineMg += Number(result.refineryOutstandingFineMg) || 0;
             if (result.silver) {

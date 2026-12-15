@@ -1,8 +1,13 @@
 import type { URDCustomerDeclarationParams } from '../urdTemplate.types';
 
+function stripGramSuffix(val: string | null | undefined): string {
+  return String(val ?? '0.000').trim().replace(/\s*g$/i, '');
+}
+
 /**
  * Official Marathi Customer Declaration / Affidavit Template (Template 1)
- * Preserves exact original HTML/CSS styling word-for-word.
+ * Normalizes gram suffixes so both raw numbers ('10.500') and formatted strings ('10.500 g')
+ * render with a single ' g' unit suffix (RULE-1A).
  */
 export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParams): string {
   const {
@@ -17,18 +22,24 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
     adjustmentRupees,
     hasAdjustment,
     adjustmentSign,
-    formattedAdjustment,
     totalRupees,
     formattedDate,
     idProofType,
     idProofNumber,
   } = params;
 
+  const cleanGross = stripGramSuffix(grossGrams);
+  const cleanFine = stripGramSuffix(fineGrams);
+
   const fullFirmAddress = [
     firm.addressLine1,
     firm.addressLine2,
     firm.city,
-    firm.stateName ? (firm.pincode ? `${firm.stateName} - ${firm.pincode}` : firm.stateName) : firm.pincode,
+    firm.stateName
+      ? firm.pincode
+        ? `${firm.stateName} - ${firm.pincode}`
+        : firm.stateName
+      : firm.pincode,
   ]
     .filter((p) => p && String(p).trim().length > 0)
     .join(', ');
@@ -97,12 +108,6 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
     text-align: center;
     pointer-events: none;
     z-index: 1;
-  }
-  .watermark-text {
-    font-size: 18px;
-    font-weight: bold;
-    color: #8b2538;
-    letter-spacing: 2px;
   }
   .firm-box {
     border: 1.5px solid #000;
@@ -223,11 +228,15 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
     <div class="border-box">
       <!-- WATERMARK -->
       <div class="watermark">
-        ${firmLogoUri ? `
+        ${
+          firmLogoUri
+            ? `
           <img src="${firmLogoUri}" alt="Watermark Logo" style="max-width: 300px; max-height: 220px; object-fit: contain; display: block; margin: 0 auto 6px auto; opacity: 1;" />
-        ` : `
+        `
+            : `
           <div style="font-size: 56px; font-weight: bold; color: #8b2538; opacity: 0.25;">${firm.name.charAt(0)}</div>
-        `}
+        `
+        }
       </div>
 
       <div class="firm-box">
@@ -284,7 +293,7 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
           <tr>
             <td>१</td>
             <td style="text-align: left;">जुने ${urd.metalType === 'GOLD' ? 'सोने' : 'चांदी'} दागिने (${urd.purityPercent}% शुद्धता)</td>
-            <td>${grossGrams} g</td>
+            <td>${cleanGross} g</td>
             <td>${symbol}${ratePerGram} /g</td>
           </tr>
         </tbody>
@@ -309,11 +318,15 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
     <div class="border-box">
       <!-- WATERMARK -->
       <div class="watermark">
-        ${firmLogoUri ? `
+        ${
+          firmLogoUri
+            ? `
           <img src="${firmLogoUri}" alt="Watermark Logo" style="max-width: 300px; max-height: 220px; object-fit: contain; display: block; margin: 0 auto 6px auto; opacity: 1;" />
-        ` : `
+        `
+            : `
           <div style="font-size: 56px; font-weight: bold; color: #8b2538; opacity: 0.25;">${firm.name.charAt(0)}</div>
-        `}
+        `
+        }
       </div>
 
       <div class="center-header" style="margin-bottom: 12px;">
@@ -340,19 +353,21 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
           <tr>
             <td>१</td>
             <td style="text-align: left;">जुने ${urd.metalType === 'GOLD' ? 'सोने' : 'चांदी'} (${urd.purityPercent}%)</td>
-            <td>${grossGrams}</td>
-            <td>${fineGrams}</td>
+            <td>${cleanGross} g</td>
+            <td>${cleanFine} g</td>
             <td>${symbol}${ratePerGram}</td>
             <td>${symbol}${hasAdjustment ? grossValueRupees : totalRupees}</td>
           </tr>
           <tr>
             <td colspan="2" style="text-align: right; font-weight: bold;">एकूण ग्रॅम</td>
-            <td style="font-weight: bold;">${grossGrams} g</td>
-            <td style="font-weight: bold;">${fineGrams} g</td>
+            <td style="font-weight: bold;">${cleanGross} g</td>
+            <td style="font-weight: bold;">${cleanFine} g</td>
             <td></td>
             <td></td>
           </tr>
-          ${hasAdjustment ? `
+          ${
+            hasAdjustment
+              ? `
             <tr>
               <td colspan="5" style="text-align: right; font-weight: bold;">ढोबळ एकूण (Gross Total)</td>
               <td style="font-weight: bold;">${symbol}${grossValueRupees}</td>
@@ -361,7 +376,9 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
               <td colspan="5" style="text-align: right; font-weight: bold;">समायोजित रक्कम (Adjusted Amount)</td>
               <td style="font-weight: bold;">${adjustmentSign || '+'}${symbol}${adjustmentRupees}</td>
             </tr>
-          ` : ''}
+          `
+              : ''
+          }
           <tr>
             <td colspan="5" style="text-align: right; font-weight: bold;">एकूण खरेदी किंमत (Net Amount)</td>
             <td style="font-weight: bold; font-size: 15px;">${symbol}${totalRupees}</td>
@@ -371,7 +388,7 @@ export function renderURDCustomerDeclaration(params: URDCustomerDeclarationParam
 
       <div style="font-size: 12.5px; margin: 12px 0;">
         <b>* टीप :</b><br/>
-        १) दागिन्यांची किंमत हजर बाजारभावच्या सोन्याच्या किंमतीवर आधारित आहे.<br/>
+        १) दागिन्यांची किंमत हजर बाजारभावच्या किमतीवर आधारित आहे.<br/>
         २) तूटीची टक्केवारी वजा केल्यावर खरेदी किंमत काढली जाते.
       </div>
 

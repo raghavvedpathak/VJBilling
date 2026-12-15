@@ -4,6 +4,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { GlassCard } from '@/components/ui/Glass';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
@@ -21,6 +22,7 @@ import {
   ShieldCheck,
   Layers,
   Recycle,
+  ChevronRight,
 } from 'lucide-react-native';
 import { COLORS, getThemeColors } from '@/constants/theme';
 import type { OldMetalStage, StockWeightSummary } from '@/types/phase2/phase2.types';
@@ -53,7 +55,7 @@ const formatLiveValue = (mg: number, ratePerGramPaise?: number | undefined) => {
 
 const stageLabel = (metal: 'GOLD' | 'SILVER', stage: OldMetalStage): string => {
   const metalName = metal === 'GOLD' ? 'Gold' : 'Silver';
-  if (stage === 'FINE') return `Refined (Fine) ${metalName}`;
+  if (stage === 'FINE') return `Fine ${metalName}`;
   if (stage === 'MELTED') return `Melted ${metalName}`;
   return `Old ${metalName}`;
 };
@@ -133,14 +135,8 @@ const SummaryCard = ({
   const hasDebt = debtMg > 0;
   const estimatedValue = formatLiveValue(totalMg, ratePaise);
 
-  const handleCardPress = () => {
-    try {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } catch {}
-  };
-
   return (
-    <TouchableOpacity testID={testID} activeOpacity={0.9} onPress={handleCardPress}>
+    <View testID={testID}>
       <GlassCard
         style={{
           backgroundColor: isGold ? 'rgba(253, 248, 238, 0.82)' : 'rgba(244, 245, 247, 0.82)',
@@ -243,7 +239,7 @@ const SummaryCard = ({
           </Text>
         </View>
       </GlassCard>
-    </TouchableOpacity>
+    </View>
   );
 };
 
@@ -253,6 +249,7 @@ export function InventoryStockSummary({
   silverRatePerGramPaise,
   refreshTrigger,
 }: InventoryStockSummaryProps) {
+  const router = useRouter();
   const [summary, setSummary] = useState<StockWeightSummary>({
     goldNetWeightMg: 0,
     goldPhantomDebtMg: 0,
@@ -289,6 +286,20 @@ export function InventoryStockSummary({
       isActive = false;
     };
   }, [firmId, refreshTrigger]);
+
+  const openOldMetalScreen = (metal?: 'GOLD' | 'SILVER', stage?: OldMetalStage) => {
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
+    if (metal && stage) {
+      router.push({
+        pathname: '/inventory/old-metal-lots',
+        params: { metal, stage },
+      });
+    } else {
+      router.push('/inventory/old-metal-lots');
+    }
+  };
 
   const hasLooseStock =
     (extraSummary?.looseGold.lotCount ?? 0) > 0 || (extraSummary?.looseSilver.lotCount ?? 0) > 0;
@@ -348,30 +359,46 @@ export function InventoryStockSummary({
         </GlassCard>
       )}
 
-      {/* FIX-OLDMETAL-STAGES-1 (v2.55): Old Gold & Old Silver always shown; Melted & Fine shown only when lotCount > 0 */}
+      {/* FIX-INVSUMMARY-LOOSE-1 (v2.38) + FIX-OLDMETAL-STAGES-1 (v2.55):
+          Old Gold & Old Silver always shown; Melted & Fine shown only while lotCount > 0.
+          Each row is tappable and opens Screen F filtered to that stage and metal. */}
       {extraSummary && (
         <GlassCard
           testID="old-metal-summary-card"
           style={[s.extraCard, { borderColor: `${colors.vjAccent}22` }]}
         >
-          <View style={s.extraHeader}>
-            <Recycle size={14} color={colors.vjAccent} />
-            <Text style={[s.extraTitle, { color: colors.vjText }]}>
-              Old &amp; Refined Metal (On Hand)
-            </Text>
-          </View>
+          <TouchableOpacity
+            style={s.extraHeaderRow}
+            activeOpacity={0.75}
+            onPress={() => openOldMetalScreen()}
+          >
+            <View style={s.extraHeader}>
+              <Recycle size={14} color={colors.vjAccent} />
+              <Text style={[s.extraTitle, { color: colors.vjText }]}>
+                Old &amp; Refined Metal (On Hand)
+              </Text>
+            </View>
+            <ChevronRight size={14} color={colors.vjAccent} style={{ opacity: 0.6 }} />
+          </TouchableOpacity>
+
           {extraSummary.oldMetalByStage.map((row) => (
-            <View
+            <TouchableOpacity
               key={`${row.metal}_${row.stage}`}
+              testID={`old-metal-row-${row.metal.toLowerCase()}-${row.stage.toLowerCase()}`}
+              activeOpacity={0.75}
+              onPress={() => openOldMetalScreen(row.metal, row.stage)}
               style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}
             >
               <Text style={[s.extraRowLabel, { color: colors.vjText }]}>
                 {stageLabel(row.metal, row.stage)}
               </Text>
-              <Text style={[s.extraRowValue, { color: colors.vjText }]}>
-                Gr {formatWeight(row.grossWeightMg)} · Fn {formatWeight(row.fineWeightMg)}
-              </Text>
-            </View>
+              <View style={s.extraValueWrap}>
+                <Text style={[s.extraRowValue, { color: colors.vjText }]}>
+                  {formatWeight(row.grossWeightMg)} gross · {formatWeight(row.fineWeightMg)} fine
+                </Text>
+                <ChevronRight size={13} color={colors.vjAccent} style={{ opacity: 0.5 }} />
+              </View>
+            </TouchableOpacity>
           ))}
         </GlassCard>
       )}
@@ -514,11 +541,16 @@ const s = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1,
   },
+  extraHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
   extraHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 8,
   },
   extraTitle: {
     fontSize: 12,
@@ -539,8 +571,13 @@ const s = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
+  extraValueWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
   extraRowValue: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '800',
     fontFamily: 'monospace',
   },

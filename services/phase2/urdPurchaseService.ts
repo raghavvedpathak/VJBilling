@@ -9,13 +9,13 @@ import { safeTransaction } from '@/db/safeTransaction';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { fyRepository } from '@/repositories/phase1/fyRepository';
 import { sequenceCounterRepository } from '@/repositories/phase1/sequenceCounterRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { urdPurchaseRepository } from '@/repositories/phase2/urdPurchaseRepository';
 import { customerRepository } from '@/repositories/phase3/customerRepository';
 import { fyService } from '@/services/phase1/fyService';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
-import { updateOldMetalLotStatusTx } from '@/services/phase2/oldGoldLotService';
+import { updateOldMetalLotStatusTx } from '@/services/phase2/oldMetalLotService';
 import { urdPrintService } from '@/services/phase2/urdPrintService';
 import type {
   CreateURDPurchaseInput,
@@ -88,6 +88,7 @@ export async function createURDPurchase(
     const timestamp = now();
 
     // 1. Insert parent old_metal_lots row FIRST (FK-ON safe: urd_purchases.old_metal_lot_id references it)
+    // STEP 12.8 & 12.11: URD lots carry canonical metalSource = 'CUSTOMER'
     const lot = oldMetalLotRepository.insert(tx, {
       id: Crypto.randomUUID(),
       firmId,
@@ -97,7 +98,7 @@ export async function createURDPurchase(
       receivedDate: input.purchaseDate,
       grossWeightMg: input.grossWeightMg,
       purityPercent: input.purityPercent,
-      metalSource: 'PURCHASE',
+      metalSource: 'CUSTOMER',
       fineWeightMg,
       purityRoundingDeltaMg,
       purchaseRatePaise: input.ratePerGramPaise ?? null,
@@ -321,7 +322,7 @@ export async function cancelURDPurchase(
   });
 }
 
-// --- updateURDPurchase (Preserved for edit-urd.tsx; aligned with v2.58 caps & guards) ---
+// --- updateURDPurchase (Preserved for edit-urd.tsx; aligned with v2.58 closed-FY & cap guards) ---
 export async function updateURDPurchase(
   urdId: string,
   firmId: string,
@@ -356,6 +357,11 @@ export async function updateURDPurchase(
     if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
     if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
     if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
+
+    // Fail closed if the URD's existing FY is closed
+    const existingFy = fyRepository.getById(tx, urd.fyId);
+    if (!existingFy || existingFy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
+    if (existingFy.status === 'CLOSED') throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
 
     const customerName = input.customerName ? sanitizeText(input.customerName) : urd.customerName;
     const customerAddress =
@@ -460,6 +466,18 @@ export async function deleteURDPurchase(urdId: string, firmId: string): Promise<
     if (!urd || urd.firmId !== firmId) throw new Error(ERR.URD_NOT_FOUND_OR_WRONG_FIRM);
     if (urd.status === 'CANCELLED') throw new Error(ERR.URD_ALREADY_CANCELLED);
     if (urd.status !== 'DRAFT') throw new Error(ERR.URD_ALREADY_CONFIRMED);
+
+    // Guard closed FY and lot custody identically to cancelURDPurchaseTx()
+    const fy = fyRepository.getById(tx, urd.fyId);
+    if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
+    if (fy.status === 'CLOSED') throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
+
+    if (urd.oldMetalLotId) {
+      const lot = oldMetalLotRepository.getById(tx, urd.oldMetalLotId, firmId);
+      if (!lot || (lot.status !== 'RECEIVED' && lot.status !== 'PENDING')) {
+        throw new Error(ERR.URD_NOT_CANCELLABLE);
+      }
+    }
 
     urdPurchaseRepository.delete(tx, firmId, urdId);
     if (urd.oldMetalLotId) {

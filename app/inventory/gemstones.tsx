@@ -17,7 +17,7 @@ import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { formatDate } from '@/utils/formatDate';
 import { Gem, Plus, Diamond, Banknote, ShieldAlert, CheckCircle, Clock, Scale } from 'lucide-react-native';
 import type { GemstoneLot } from '@/types/phase2/phase2.types';
-import { COLORS, getThemeColors } from '@/constants/theme';
+import { getThemeColors } from '@/constants/theme';
 
 const formatCurrency = (paise: number | null | undefined) => 
   paise === null || paise === undefined ? '—' : formatRupees(paise);
@@ -161,7 +161,6 @@ export default function GemstonesInventoryScreen() {
   const [loading, setLoading] = useState(true);
 
   const activeTheme = appSettingsStore((s: any) => s.theme);
-  const isDark = activeTheme === 'dark';
   const colors = getThemeColors(activeTheme);
 
   useFocusEffect(

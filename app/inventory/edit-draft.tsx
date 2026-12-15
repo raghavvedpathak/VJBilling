@@ -1,9 +1,19 @@
-// app/inventory/edit-draft.tsx — Phase 2 v2.34 Canonical Screen
+// app/inventory/edit-draft.tsx — Phase 2 v2.59 Canonical Screen
 // Aligned with Step 6.5, FIX-EFFPRICE-GATE-1 (v2.01), FIX-SILVER-PURITY-1 (v1.46),
-// GAP-P2-SIZE-EDIT-1 (v1.78), and FEAT-ITEM-CORRECTION-1 (v1.88)
+// GAP-P2-SIZE-EDIT-1 (v1.78), FEAT-ITEM-CORRECTION-1 (v1.88 / FIX-V189-RETIRE-1),
+// and FIX-UPDATEITEM-PURITY-1 (v2.41).
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Modal, Alert, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  Modal,
+  useWindowDimensions,
+} from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -11,6 +21,7 @@ import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { itemService } from '@/services/phase2/itemService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { 
   formatSKUDisplay, 
   percentToKarat, 
@@ -29,7 +40,7 @@ import {
   parseCleanFloat,
 } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
-import { Edit3, Save, Calculator, CheckCircle, Package, Trash2, ShieldCheck, Sparkles, Scale, Layers } from 'lucide-react-native';
+import { Edit3, Save, Calculator, CheckCircle, Package, Trash2, ShieldCheck, Scale, Layers } from 'lucide-react-native';
 import { GlassButton, GlassPickerInput, GlassInput, FixedGlassBar, fixedBarStyles, HeaderPill, GlassCard } from '@/components/ui/Glass';
 import { GlassPickerModal, GlassPickerOption } from '@/components/ui/GlassPickerModal';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
@@ -52,6 +63,10 @@ export default function EditDraftScreen() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
+
   // Form State
   const [grossG, setGrossG] = useState('');
   const [stoneG, setStoneG] = useState('');
@@ -70,7 +85,7 @@ export default function EditDraftScreen() {
   const [location, setLocation] = useState('');
   const [huid, setHuid] = useState('');
   const [metal, setMetal] = useState<'GOLD' | 'SILVER'>('GOLD');
-  const [reason, setReason] = useState('Draft modification before activation');
+  const [reason] = useState('Draft modification before activation');
 
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const isDark = activeTheme === 'dark';
@@ -197,29 +212,35 @@ export default function EditDraftScreen() {
     return formatKaratBadge(purityPercent, metal || 'GOLD') || '';
   }, [purityPercent, metal]);
 
-  const handleDiscard = useCallback(() => {
+  const handleOpenDiscard = useCallback(() => {
+    setDeleteReason('');
+    setShowDeleteModal(true);
+  }, []);
+
+  // FIX-V189-RETIRE-1: Routes draft deletion through canonical itemService.deleteItem() with reason
+  const handleConfirmDelete = useCallback(async () => {
     if (!activeFirmId || !itemId) return;
-    Alert.alert(
-      'Discard Draft',
-      `Permanently discard draft ${sku}? This cannot be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Discard',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
-              await itemService.discardDraftItem(itemId, activeFirmId);
-              router.back();
-            } catch (err: any) {
-              setErrorMessage(err.message || 'Failed to discard draft.');
-            }
-          },
-        },
-      ]
-    );
-  }, [activeFirmId, itemId, sku, router]);
+    const trimmed = deleteReason.trim();
+    if (!trimmed) {
+      setErrorMessage('Please enter a reason to delete this draft item.');
+      return;
+    }
+
+    setIsDeleting(true);
+    try {
+      try {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } catch {}
+      await itemService.deleteItem(itemId, activeFirmId, trimmed);
+      setShowDeleteModal(false);
+      router.back();
+    } catch (err: unknown) {
+      setShowDeleteModal(false);
+      setErrorMessage(getUserFriendlyErrorMessage(err));
+    } finally {
+      setIsDeleting(false);
+    }
+  }, [activeFirmId, itemId, deleteReason, router]);
 
   const handleSave = async () => {
     if (!activeFirmId || !itemId || !initialItem) return;
@@ -285,9 +306,7 @@ export default function EditDraftScreen() {
         newBeadsMg !== initialItem.beadsWeightMg ||
         parsedWastage !== (initialItem.wastagePercent || 0);
 
-      const purityChanged = parsedPurity !== initialItem.purityPercent;
-
-      // 1. Update non-weight attributes (purity, financials, location, sizes)
+      // 1. Update non-weight attributes (also recomputes purity-derived fields per FIX-UPDATEITEM-PURITY-1)
       await itemService.updateItem(
         itemId, 
         activeFirmId, 
@@ -304,8 +323,8 @@ export default function EditDraftScreen() {
         reason
       );
 
-      // 2. Adjust physical weight only if physical weights, wastage, or purity changed
-      if (weightsChanged || purityChanged) {
+      // 2. Call adjustWeight() ONLY when physical weights or wastage changed
+      if (weightsChanged) {
         await itemService.adjustWeight(
           itemId,
           activeFirmId,
@@ -327,8 +346,8 @@ export default function EditDraftScreen() {
       }
 
       setSuccessMessage('Draft details updated successfully.');
-    } catch (error: any) {
-      setErrorMessage(error.message || 'Could not update draft.');
+    } catch (error: unknown) {
+      setErrorMessage(getUserFriendlyErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -746,11 +765,11 @@ export default function EditDraftScreen() {
           <FixedGlassBar>
             <TouchableOpacity 
               style={[fixedBarStyles.pillSecondaryBtn, { backgroundColor: isDark ? 'rgba(239, 68, 68, 0.15)' : 'rgba(239, 68, 68, 0.08)', borderColor: isDark ? 'rgba(239, 68, 68, 0.35)' : 'rgba(239, 68, 68, 0.25)', flex: 1, flexBasis: 0 }]} 
-              onPress={handleDiscard}
+              onPress={handleOpenDiscard}
               disabled={saving}
             >
               <Trash2 size={16} color="#EF4444" />
-              <Text style={[fixedBarStyles.pillSecondaryText, { color: '#EF4444' }]}>Discard</Text>
+              <Text style={[fixedBarStyles.pillSecondaryText, { color: '#EF4444' }]}>Delete</Text>
             </TouchableOpacity>
 
             <TouchableOpacity 
@@ -771,6 +790,75 @@ export default function EditDraftScreen() {
           </FixedGlassBar>
         )}
       </View>
+
+      {/* DELETE DRAFT MODAL (STEP 6.7.1 — Mandatory Reason) */}
+      <Modal
+        visible={showDeleteModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !isDeleting && setShowDeleteModal(false)}
+      >
+        <TouchableOpacity
+          style={s.modalOverlayCenter}
+          activeOpacity={1}
+          onPress={() => !isDeleting && setShowDeleteModal(false)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={[
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#23181C' : colors.vjBg,
+                borderColor: 'rgba(239, 68, 68, 0.35)',
+              },
+            ]}
+          >
+            <View style={[s.successIconContainer, { backgroundColor: 'rgba(239, 68, 68, 0.1)' }]}>
+              <Trash2 size={36} color="#EF4444" />
+            </View>
+            <Text style={[s.successTitle, { color: '#DC2626' }]}>Delete Draft</Text>
+            <Text style={[s.successSubtitle, { color: colors.vjText, marginBottom: 12 }]}>
+              Permanently delete draft {sku}? This cannot be undone.
+            </Text>
+
+            <TextInput
+              testID="edit-draft-delete-reason-input"
+              value={deleteReason}
+              onChangeText={setDeleteReason}
+              placeholder="Enter reason for deletion..."
+              placeholderTextColor={`${colors.vjText}55`}
+              maxLength={200}
+              multiline
+              style={[
+                s.reasonInput,
+                {
+                  color: colors.vjText,
+                  borderColor: `${colors.vjAccent}35`,
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#ffffff',
+                },
+              ]}
+            />
+
+            <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title="Cancel"
+                  onPress={() => setShowDeleteModal(false)}
+                  variant="secondary"
+                  disabled={isDeleting}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title={isDeleting ? 'Deleting...' : 'Delete'}
+                  onPress={handleConfirmDelete}
+                  disabled={isDeleting || deleteReason.trim().length === 0}
+                />
+              </View>
+            </View>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
 
       {/* SUCCESS MODAL */}
       <Modal visible={!!successMessage} transparent animationType="fade">
@@ -949,5 +1037,14 @@ const s = StyleSheet.create({
     textAlign: 'center',
     marginBottom: 24,
     opacity: 0.7,
+  },
+  reasonInput: {
+    width: '100%',
+    minHeight: 72,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    fontSize: 13.5,
+    textAlignVertical: 'top',
   },
 });

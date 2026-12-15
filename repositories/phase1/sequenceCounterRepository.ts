@@ -1,5 +1,5 @@
-// repositories/phase1/sequenceCounterRepository.ts — Phase 2 Canonical Repository
-// Implements Step 5 & Step 12.11 (FIX-URD-SEQ-ARCH-1, FIX-FYREPO-SYNC-CONTRACT-1)
+// repositories/phase1/sequenceCounterRepository.ts — Phase 2 v2.59 Canonical Repository
+// Implements Step 5 & Step 12.11 (FIX-URD-SEQ-ARCH-1, FIX-FYREPO-SYNC-CONTRACT-1, GAP-P1ALIGN-5)
 // JSI Synchronous Repository Contract Compliant
 
 import { eq } from 'drizzle-orm';
@@ -44,7 +44,7 @@ export const sequenceCounterRepository: SequenceCounterRepository = {
 
   /**
    * FY-scoped document sequence generation: key = '{firmId}_{type}_{fyLabel}'
-   * Executes synchronously inside active db.transaction per REPOSITORY SYNC CONTRACT.
+   * Executes synchronously inside active safeTransaction() per REPOSITORY SYNC CONTRACT.
    */
   nextVal(
     tx: DrizzleTransaction,
@@ -55,12 +55,15 @@ export const sequenceCounterRepository: SequenceCounterRepository = {
     // Lookup financial year using canonical synchronous overload (tx, fyId)
     const fy = fyRepository.getById(tx, fyId) ?? fyRepository.getById(fyId, tx);
     if (!fy || fy.firmId !== firmId) {
-      const errorMsg = (ERR as any)?.FY_NOT_FOUND || 'FY_NOT_FOUND';
-      throw new Error(errorMsg);
+      throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
     }
 
     const counterId = `${firmId}_${type}_${fy.label}`;
-    const existing = tx.select().from(sequenceCounters).where(eq(sequenceCounters.id, counterId)).get();
+    const existing = tx
+      .select()
+      .from(sequenceCounters)
+      .where(eq(sequenceCounters.id, counterId))
+      .get();
 
     let nextSeq = 1;
     if (existing) {
@@ -75,7 +78,7 @@ export const sequenceCounterRepository: SequenceCounterRepository = {
         .values({
           id: counterId,
           firmId,
-          month: String(type), // Stores sequence type (e.g. 'URD', 'INV')
+          month: String(type), // Stores sequence type (e.g. 'URD')
           year: fy.label,      // Stores FY label for human readability
           currentSeq: nextSeq,
           lastUsedAt: now(),

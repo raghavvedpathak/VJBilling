@@ -1,4 +1,4 @@
-// repositories/phase2/oldGoldLotRepository.ts — Phase 2 v2.59 Canonical Repository
+// repositories/phase2/oldMetalLotRepository.ts — Phase 2 v2.59 Canonical Repository
 // Aligned with STEP 12, P2-2 countByCustomerId (v2.37), P2-6 firm-scoped getById (v2.35),
 // P2-12 metal-filtered findAvailableForIssuance / findAvailableForRefinery (v2.39),
 // FIX-OLDMETAL-FINEISSUE-1 (v2.55: MELT_OUTPUT + REFINERY_OUTPUT).

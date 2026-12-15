@@ -1,5 +1,6 @@
-// app/inventory/add-gemstone.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 4.5 / GEMSTONE-1 (v1.21), FIX-V1-2 (v1.23), and MastersSyncStore
+// app/inventory/add-gemstone.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 4.5 / GEMSTONE-1 (v1.21), FIX-V1-2 (v1.23), CURRENCY-DISPLAY-RULE,
+// STEP EC error message mapping, and MastersSyncStore.
 
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { View, Text, Alert, Modal, StyleSheet, TouchableOpacity, ActivityIndicator, useWindowDimensions } from 'react-native';
@@ -14,12 +15,14 @@ import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { gemstoneLotService } from '@/services/phase2/gemstoneLotService';
 import { stoneRepository } from '@/repositories/phase2/stoneRepository';
-import { 
-  caratsToCaratX100, 
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
+import {
+  caratsToCaratX100,
   computeGemstoneTotalPaise,
   parseCleanFloat,
   getCurrencySymbol,
   rupeesToPaise,
+  formatRupees,
 } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { Gem, Diamond, Banknote, CheckCircle, Plus, FileText } from 'lucide-react-native';
@@ -86,11 +89,14 @@ export default function AddGemstoneScreen() {
     }, [fetchStones])
   );
 
+  // Uses the exact integer-paise formula persisted to DB + 2-decimal G67 currency display
   const previewData = useMemo(() => {
     const c = Math.max(0, parseCleanFloat(carats));
     const r = Math.max(0, parseCleanFloat(ratePerCarat));
-    const totalRupees = c * r;
-    return { total: Math.round(totalRupees) };
+    const caratX100 = caratsToCaratX100(c);
+    const ratePaise = rupeesToPaise(r);
+    const totalPaise = computeGemstoneTotalPaise(caratX100, ratePaise) ?? 0;
+    return { formattedTotal: formatRupees(totalPaise) };
   }, [carats, ratePerCarat]);
 
   const handleSubmit = async () => {
@@ -157,8 +163,8 @@ export default function AddGemstoneScreen() {
       );
 
       setSuccessMessage('Gemstone lot added to inventory successfully.');
-    } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to create gemstone lot.');
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -303,7 +309,7 @@ export default function AddGemstoneScreen() {
               Estimated Lot Value
             </Text>
             <Text style={{ fontSize: 28, fontWeight: '800', color: '#FCFBF8', fontFamily: 'monospace' }}>
-              {getCurrencySymbol()}{previewData.total.toLocaleString('en-IN')}
+              {previewData.formattedTotal}
             </Text>
           </View>
         </GlassCard>

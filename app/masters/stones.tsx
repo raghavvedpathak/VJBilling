@@ -1,5 +1,5 @@
-// app/masters/stones.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 4.5, Step 16, and MastersSyncStore
+// app/masters/stones.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 4.5, Step 16, STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect, useMemo, useDeferredValue } from 'react';
 import {
@@ -9,10 +9,7 @@ import {
   TouchableOpacity,
   ScrollView,
   Modal,
-  Alert,
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
   useWindowDimensions,
   TextInput,
 } from 'react-native';
@@ -21,7 +18,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { storageInstance } from '@/utils/storage';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { HeaderPill, GlassCard, GlassButton, GlassInput, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
+import {
+  HeaderPill,
+  GlassCard,
+  GlassButton,
+  FixedGlassBar,
+  fixedBarStyles,
+} from '@/components/ui/Glass';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import {
@@ -41,15 +44,14 @@ import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { stoneRepository } from '@/repositories/phase2/stoneRepository';
 import { stoneService } from '@/services/phase2/stoneService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { Stone, StoneType } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
-
-const STONE_TYPES: StoneType[] = ['DIAMOND', 'RUBY', 'EMERALD', 'SAPPHIRE'];
 
 export default function StonesScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { width, height } = useWindowDimensions();
+  const { width } = useWindowDimensions();
 
   const isTablet = width >= 768;
   const contentWidth = isTablet ? Math.min(width, 920) : width;
@@ -104,12 +106,12 @@ export default function StonesScreen() {
   }, [activeFirmId]);
 
   useEffect(() => {
-    loadStones();
+    void loadStones();
   }, [loadStones, stoneVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadStones();
+      void loadStones();
     }, [loadStones])
   );
 
@@ -144,15 +146,9 @@ export default function StonesScreen() {
       setConfirmDelete(null);
       setSuccessMessage('Stone removed from Master successfully.');
       await loadStones();
-    } catch (error: any) {
+    } catch (error: unknown) {
       setConfirmDelete(null);
-      let userMsg = error.message || 'Failed to remove stone.';
-      if (error.message === 'STONE_HAS_ACTIVE_LOTS') {
-        userMsg = 'Cannot delete: Stone material is referenced by active gemstone lots.';
-      } else if (error.message === 'STONE_HAS_ACTIVE_ITEMS') {
-        userMsg = 'Cannot delete: Stone material is linked as primary stone to inventory items.';
-      }
-      setErrorMessage(userMsg);
+      setErrorMessage(getUserFriendlyErrorMessage(error));
     } finally {
       setIsDeleting(false);
     }
@@ -441,7 +437,7 @@ export default function StonesScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Confirm Delete</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>
-              Are you sure you want to remove stone "{confirmDelete?.name}"?
+              Are you sure you want to remove stone &quot;{confirmDelete?.name}&quot;?
             </Text>
             <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
               <View style={{ flex: 1 }}>
@@ -549,7 +545,6 @@ const s = StyleSheet.create({
   searchBarContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#fff',
     borderWidth: 1,
     borderRadius: 14,
     paddingHorizontal: 12,
@@ -569,23 +564,6 @@ const s = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
-  },
-  stoneIconBadge: {
-    width: 32,
-    height: 32,
-    borderRadius: 10,
-    borderWidth: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  stoneIconBadgeList: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    borderWidth: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
   },
   stoneTypeBadge: {
     alignSelf: 'flex-start',
@@ -723,51 +701,12 @@ const s = StyleSheet.create({
     maxWidth: 280,
     opacity: 0.65,
   },
-  formGroup: { marginBottom: 16 },
-  label: { fontSize: 12, fontWeight: '700', textTransform: 'uppercase', marginBottom: 8 },
-  typeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  typeBtn: {
-    flex: 1,
-    minWidth: '45%',
-    padding: 12,
-    borderRadius: 12,
-    alignItems: 'center',
-  },
-  typeText: { fontSize: 13, fontWeight: '700' },
-
   modalOverlayCenter: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.6)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
-  },
-  formModalContent: {
-    width: '100%',
-    borderRadius: 24,
-    padding: 20,
-    borderWidth: 1.5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.25,
-    shadowRadius: 20,
-    elevation: 10,
-  },
-  modalHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-  },
-  modalHeaderTitle: {
-    fontSize: 20,
-    fontWeight: '800',
-  },
-  modalCloseBtn: {
-    padding: 6,
-    borderRadius: 999,
   },
   successModalContent: {
     width: '100%',

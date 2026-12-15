@@ -102,15 +102,15 @@ export const inventoryVerifyService = {
       });
     }
 
-    // Check 8 (FIX-VERIFY-COUNTER-1, v2.53): Sequence counter behind highest issued SKU/URD
+    // Check 8 (FIX-VERIFY-COUNTER-1, v2.53): Sequence counter BEHIND highest used SKU/URD
     // WARNING (not CRITICAL) — repairSequenceCounter() fixes in one step without triggering Safe Mode.
     const counterAudits = await auditSequenceCounters(firmId);
-    for (const counter of counterAudits) {
-      if (counter.status === 'BEHIND') {
+    for (const r of counterAudits) {
+      if (r.status === 'BEHIND') {
         issues.push({
           code: 'SEQUENCE_COUNTER_BEHIND',
           severity: 'WARNING',
-          message: `Sequence counter ${counter.counterId} (${counter.scope}) is behind highest issued number (${counter.currentSeq} < ${counter.maxIssuedSeq}). Run repairSequenceCounter() before issuing new numbers.`,
+          message: `Sequence counter ${r.counterId} (${r.scope} ${r.period}) is at ${r.currentSeq} but ${r.maxUsedSeq} is already in use — the next number would duplicate one. Repair it in Utilities > Sequence Counters.`,
         });
       }
     }

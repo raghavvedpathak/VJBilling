@@ -1,5 +1,5 @@
-// app/masters/designs.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with FEAT-LOOSE-STOCK-1 (v2.24), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13), and MastersSyncStore
+// app/masters/designs.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with STEP 3, FEAT-LOOSE-STOCK-1 (v2.24), STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect, useMemo, useDeferredValue } from 'react';
 import {
@@ -40,6 +40,7 @@ import { designRepository } from '@/repositories/phase2/designRepository';
 import { categoryRepository } from '@/repositories/phase2/categoryRepository';
 import { designCategoryMapRepository } from '@/repositories/phase2/designCategoryMapRepository';
 import { designService } from '@/services/phase2/designService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { Design, Category } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
@@ -64,7 +65,6 @@ export default function DesignsScreen() {
   const isDark = activeTheme === 'dark';
 
   const [designs, setDesigns] = useState<DesignWithCategory[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -120,7 +120,6 @@ export default function DesignsScreen() {
       );
 
       setDesigns(formattedDesigns);
-      setCategories(activeCategories);
     } catch (e) {
       console.error('[DesignsScreen] loadData failed:', e);
     } finally {
@@ -129,12 +128,12 @@ export default function DesignsScreen() {
   }, [activeFirmId]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData, designVersion, categoryVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
+      void loadData();
     }, [loadData])
   );
 
@@ -155,13 +154,9 @@ export default function DesignsScreen() {
       setConfirmDelete(null);
       setSuccessMessage('Design pattern deleted successfully.');
       await loadData();
-    } catch (error: any) {
+    } catch (error: unknown) {
       setConfirmDelete(null);
-      let userMsg = error.message || 'Failed to delete design pattern.';
-      if (error.message === 'DESIGN_HAS_ACTIVE_ITEMS') {
-        userMsg = 'Cannot delete: Design pattern has active inventory items linked to it.';
-      }
-      setErrorMessage(userMsg);
+      setErrorMessage(getUserFriendlyErrorMessage(error));
     } finally {
       setIsDeleting(false);
     }
@@ -220,7 +215,17 @@ export default function DesignsScreen() {
         <View style={[{ flex: 1, width: '100%' }, isTablet && { maxWidth: 920, alignSelf: 'center' }]}>
           {/* Top Search & View Switcher */}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-            <View style={[s.searchBarContainer, { flex: 1, borderColor: `${colors.vjAccent}35`, marginBottom: 0 }]}>
+            <View
+              style={[
+                s.searchBarContainer,
+                {
+                  flex: 1,
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.06)' : '#fff',
+                  borderColor: `${colors.vjAccent}35`,
+                  marginBottom: 0,
+                },
+              ]}
+            >
               <Search size={16} color={colors.vjAccent} style={{ marginRight: 8, opacity: 0.8 }} />
               <TextInput
                 testID="design-search-input"
@@ -250,7 +255,13 @@ export default function DesignsScreen() {
                 testID="view-mode-list-btn"
                 onPress={() => setViewMode('list')}
                 activeOpacity={0.8}
-                style={[s.toggleIconBtn, viewMode === 'list' && s.toggleIconActive]}
+                style={[
+                  s.toggleIconBtn,
+                  viewMode === 'list' && [
+                    s.toggleIconActive,
+                    isDark && { backgroundColor: 'rgba(212, 175, 55, 0.25)' },
+                  ],
+                ]}
               >
                 <ListIcon
                   size={20}
@@ -262,7 +273,13 @@ export default function DesignsScreen() {
                 testID="view-mode-grid-btn"
                 onPress={() => setViewMode('grid')}
                 activeOpacity={0.8}
-                style={[s.toggleIconBtn, viewMode === 'grid' && s.toggleIconActive]}
+                style={[
+                  s.toggleIconBtn,
+                  viewMode === 'grid' && [
+                    s.toggleIconActive,
+                    isDark && { backgroundColor: 'rgba(212, 175, 55, 0.25)' },
+                  ],
+                ]}
               >
                 <LayoutGrid
                   size={20}
@@ -502,7 +519,7 @@ export default function DesignsScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Confirm Delete</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>
-              Are you sure you want to delete design pattern "{confirmDelete?.name}"?
+              Are you sure you want to delete design pattern &quot;{confirmDelete?.name}&quot;?
             </Text>
             <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
               <View style={{ flex: 1 }}>
@@ -581,7 +598,6 @@ const s = StyleSheet.create({
   searchBarContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#fff',
     borderWidth: 1,
     borderRadius: 14,
     paddingHorizontal: 12,

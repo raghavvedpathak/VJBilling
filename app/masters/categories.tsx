@@ -1,5 +1,5 @@
-// app/masters/categories.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 3.5, Step 16, and MastersSyncStore
+// app/masters/categories.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 3.5, Step 16, STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect, useMemo, useDeferredValue } from 'react';
 import {
@@ -37,6 +37,7 @@ import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { categoryRepository } from '@/repositories/phase2/categoryRepository';
 import { categoryService } from '@/services/phase2/categoryService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { Category } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
@@ -100,12 +101,12 @@ export default function CategoriesScreen() {
   }, [activeFirmId]);
 
   useEffect(() => {
-    loadCategories();
+    void loadCategories();
   }, [loadCategories, categoryVersion, designVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadCategories();
+      void loadCategories();
     }, [loadCategories])
   );
 
@@ -126,15 +127,9 @@ export default function CategoriesScreen() {
       setConfirmDelete(null);
       setSuccessMessage('Category deleted successfully.');
       await loadCategories();
-    } catch (error: any) {
+    } catch (error: unknown) {
       setConfirmDelete(null);
-      let userMsg = error.message || 'Failed to delete category.';
-      if (error.message === 'CATEGORY_HAS_ACTIVE_DESIGNS') {
-        userMsg = 'Cannot delete: Category has active design patterns linked to it.';
-      } else if (error.message === 'CATEGORY_HAS_ACTIVE_ITEMS') {
-        userMsg = 'Cannot delete: Category has active inventory items linked to it.';
-      }
-      setErrorMessage(userMsg);
+      setErrorMessage(getUserFriendlyErrorMessage(error));
     } finally {
       setIsDeleting(false);
     }
@@ -187,7 +182,17 @@ export default function CategoriesScreen() {
         <View style={[{ flex: 1, width: '100%' }, isTablet && { maxWidth: 920, alignSelf: 'center' }]}>
           {/* Top Search & View Switcher */}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-            <View style={[s.searchBarContainer, { flex: 1, borderColor: `${colors.vjAccent}35`, marginBottom: 0 }]}>
+            <View
+              style={[
+                s.searchBarContainer,
+                {
+                  flex: 1,
+                  backgroundColor: isDark ? 'rgba(255, 255, 255, 0.06)' : '#fff',
+                  borderColor: `${colors.vjAccent}35`,
+                  marginBottom: 0,
+                },
+              ]}
+            >
               <Search size={16} color={colors.vjAccent} style={{ marginRight: 8, opacity: 0.8 }} />
               <TextInput
                 testID="category-search-input"
@@ -217,7 +222,13 @@ export default function CategoriesScreen() {
                 testID="view-mode-list-btn"
                 onPress={() => setViewMode('list')}
                 activeOpacity={0.8}
-                style={[s.toggleIconBtn, viewMode === 'list' && s.toggleIconActive]}
+                style={[
+                  s.toggleIconBtn,
+                  viewMode === 'list' && [
+                    s.toggleIconActive,
+                    isDark && { backgroundColor: 'rgba(212, 175, 55, 0.25)' },
+                  ],
+                ]}
               >
                 <ListIcon
                   size={20}
@@ -229,7 +240,13 @@ export default function CategoriesScreen() {
                 testID="view-mode-grid-btn"
                 onPress={() => setViewMode('grid')}
                 activeOpacity={0.8}
-                style={[s.toggleIconBtn, viewMode === 'grid' && s.toggleIconActive]}
+                style={[
+                  s.toggleIconBtn,
+                  viewMode === 'grid' && [
+                    s.toggleIconActive,
+                    isDark && { backgroundColor: 'rgba(212, 175, 55, 0.25)' },
+                  ],
+                ]}
               >
                 <LayoutGrid
                   size={20}
@@ -448,7 +465,7 @@ export default function CategoriesScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Confirm Delete</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>
-              Are you sure you want to delete category "{confirmDelete?.name}"?
+              Are you sure you want to delete category &quot;{confirmDelete?.name}&quot;?
             </Text>
             <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
               <View style={{ flex: 1 }}>
@@ -527,7 +544,6 @@ const s = StyleSheet.create({
   searchBarContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#fff',
     borderWidth: 1,
     borderRadius: 14,
     paddingHorizontal: 12,
@@ -547,23 +563,6 @@ const s = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
-  },
-  catIconBadge: {
-    width: 32,
-    height: 32,
-    borderRadius: 10,
-    borderWidth: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  catIconBadgeList: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    borderWidth: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
   },
   codeBadge: {
     paddingHorizontal: 8,

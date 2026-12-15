@@ -15,7 +15,7 @@ import {
   StyleSheet,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { karigarFlowService } from '@/services/phase4/karigarFlowService';
 import { formatWeightMg } from '@/utils/calculations';
 import { getThemeColors } from '@/constants/theme';

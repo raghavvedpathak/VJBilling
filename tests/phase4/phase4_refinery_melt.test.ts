@@ -85,7 +85,7 @@ import { db } from '@/db/client';
 import { refineryBatchService } from '@/services/phase4/refineryBatchService';
 import { meltBatchService } from '@/services/phase4/meltBatchService';
 import { supplierRepository } from '@/repositories/phase3/supplierRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { karigarFlowRepository } from '@/repositories/phase4/karigarFlowRepository';
 import { karigarMasterRepository } from '@/repositories/phase3/karigarMasterRepository';
 import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepository';

@@ -10,8 +10,10 @@ import {
 } from '@/repositories/phase2/inventoryDrillDownRepository';
 import {
   getOldMetalLotsForInventory,
+  getPendingRefineryLots as getPendingRefineryLotsFromOldMetal,
   type OldMetalInventoryLot,
-} from '@/services/phase2/oldGoldLotService';
+  type OldMetalInventoryView,
+} from '@/services/phase2/oldMetalLotService';
 import type {
   ItemSearchResult,
   DesignCategoryStockResult,
@@ -32,6 +34,7 @@ export type {
   LooseLotCategoryItem,
   LooseLotDetail,
   OldMetalInventoryLot,
+  OldMetalInventoryView,
 };
 
 // --- Synchronous Fast Helpers (delegated to repository) ---
@@ -129,7 +132,12 @@ export async function getLooseLotDetail(
 // --- Screen F: Old Metal Stock (STEP 12.6B + v2.55 stages) ---
 export async function getOldMetalInventory(
   firmId: string,
-  options?: { includeAllStatuses?: boolean; metal?: Metal; stage?: OldMetalStage }
+  options?: {
+    view?: OldMetalInventoryView;
+    includeAllStatuses?: boolean;
+    metal?: Metal;
+    stage?: OldMetalStage;
+  }
 ): Promise<OldMetalInventoryLot[]> {
   return getOldMetalLotsForInventory(firmId, options);
 }
@@ -170,8 +178,7 @@ export async function getStockByMetalSource(
 }
 
 export async function getPendingRefineryLots(firmId: string): Promise<OldMetalLot[]> {
-  if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
-  return inventoryDrillDownRepository.getPendingRefineryLots(firmId);
+  return getPendingRefineryLotsFromOldMetal(firmId);
 }
 
 export async function getKarigarIssuedItems(firmId: string): Promise<KarigarIssuedItem[]> {

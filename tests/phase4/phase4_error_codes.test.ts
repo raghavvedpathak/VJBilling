@@ -77,7 +77,7 @@ import { meltBatchService } from '@/services/phase4/meltBatchService';
 import { karigarFlowRepository } from '@/repositories/phase4/karigarFlowRepository';
 import { refineryBatchRepository } from '@/repositories/phase4/refineryBatchRepository';
 import { meltBatchRepository } from '@/repositories/phase4/meltBatchRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 
 describe('STEP E — PHASE 4 ERROR CODE REGISTRY', () => {
   let sqlite: any;

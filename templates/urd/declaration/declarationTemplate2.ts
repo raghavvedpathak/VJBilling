@@ -1,8 +1,18 @@
 import type { URDTemplateParams } from '../urdTemplate.types';
 
+function stripGramSuffix(val: string | null | undefined): string {
+  return String(val ?? '0.000').trim().replace(/\s*g$/i, '');
+}
+
+// STEP 12.13: Mask Aadhaar to last 4 digits — never print raw Aadhaar digits
+function maskAadhaarForPrint(raw: string): string {
+  const clean = raw.replace(/\s+/g, '');
+  return 'XXXX-XXXX-' + (clean.length >= 4 ? clean.slice(-4) : clean);
+}
+
 /**
- * English Customer Declaration / Affidavit Template (Template 2 - 2-Page Legal Document)
- * Preserves exact text, structure, tables, and disclaimer word-for-word from formal legal format.
+ * English Customer Declaration / Affidavit Template (Template 2 — A4 Portrait, 2-Page Legal Document)
+ * Masks Aadhaar per STEP 12.13, adapts wording to GOLD/SILVER, and normalizes gram units.
  */
 export function renderURDTemplate2(params: URDTemplateParams): string {
   const {
@@ -15,21 +25,24 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
     adjustmentRupees,
     hasAdjustment,
     adjustmentSign,
-    formattedAdjustment,
     discountRupees,
     hasDiscount,
     totalRupees,
     formattedDate,
   } = params;
 
-  let idProofTypeLabel = 'PAN / Aadhaar / Other';
-  let idProofNumberLabel = '-';
+  const cleanGross = stripGramSuffix(grossGrams);
+  const cleanFine = stripGramSuffix(fineGrams);
+  const metalLabel = urd.metalType === 'SILVER' ? 'Silver' : 'Gold';
+
+  let idProofTypeLabel = 'Not Provided';
+  let idProofNumberLabel = 'Not Provided';
   if (urd.customerAadhaar) {
     idProofTypeLabel = 'Aadhaar Card';
-    idProofNumberLabel = urd.customerAadhaar;
+    idProofNumberLabel = maskAadhaarForPrint(String(urd.customerAadhaar));
   } else if (urd.customerPAN) {
     idProofTypeLabel = 'PAN Card';
-    idProofNumberLabel = urd.customerPAN;
+    idProofNumberLabel = String(urd.customerPAN);
   }
 
   const receiptNo = urd.urdNumber || 'DRAFT';
@@ -38,7 +51,11 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
     firm?.addressLine1,
     firm?.addressLine2,
     firm?.city,
-    firm?.stateName ? (firm?.pincode ? `${firm.stateName} - ${firm.pincode}` : firm.stateName) : firm?.pincode,
+    firm?.stateName
+      ? firm?.pincode
+        ? `${firm.stateName} - ${firm.pincode}`
+        : firm.stateName
+      : firm?.pincode,
   ]
     .filter((p) => p && String(p).trim().length > 0)
     .join(', ');
@@ -191,12 +208,9 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
   .footer-disclaimer {
     font-size: 10px;
     line-height: 1.35;
-    color: #333;
+    color: #444;
     margin-top: 18px;
     text-align: left;
-  }
-  .footer-disclaimer span.imp-tag {
-    font-weight: 700;
   }
 </style>
 </head>
@@ -204,14 +218,18 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
 
   <!-- PAGE 1 -->
   <div class="page page-break">
-    ${firm ? `
+    ${
+      firm
+        ? `
       <div style="text-align: center; border-bottom: 2px solid #8b2538; padding-bottom: 8px; margin-bottom: 12px;">
         <div style="font-size: 20px; font-weight: 800; color: #8b2538; text-transform: uppercase;">${firm.name}</div>
         <div style="font-size: 11px; font-weight: 600; color: #333; margin-top: 2px;">${fullFirmAddress}${firm.phone1 ? ` | Phone: ${firm.phone1}` : ''}</div>
       </div>
-    ` : ''}
+    `
+        : ''
+    }
     <div class="header-title">DECLARATION / AFFIDAVIT</div>
-    <div class="header-subtitle">Regarding Ownership and Sale of Old / Used Gold Jewellery</div>
+    <div class="header-subtitle">Regarding Ownership and Sale of Old / Used ${metalLabel} Jewellery</div>
 
     <div class="header-note">(Information to be filled in and confirmed by the Customer)</div>
 
@@ -260,7 +278,7 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
           <th style="width: 8%; text-align: center;">Sr. No.</th>
           <th style="width: 42%;">Description of Jewellery</th>
           <th style="width: 16%; text-align: center;">Gross Weight (g)</th>
-          <th style="width: 16%; text-align: center;">Net Weight (g)</th>
+          <th style="width: 16%; text-align: center;">Fine Weight (g)</th>
           <th style="width: 18%; text-align: right;">Value</th>
         </tr>
       </thead>
@@ -268,8 +286,8 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
         <tr>
           <td style="text-align: center;">1</td>
           <td style="font-weight: 600;">OLD ${urd.metalType} ORNAMENT (${urd.purityPercent}%)</td>
-          <td style="text-align: center;">${grossGrams}</td>
-          <td style="text-align: center;">${fineGrams}</td>
+          <td style="text-align: center;">${cleanGross} g</td>
+          <td style="text-align: center;">${cleanFine} g</td>
           <td style="text-align: right; font-weight: 600;">${symbol}${totalRupees}</td>
         </tr>
         <tr>
@@ -312,7 +330,7 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
     </p>
 
     <div class="note-box">
-      <span class="note-tag">Note:</span> The value of the jewellery is based on the prevailing market rate of gold on the date of the transaction. The purchase value is arrived at after deducting the applicable percentage of wastage / deduction, as agreed between the parties.
+      <span class="note-tag">Note:</span> The value of the jewellery is based on the prevailing market rate of ${metalLabel.toLowerCase()} on the date of the transaction. The purchase value is arrived at after deducting the applicable percentage of wastage / deduction, as agreed between the parties.
     </div>
 
     <div class="section-heading" style="margin-top: 18px;">VALUATION / PURCHASE SUMMARY</div>
@@ -327,27 +345,33 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
       </tr>
       <tr>
         <td class="label-cell">Total Gross Weight (g):</td>
-        <td class="val-cell">${grossGrams}</td>
+        <td class="val-cell">${cleanGross} g</td>
       </tr>
       <tr>
-        <td class="label-cell">Total Net Weight (g):</td>
-        <td class="val-cell">${fineGrams}</td>
+        <td class="label-cell">Total Fine Weight (g):</td>
+        <td class="val-cell">${cleanFine} g</td>
       </tr>
       <tr>
         <td class="label-cell">Gross Valuation Amount:</td>
-        <td class="val-cell">${symbol}${(hasAdjustment || hasDiscount) ? grossValueRupees : totalRupees}</td>
+        <td class="val-cell">${symbol}${hasAdjustment || hasDiscount ? grossValueRupees : totalRupees}</td>
       </tr>
-      ${hasAdjustment ? `
+      ${
+        hasAdjustment
+          ? `
         <tr>
           <td class="label-cell">Adjusted Amount:</td>
           <td class="val-cell">${adjustmentSign || '+'}${symbol}${adjustmentRupees}</td>
         </tr>
-      ` : (hasDiscount ? `
+      `
+          : hasDiscount
+            ? `
         <tr>
           <td class="label-cell">Less: Wastage / Deduction:</td>
           <td class="val-cell">-${symbol}${discountRupees}</td>
         </tr>
-      ` : '')}
+      `
+            : ''
+      }
       <tr>
         <td class="label-cell" style="font-weight: 700;">Final Purchase Value:</td>
         <td class="val-cell" style="font-weight: 700; font-size: 12px;">${symbol}${totalRupees}</td>
@@ -377,8 +401,8 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
         <td class="val-cell">${urd.paymentMode} (${symbol}${totalRupees})</td>
       </tr>
       <tr>
-        <td class="label-cell">Cheque payment, if any &ndash; Cheque No.:</td>
-        <td class="val-cell">${urd.paymentMode === 'CHEQUE' ? (urd.bankAccountId || '-') : '-'}</td>
+        <td class="label-cell">Payment Account / Ref No.:</td>
+        <td class="val-cell">${urd.paymentMode !== 'CASH' ? urd.bankAccountId || '-' : '-'}</td>
       </tr>
     </table>
 
@@ -398,7 +422,7 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
     </table>
 
     <div class="footer-disclaimer">
-      <span class="imp-tag">Important:</span> This English version has been prepared from the uploaded Marathi declaration/affidavit, preserving its structure and substantive points. It should be reviewed by the jeweller's legal/tax professional before use as a final legal document.
+      This is a computer-generated customer declaration / affidavit. Please verify all particulars before signing.
     </div>
   </div>
 

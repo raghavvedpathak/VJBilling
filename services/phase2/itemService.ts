@@ -23,6 +23,10 @@ import {
   sellFromLooseLot,
   restoreToLooseLot,
 } from '@/services/phase2/looseStockService';
+import {
+  sendToKarigar,
+  returnFromKarigar,
+} from '@/services/phase2/karigarService';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
 import {
@@ -575,9 +579,8 @@ export async function updateItem(
     'sizeUnit',
   ];
 
-  const presentFields = EDITABLE.filter((k) => k in input);
-  if (presentFields.length === 0) return;
-
+  // Filter out omitted/undefined keys (null remains valid for clearing nullable columns)
+  const presentFields = EDITABLE.filter((k) => input[k] !== undefined);
   const deviceId = getDeviceId();
 
   safeTransaction((tx) => {
@@ -587,15 +590,17 @@ export async function updateItem(
       throw new Error(ERR.ITEM_EDIT_LOCKED_TERMINAL_STATUS);
     }
 
+    if (presentFields.length === 0) return;
+
     if (input.purityPercent !== undefined) {
       if (input.purityPercent <= 0 || input.purityPercent > 100) {
         throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
       }
     }
 
-    if ('sizeValue' in input || 'sizeUnit' in input) {
-      const effSizeValue = 'sizeValue' in input ? input.sizeValue : item.sizeValue;
-      const effSizeUnit = 'sizeUnit' in input ? input.sizeUnit : item.sizeUnit;
+    if (input.sizeValue !== undefined || input.sizeUnit !== undefined) {
+      const effSizeValue = input.sizeValue !== undefined ? input.sizeValue : item.sizeValue;
+      const effSizeUnit = input.sizeUnit !== undefined ? input.sizeUnit : item.sizeUnit;
       if ((effSizeValue == null) !== (effSizeUnit == null)) {
         throw new Error(ERR.ITEM_SIZE_PAIRING_INVALID);
       }
@@ -749,131 +754,6 @@ export async function updateItemStatus(
       entityId: itemId,
       deviceId,
       payload: { itemId, oldStatus, newStatus, sku: item.sku },
-    });
-  });
-}
-
-// --- sendToKarigar (Step 10.7 / FIX-DMG-1 v1.32 / FIX-LOOP-1 v1.33 / FIX-KARIGAR-FWDCOMPAT-1) ---
-export async function sendToKarigar(
-  itemId: string,
-  firmId: string,
-  karigarName: string,
-  reason: string,
-  karigarId?: string
-): Promise<void> {
-  await leaseService.assertNoActiveLease(); // GUARD 1
-  safeModeService.assertNotInSafeMode();     // GUARD 2
-
-  const deviceId = getDeviceId();
-
-  safeTransaction((tx) => {
-    const item = itemRepository.getById(tx, firmId, itemId);
-    if (!item || item.firmId !== firmId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
-
-    if (item.status !== 'DAMAGED') {
-      throw new Error(`${ERR.INVALID_TRANSITION}: ${item.status} -> SENT_TO_KARIGAR`);
-    }
-
-    const priorCount = itemEventRepository.countByItemIdAndEventType(
-      tx,
-      firmId,
-      itemId,
-      'ITEM_SENT_TO_KARIGAR'
-    );
-    if (priorCount >= 3) throw new Error(ERR.KARIGAR_LOOP_LIMIT_EXCEEDED);
-
-    itemRepository.updateStatus(tx, firmId, itemId, 'SENT_TO_KARIGAR');
-
-    itemEventRepository.insert(tx, {
-      id: Crypto.randomUUID(),
-      itemId,
-      firmId,
-      eventType: 'ITEM_SENT_TO_KARIGAR',
-      severity: 'WARNING',
-      performedBy: deviceId,
-      reason,
-      oldValue: 'DAMAGED',
-      newValue: 'SENT_TO_KARIGAR',
-      karigarId: karigarId ?? null,
-      timestamp: now(),
-    });
-
-    auditRepository.log(tx, {
-      eventType: 'ITEM_SENT_TO_KARIGAR',
-      firmId,
-      entityId: itemId,
-      deviceId,
-      payload: {
-        itemId,
-        sku: item.sku,
-        karigarName,
-        karigarId: karigarId ?? null,
-        reason,
-        priorKarigarCount: priorCount,
-      },
-    });
-  });
-}
-
-// --- returnFromKarigar (Step 10.7 / STEP R) ---
-export async function returnFromKarigar(
-  itemId: string,
-  firmId: string,
-  outcome: 'REPAIRED' | 'UNREPAIRABLE' | 'PARTIALLY_REPAIRED' | 'DEFECTIVE',
-  karigarName: string,
-  reason?: string
-): Promise<void> {
-  await leaseService.assertNoActiveLease(); // GUARD 1
-  safeModeService.assertNotInSafeMode();     // GUARD 2
-
-  const deviceId = getDeviceId();
-
-  const nextStatusMap: Record<string, StockStatus> = {
-    REPAIRED: 'AVAILABLE',
-    UNREPAIRABLE: 'SENT_TO_REFINERY',
-    PARTIALLY_REPAIRED: 'DAMAGED',
-    DEFECTIVE: 'DAMAGED',
-  };
-
-  const nextStatus = nextStatusMap[outcome];
-  if (!nextStatus) throw new Error(`${ERR.INVALID_TRANSITION}: Unknown karigar outcome ${outcome}`);
-
-  safeTransaction((tx) => {
-    const item = itemRepository.getById(tx, firmId, itemId);
-    if (!item || item.firmId !== firmId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
-
-    if (item.status !== 'SENT_TO_KARIGAR') {
-      throw new Error(`${ERR.INVALID_TRANSITION}: ${item.status} -> ${nextStatus}`);
-    }
-
-    itemRepository.updateStatus(tx, firmId, itemId, nextStatus);
-
-    itemEventRepository.insert(tx, {
-      id: Crypto.randomUUID(),
-      itemId,
-      firmId,
-      eventType: 'ITEM_RETURNED_FROM_KARIGAR',
-      severity: 'INFO',
-      performedBy: deviceId,
-      reason: reason ?? null,
-      oldValue: 'SENT_TO_KARIGAR',
-      newValue: nextStatus,
-      timestamp: now(),
-    });
-
-    auditRepository.log(tx, {
-      eventType: 'ITEM_RETURNED_FROM_KARIGAR',
-      firmId,
-      entityId: itemId,
-      deviceId,
-      payload: {
-        itemId,
-        sku: item.sku,
-        outcome,
-        nextStatus,
-        karigarName,
-        reason: reason ?? null,
-      },
     });
   });
 }
@@ -1149,36 +1029,14 @@ export async function correctItemEntryDate(
   });
 }
 
-// Temporary compatibility shim until app/inventory/drafts.tsx and app/inventory/edit-draft.tsx are updated to deleteItem()
-export async function discardDraftItem(itemId: string, firmId: string): Promise<void> {
-  await leaseService.assertNoActiveLease(); // GUARD 1
-  safeModeService.assertNotInSafeMode();     // GUARD 2
-  const deviceId = getDeviceId();
-
-  safeTransaction((tx) => {
-    const item = itemRepository.getById(tx, firmId, itemId);
-    if (!item || item.firmId !== firmId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
-    if (item.status !== 'DRAFT') throw new Error(ERR.ITEM_NOT_DRAFT);
-
-    itemEventRepository.deleteByItemId(tx, firmId, itemId);
-    itemRepository.delete(tx, firmId, itemId);
-
-    auditRepository.log(tx, {
-      eventType: 'DRAFT_ITEM_DISCARDED',
-      firmId,
-      entityId: itemId,
-      deviceId,
-      payload: { sku: item.sku, designId: item.designId },
-    });
-  });
-}
-
 export async function getItemById(firmId: string, itemId: string): Promise<Item | null> {
   return itemRepository.getById(firmId, itemId);
 }
 
-// Re-export loose stock functions for callers importing via itemService (canonical home: looseStockService.ts)
+// Re-export loose stock and karigar repair functions for callers importing via itemService
+// (canonical homes: looseStockService.ts, karigarService.ts)
 export { addLooseStock, sellFromLooseLot, restoreToLooseLot };
+export { sendToKarigar, returnFromKarigar };
 
 export const itemService = {
   createItemTx,
@@ -1189,7 +1047,6 @@ export const itemService = {
   adjustWeight,
   updateItem,
   deleteItem,
-  discardDraftItem,
   updateItemStatus,
   sendToKarigar,
   returnFromKarigar,

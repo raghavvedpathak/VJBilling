@@ -13,7 +13,7 @@ import Decimal from 'decimal.js';
 import db, { db as dbNamed } from '@/db/client';
 import { ERR } from '@/constants/errorCodes';
 import { meltBatchRepository } from '@/repositories/phase4/meltBatchRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';

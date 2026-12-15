@@ -4,7 +4,7 @@
 // FIX-SCREENC-COLS-1 + FIX-ITEMDETAIL-REPRINT-1 + FIX-TIMELINE-FANOUT-1 (v2.41),
 // FIX-OLDMETAL-STAGES-1 (v2.55). All methods are strictly read-only.
 
-import { sql, eq, and, or, desc, asc, inArray, isNull } from 'drizzle-orm';
+import { sql, eq, and, or, gt, desc, asc, inArray, isNull } from 'drizzle-orm';
 import { db, expoDb } from '@/db/client';
 import {
   categories,
@@ -17,6 +17,7 @@ import {
   looseStockLots,
   looseStockEvents,
 } from '@/db/schema';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import type {
   ItemSearchResult,
   DesignCategoryStockResult,
@@ -127,6 +128,7 @@ function buildTimelineFromRows(
     }
 
     let karigarName: string | undefined;
+    let parsedKarigarId: string | null = null;
     let outcome: string | undefined;
     let changes: Record<string, { old: unknown; new: unknown }> | undefined;
 
@@ -135,6 +137,7 @@ function buildTimelineFromRows(
         const parsed = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
         if (r.eventType === 'ITEM_SENT_TO_KARIGAR' || r.eventType === 'ITEM_RETURNED_FROM_KARIGAR') {
           if (parsed.karigarName) karigarName = parsed.karigarName;
+          if (parsed.karigarId) parsedKarigarId = parsed.karigarId;
           if (parsed.outcome) outcome = parsed.outcome;
         } else if (r.eventType === 'ITEM_EDITED' && parsed.changes) {
           changes = parsed.changes;
@@ -153,7 +156,7 @@ function buildTimelineFromRows(
       newValue: r.newValue,
       reason: r.reason,
       performedBy: r.performedBy,
-      karigarId: r.karigarId ?? null,
+      karigarId: r.karigarId ?? parsedKarigarId ?? null,
       ...(karigarName !== undefined ? { karigarName } : {}),
       ...(outcome !== undefined ? { outcome } : {}),
       ...(changes !== undefined ? { changes } : {}),
@@ -265,8 +268,8 @@ export const inventoryDrillDownRepository = {
   },
 
   // --- Inventory Header Extra Stock Summary (FIX-INVSUMMARY-LOOSE-1 v2.38 + FIX-OLDMETAL-STAGES-1 v2.55) ---
-  // Display-only extra header rows: Loose Gold/Silver + on-hand Old Metal grouped by metal & stage.
-  // Positive selection of RECEIVED and PENDING excludes SENT_TO_REFINERY, SENT_TO_MELT,
+  // QUERY 1: counts every loose lot holding any pieces OR any weight regardless of status (STEP 9-Lite GAP-7).
+  // QUERY 2: positive selection of RECEIVED and PENDING excludes SENT_TO_REFINERY, SENT_TO_MELT,
   // ISSUED_TO_KARIGAR, SETTLED, VOIDED, and GIVEN_TO_SUPPLIER.
   async getInventoryExtraStockSummary(firmId: string): Promise<InventoryExtraStockSummary> {
     const looseRows = await db
@@ -277,7 +280,12 @@ export const inventoryDrillDownRepository = {
         lotCount: sql<number>`COUNT(${looseStockLots.id})`,
       })
       .from(looseStockLots)
-      .where(and(eq(looseStockLots.firmId, firmId), eq(looseStockLots.status, 'ACTIVE')))
+      .where(
+        and(
+          eq(looseStockLots.firmId, firmId),
+          or(gt(looseStockLots.pieceCount, 0), gt(looseStockLots.totalWeightMg, 0))
+        )
+      )
       .groupBy(looseStockLots.metal);
 
     const looseGold = { pieceCount: 0, totalWeightMg: 0, lotCount: 0 };
@@ -644,17 +652,9 @@ export const inventoryDrillDownRepository = {
     }));
   },
 
+  // Delegated to canonical oldMetalLotRepository (eliminates duplicate query)
   async getPendingRefineryLots(firmId: string): Promise<OldMetalLot[]> {
-    return db
-      .select()
-      .from(oldMetalLots)
-      .where(
-        and(
-          eq(oldMetalLots.firmId, firmId),
-          inArray(oldMetalLots.status, ['RECEIVED', 'PENDING', 'SENT_TO_REFINERY'])
-        )
-      )
-      .orderBy(desc(oldMetalLots.receivedDate));
+    return oldMetalLotRepository.getPendingRefineryLots(firmId);
   },
 
   async getKarigarIssuedItems(firmId: string): Promise<KarigarIssuedItem[]> {
@@ -710,10 +710,12 @@ export const inventoryDrillDownRepository = {
       seen.add(r.id);
 
       let karigarName: string | null = null;
+      let payloadKarigarId: string | null = null;
       if (r.payload) {
         try {
           const p = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
           if (p.karigarName) karigarName = p.karigarName;
+          if (p.karigarId) payloadKarigarId = p.karigarId;
         } catch {
           // ignore payload parse errors
         }
@@ -730,7 +732,7 @@ export const inventoryDrillDownRepository = {
         grossWeightMg: Number(r.grossWeightMg),
         netWeightMg: Number(r.netWeightMg),
         karigarName,
-        karigarId: r.karigarId ?? null,
+        karigarId: r.karigarId ?? payloadKarigarId ?? null,
         updatedAt: r.updatedAt,
       });
     }

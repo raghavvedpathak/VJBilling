@@ -1,6 +1,6 @@
 // app/inventory/old-metal-lots.tsx — Phase 2 v2.59 & Phase 4 Canonical Screen (Screen F)
 // Aligned with STEP 12.6B (FIX-OLDMETAL-INVENTORY-1 v2.38), FIX-OLDMETAL-STAGES-1 (v2.55),
-// FIX-OLDMETAL-SUPPLIER-1 (v2.55), and Phase 4 Metallurgy Linking.
+// FIX-OLDMETAL-SUPPLIER-1 (v2.55), FIX-URD-CANCEL-1 (v2.57), and Phase 4 Metallurgy Linking.
 
 import React, { useState, useCallback, useMemo, memo } from 'react';
 import {
@@ -15,20 +15,23 @@ import {
   ScrollView,
 } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { HeaderPill, GlassCard, GlassButton } from '@/components/ui/Glass';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
-import { oldMetalLotService, computeOldMetalStage } from '@/services/phase2/oldGoldLotService';
+import {
+  oldMetalLotService,
+  type OldMetalInventoryLot,
+  type OldMetalInventoryView,
+} from '@/services/phase2/oldMetalLotService';
 import { meltBatchService } from '@/services/phase4/meltBatchService';
 import { refineryBatchService } from '@/services/phase4/refineryBatchService';
 import { supplierRepository } from '@/repositories/phase3/supplierRepository';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
-import { formatWeightMg as formatWeight, formatKaratBadge } from '@/utils/calculations';
+import { formatWeightMg as formatWeight } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { formatDate } from '@/utils/formatDate';
 import {
@@ -44,9 +47,21 @@ import {
   Send,
   X,
 } from 'lucide-react-native';
-import type { OldMetalLot, OldMetalLotStatus, OldMetalStage } from '@/types/phase2/phase2.types';
+import type { Metal, OldMetalLotStatus, OldMetalStage } from '@/types/phase2/phase2.types';
 import type { Supplier } from '@/types/phase3/phase3.types';
 import { COLORS, getThemeColors } from '@/constants/theme';
+
+const ON_HAND_STATUSES: OldMetalLotStatus[] = ['RECEIVED', 'PENDING'];
+const IN_PROCESS_STATUSES: OldMetalLotStatus[] = [
+  'SENT_TO_REFINERY',
+  'SENT_TO_MELT',
+  'ISSUED_TO_KARIGAR',
+];
+const STRUCK_THROUGH_STATUSES: OldMetalLotStatus[] = [
+  'VOIDED',
+  'SETTLED',
+  'GIVEN_TO_SUPPLIER',
+];
 
 const STAGE_STYLE: Record<OldMetalStage, { label: string; color: string; bg: string }> = {
   OLD: { label: 'Old', color: '#B45309', bg: 'rgba(217, 119, 6, 0.12)' },
@@ -62,17 +77,16 @@ const LotCard = memo(
     isTablet,
     onOpenTransition,
   }: {
-    lot: OldMetalLot;
+    lot: OldMetalInventoryLot;
     batchId?: string;
     colors: ReturnType<typeof getThemeColors>;
     isTablet?: boolean;
-    onOpenTransition: (lot: OldMetalLot, batchId?: string) => void;
+    onOpenTransition: (lot: OldMetalInventoryLot, batchId?: string) => void;
   }) => {
     const isGold = lot.metal === 'GOLD';
     const metalColor = isGold ? COLORS.bullionGold : COLORS.bullionSilver;
-    const karatBadge = formatKaratBadge(lot.purityPercent, lot.metal);
-    const stage = computeOldMetalStage(lot.metalSource);
-    const stageCfg = STAGE_STYLE[stage];
+    const stageCfg = STAGE_STYLE[lot.stage];
+    const isStruckThrough = STRUCK_THROUGH_STATUSES.includes(lot.status as OldMetalLotStatus);
 
     const statusConfig = {
       RECEIVED: {
@@ -128,7 +142,7 @@ const LotCard = memo(
         bg: 'rgba(139, 92, 246, 0.12)',
         border: 'rgba(139, 92, 246, 0.35)',
         text: '#7C3AED',
-        label: 'TO SUPPLIER',
+        label: 'Given to supplier',
         Icon: Send,
       },
     }[lot.status as OldMetalLotStatus] || {
@@ -151,27 +165,18 @@ const LotCard = memo(
       SETTLED: 'Purified & settled · Tap to view in Refinery Batches',
       VOIDED: 'Voided transaction · Excluded from vault',
       PENDING: 'Pending dispatch',
-      GIVEN_TO_SUPPLIER: 'Settled to supplier metal payment',
+      GIVEN_TO_SUPPLIER: 'Given to supplier · Excluded from on-hand vault',
     }[lot.status as OldMetalLotStatus] || 'Tap to manage lifecycle';
 
     const StatusIcon = statusConfig.Icon;
-
-    const originLabel = lot.saleInvoiceId
-      ? 'Sale Exchange'
-      : lot.urdPurchaseId
-        ? 'URD Purchase'
-        : lot.metalSource === 'MELT_OUTPUT'
-          ? 'Melt Output'
-          : lot.metalSource === 'REFINERY_OUTPUT'
-            ? 'Refined (Fine)'
-            : 'Direct Inward';
+    const strikeStyle = isStruckThrough ? s.struckText : undefined;
 
     return (
       <TouchableOpacity
         testID={`old-metal-lot-card-${lot.id}`}
         activeOpacity={0.88}
         onPress={() => onOpenTransition(lot, batchId)}
-        style={{ marginBottom: isTablet ? 14 : 12 }}
+        style={{ marginBottom: isTablet ? 14 : 12, opacity: isStruckThrough ? 0.72 : 1 }}
       >
         <GlassCard style={[s.card, { borderColor: statusConfig.border }]}>
           <View style={s.cardTop}>
@@ -186,7 +191,10 @@ const LotCard = memo(
             >
               <JewelryMonogramEmblem metal={lot.metal} size={isTablet ? 38 : 34} />
               <View style={{ flex: 1 }}>
-                <Text style={[s.lotCustomer, { color: colors.vjText }]} numberOfLines={1}>
+                <Text
+                  style={[s.lotCustomer, { color: colors.vjText }, strikeStyle]}
+                  numberOfLines={1}
+                >
                   {lot.receivedFrom}
                 </Text>
                 <View
@@ -198,6 +206,7 @@ const LotCard = memo(
                     flexWrap: 'wrap',
                   }}
                 >
+                  {/* STEP 12.6B: old metal displays purityPercent + '%' (no karat column) */}
                   <View
                     style={[
                       s.metalPill,
@@ -205,9 +214,7 @@ const LotCard = memo(
                     ]}
                   >
                     <Text style={[s.metalPillText, { color: metalColor }]}>
-                      {karatBadge
-                        ? `${karatBadge} · ${lot.purityPercent}%`
-                        : `${lot.metal} ${lot.purityPercent}%`}
+                      {lot.metal} · {lot.purityPercent}%
                     </Text>
                   </View>
                   {/* FIX-OLDMETAL-STAGES-1 (v2.55): Stage chip */}
@@ -237,22 +244,22 @@ const LotCard = memo(
           <View style={[s.cardMiddle, { backgroundColor: `${colors.vjAccent}08` }]}>
             <View style={s.detailCol}>
               <Text style={[s.detailLabel, { color: colors.vjText }]}>Gross Wt</Text>
-              <Text style={[s.detailValue, { color: colors.vjText }]}>
+              <Text style={[s.detailValue, { color: colors.vjText }, strikeStyle]}>
                 {formatWeight(lot.grossWeightMg)}
               </Text>
             </View>
 
             <View style={s.detailCol}>
               <Text style={[s.detailLabel, { color: colors.vjText }]}>Fine Wt</Text>
-              <Text style={[s.detailValue, { color: colors.vjAccent }]}>
+              <Text style={[s.detailValue, { color: colors.vjAccent }, strikeStyle]}>
                 {formatWeight(lot.fineWeightMg)}
               </Text>
             </View>
 
-            <View style={s.detailCol}>
-              <Text style={[s.detailLabel, { color: colors.vjText }]}>Origin Source</Text>
+            <View style={[s.detailCol, { maxWidth: '40%' }]}>
+              <Text style={[s.detailLabel, { color: colors.vjText }]}>Source</Text>
               <Text style={[s.detailValue, { color: colors.vjText }]} numberOfLines={1}>
-                {originLabel}
+                {lot.sourceLabel}
               </Text>
             </View>
           </View>
@@ -271,19 +278,21 @@ const LotCard = memo(
 
 export default function OldMetalLotsScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ metal?: string; stage?: string }>();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const isTablet = width >= 768;
   const { activeFirmId } = useFirmStore();
-  const [lots, setLots] = useState<OldMetalLot[]>([]);
+  const [lots, setLots] = useState<OldMetalInventoryLot[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // STEP 12.6B (v2.38) + FIX-OLDMETAL-STAGES-1 (v2.55): Default to On Hand + Stage Filter
-  const [statusView, setStatusView] = useState<'ON_HAND' | 'ALL'>('ON_HAND');
+  // STEP 12.6B (v2.38) + FIX-OLDMETAL-STAGES-1 (v2.55): View, Metal, and Stage chip rows
+  const [statusView, setStatusView] = useState<OldMetalInventoryView>('ON_HAND');
+  const [metalFilter, setMetalFilter] = useState<'ALL' | Metal>('ALL');
   const [stageFilter, setStageFilter] = useState<'ALL' | OldMetalStage>('ALL');
 
-  const [selectedLot, setSelectedLot] = useState<OldMetalLot | null>(null);
+  const [selectedLot, setSelectedLot] = useState<OldMetalInventoryLot | null>(null);
   const [selectedBatchId, setSelectedBatchId] = useState<string | undefined>(undefined);
   const [lotBatchMap, setLotBatchMap] = useState<Record<string, string>>({});
   const [showRefineryPicker, setShowRefineryPicker] = useState(false);
@@ -299,7 +308,7 @@ export default function OldMetalLotsScreen() {
     setLoading(true);
     try {
       const [results, suppList] = await Promise.all([
-        oldMetalLotRepository.findByFirmId(activeFirmId),
+        oldMetalLotService.getOldMetalLotsForInventory(activeFirmId, 'ALL'),
         Promise.resolve(supplierRepository.listByFirm(activeFirmId) || []),
       ]);
       setLots(results || []);
@@ -326,38 +335,57 @@ export default function OldMetalLotsScreen() {
     }
   }, [activeFirmId]);
 
+  // STEP 12.6B: Reset filters on re-entry, honoring deep-link params from InventoryStockSummary
   useFocusEffect(
     useCallback(() => {
+      setStatusView('ON_HAND');
+      const paramMetal = params.metal === 'GOLD' || params.metal === 'SILVER' ? params.metal : 'ALL';
+      const paramStage =
+        params.stage === 'OLD' || params.stage === 'MELTED' || params.stage === 'FINE'
+          ? params.stage
+          : 'ALL';
+      setMetalFilter(paramMetal);
+      setStageFilter(paramStage);
       void loadData();
-    }, [loadData])
+    }, [loadData, params.metal, params.stage])
   );
 
   const visibleLots = useMemo(() => {
     return lots.filter((lot) => {
-      if (statusView === 'ON_HAND' && lot.status !== 'RECEIVED' && lot.status !== 'PENDING') {
+      const status = lot.status as OldMetalLotStatus;
+      if (statusView === 'ON_HAND' && !ON_HAND_STATUSES.includes(status)) {
         return false;
       }
-      if (stageFilter !== 'ALL' && computeOldMetalStage(lot.metalSource) !== stageFilter) {
+      if (statusView === 'IN_PROCESS' && !IN_PROCESS_STATUSES.includes(status)) {
+        return false;
+      }
+      if (metalFilter !== 'ALL' && lot.metal !== metalFilter) {
+        return false;
+      }
+      if (stageFilter !== 'ALL' && lot.stage !== stageFilter) {
         return false;
       }
       return true;
     });
-  }, [lots, statusView, stageFilter]);
+  }, [lots, statusView, metalFilter, stageFilter]);
 
-  // Positive selection of On Hand lots (RECEIVED + PENDING) — matches InventoryStockSummary & closeFY
-  const { onHandCount, onHandFineMg } = useMemo(() => {
-    let count = 0;
+  const { onHandCount, inProcessCount, onHandFineMg } = useMemo(() => {
+    let onHand = 0;
+    let inProcess = 0;
     let fineMg = 0;
     for (const l of lots) {
-      if (l.status === 'RECEIVED' || l.status === 'PENDING') {
-        count += 1;
+      const status = l.status as OldMetalLotStatus;
+      if (ON_HAND_STATUSES.includes(status)) {
+        onHand += 1;
         fineMg += l.fineWeightMg || 0;
+      } else if (IN_PROCESS_STATUSES.includes(status)) {
+        inProcess += 1;
       }
     }
-    return { onHandCount: count, onHandFineMg: fineMg };
+    return { onHandCount: onHand, inProcessCount: inProcess, onHandFineMg: fineMg };
   }, [lots]);
 
-  const handleSendToMelt = async (lot: OldMetalLot) => {
+  const handleSendToMelt = async (lot: OldMetalInventoryLot) => {
     if (!activeFirmId) return;
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -384,7 +412,7 @@ export default function OldMetalLotsScreen() {
     }
   };
 
-  const handleSendToRefinery = async (lot: OldMetalLot, supplierId: string) => {
+  const handleSendToRefinery = async (lot: OldMetalInventoryLot, supplierId: string) => {
     if (!activeFirmId) return;
     if (!supplierId) {
       Alert.alert('Supplier Required', 'Please select a refinery house vendor.');
@@ -424,7 +452,7 @@ export default function OldMetalLotsScreen() {
     }
   };
 
-  const handleVoidLot = (lot: OldMetalLot) => {
+  const handleVoidLot = (lot: OldMetalInventoryLot) => {
     if (!activeFirmId) return;
     Alert.alert(
       'Void Scrap Lot',
@@ -473,7 +501,7 @@ export default function OldMetalLotsScreen() {
   );
 
   return (
-    <TwoToneWrapper title="Old Metal Vault" showBack headerContent={headerPills}>
+    <TwoToneWrapper title="Old Metal" showBack headerContent={headerPills}>
       <View style={s.container}>
         {/* Phase 4 Metallurgy Shortcuts */}
         <View
@@ -520,61 +548,91 @@ export default function OldMetalLotsScreen() {
           </TouchableOpacity>
         </View>
 
-        {/* STEP 12.6B + FIX-OLDMETAL-STAGES-1 (v2.55): On-Hand / All Toggle + Stage Filter */}
+        {/* STEP 12.6B + FIX-OLDMETAL-STAGES-1 (v2.55): View, Metal, and Stage Chip Rows */}
         <View
           style={[
             s.filterWrap,
             isTablet && { maxWidth: 780, alignSelf: 'center', width: '100%' },
           ]}
         >
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 6 }}>
             <View style={s.filterRow}>
-              <TouchableOpacity
-                onPress={() => setStatusView('ON_HAND')}
-                style={[
-                  s.filterChip,
-                  statusView === 'ON_HAND'
-                    ? { backgroundColor: colors.vjText, borderColor: colors.vjText }
-                    : { borderColor: `${colors.vjAccent}30` },
-                ]}
-              >
-                <Text
-                  style={[
-                    s.filterChipText,
-                    { color: statusView === 'ON_HAND' ? colors.vjBg : colors.vjText },
-                  ]}
-                >
-                  On Hand ({onHandCount})
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={() => setStatusView('ALL')}
-                style={[
-                  s.filterChip,
-                  statusView === 'ALL'
-                    ? { backgroundColor: colors.vjText, borderColor: colors.vjText }
-                    : { borderColor: `${colors.vjAccent}30` },
-                ]}
-              >
-                <Text
-                  style={[
-                    s.filterChipText,
-                    { color: statusView === 'ALL' ? colors.vjBg : colors.vjText },
-                  ]}
-                >
-                  All ({lots.length})
-                </Text>
-              </TouchableOpacity>
+              {(
+                [
+                  { id: 'ON_HAND', label: `On Hand (${onHandCount})` },
+                  { id: 'IN_PROCESS', label: `In Process (${inProcessCount})` },
+                  { id: 'ALL', label: `All (${lots.length})` },
+                ] as const
+              ).map((opt) => {
+                const active = statusView === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    testID={`old-metal-view-filter-${opt.id.toLowerCase()}`}
+                    onPress={() => setStatusView(opt.id)}
+                    style={[
+                      s.filterChip,
+                      active
+                        ? { backgroundColor: colors.vjText, borderColor: colors.vjText }
+                        : { borderColor: `${colors.vjAccent}30` },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        s.filterChipText,
+                        { color: active ? colors.vjBg : colors.vjText },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
 
               <View style={[s.filterDivider, { backgroundColor: `${colors.vjAccent}25` }]} />
 
               {(
                 [
+                  { id: 'ALL', label: 'All Metals' },
+                  { id: 'GOLD', label: 'Gold' },
+                  { id: 'SILVER', label: 'Silver' },
+                ] as const
+              ).map((opt) => {
+                const active = metalFilter === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    testID={`old-metal-metal-filter-${opt.id.toLowerCase()}`}
+                    onPress={() => setMetalFilter(opt.id)}
+                    style={[
+                      s.filterChip,
+                      active
+                        ? { backgroundColor: colors.vjAccent, borderColor: colors.vjAccent }
+                        : { borderColor: `${colors.vjAccent}30` },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        s.filterChipText,
+                        { color: active ? '#ffffff' : colors.vjText },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </ScrollView>
+
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <View style={s.filterRow}>
+              {(
+                [
                   { id: 'ALL', label: 'All Stages' },
                   { id: 'OLD', label: 'Old' },
                   { id: 'MELTED', label: 'Melted' },
-                  { id: 'FINE', label: 'Refined (Fine)' },
+                  { id: 'FINE', label: 'Fine' },
                 ] as const
               ).map((opt) => {
                 const active = stageFilter === opt.id;
@@ -613,7 +671,7 @@ export default function OldMetalLotsScreen() {
         ) : (
           <FlashList
             data={visibleLots}
-            keyExtractor={(item) => item.id}
+            keyExtractor={(item) => item.lotId}
             renderItem={({ item }) => (
               <LotCard
                 lot={item}
@@ -641,8 +699,8 @@ export default function OldMetalLotsScreen() {
                 <Coins size={48} color={colors.vjAccent} style={{ opacity: 0.25 }} />
                 <Text style={[s.emptyTitle, { color: colors.vjText }]}>No Matching Metal Lots</Text>
                 <Text style={[s.emptySubtitle, { color: colors.vjText, opacity: 0.5 }]}>
-                  {statusView === 'ON_HAND' && lots.length > 0
-                    ? 'No on-hand lots match this stage filter. Switch to "All" to view historical lots.'
+                  {statusView !== 'ALL' && lots.length > 0
+                    ? 'No lots match this view or filter. Switch to "All" to view historical lots.'
                     : 'Customer exchange scrap, URD purchases, melt bars, and refined lots will appear here.'}
                 </Text>
               </View>
@@ -651,7 +709,7 @@ export default function OldMetalLotsScreen() {
         )}
       </View>
 
-      {/* Lot Management Modal */}
+      {/* Lot Management Modal (Phase 4 Metallurgy Workflows Preserved) */}
       <Modal
         visible={!!selectedLot}
         transparent
@@ -691,7 +749,7 @@ export default function OldMetalLotsScreen() {
                     {selectedLot?.receivedFrom}
                   </Text>
                   <Text style={[s.modalSub, { color: colors.vjText, opacity: 0.7 }]}>
-                    Status:{' '}
+                    {selectedLot?.sourceLabel} ·{' '}
                     <Text style={{ fontWeight: '800', color: colors.vjAccent }}>
                       {selectedLot?.status}
                     </Text>
@@ -1132,6 +1190,7 @@ const s = StyleSheet.create({
     marginBottom: 12,
   },
   lotCustomer: { fontSize: 16, fontWeight: '900' },
+  struckText: { textDecorationLine: 'line-through', opacity: 0.65 },
   metalPill: { paddingHorizontal: 7, paddingVertical: 2.5, borderRadius: 6, borderWidth: 1 },
   metalPillText: { fontSize: 10, fontWeight: '800' },
   stageChip: { paddingHorizontal: 7, paddingVertical: 2.5, borderRadius: 6 },

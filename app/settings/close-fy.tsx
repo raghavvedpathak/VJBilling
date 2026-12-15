@@ -18,6 +18,7 @@ import { useFyBannerStore } from '@/store/phase1/fyBannerStore';
 import { fyInventoryService } from '@/services/phase2/fyInventoryService';
 import { backupService } from '@/services/phase1/backupService';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
+import { formatDate } from '@/utils/formatDate';
 import '@/services/phase2/inventoryBackupService';
 import '@/services/phase3/billingBackupService';
 import '@/services/phase4/goldIntelligenceBackupService';
@@ -48,7 +49,6 @@ export default function CloseFYScreen() {
 
   const [isBackingUp, setIsBackingUp] = useState<boolean>(false);
   const [backupPathInfo, setBackupPathInfo] = useState<string | null>(null);
-  const [mirroredToPublic, setMirroredToPublic] = useState<boolean>(true);
 
   const [confirmText, setConfirmText] = useState<string>('');
   const [isClosing, setIsClosing] = useState<boolean>(false);
@@ -93,18 +93,23 @@ export default function CloseFYScreen() {
         kind: 'FYCLOSE',
         trigger: 'NOW',
       });
-      const kbSize =
+      const sizeText =
         result.fileSizeBytes >= 1024 * 1024
           ? `${(result.fileSizeBytes / (1024 * 1024)).toFixed(1)} MB`
           : `${Math.round(result.fileSizeBytes / 1024)} KB`;
-      setMirroredToPublic(result.mirroredToPublicStorage);
-      const mirrorText = result.mirroredToPublicStorage
+
+      // FIX-P2-MIRROR-DIALOG-1 (v2.02): show mirror line ONLY when mirroredToPublicStorage === true;
+      // show zero mirror-related text or warning when false.
+      const mirrorLine = result.mirroredToPublicStorage
         ? '\nAlso copied to Documents/VJ Billing/backups/'
         : '';
-      setBackupPathInfo(`${result.filePath} · ${kbSize}${mirrorText}`);
+      setBackupPathInfo(`${result.filePath} · ${sizeText}${mirrorLine}`);
       setStep(3);
     } catch (e: unknown) {
-      Alert.alert('Backup Failed', getUserFriendlyErrorMessage(e));
+      Alert.alert(
+        'Backup Failed',
+        `Backup failed. FY close has been cancelled for safety. Please retry or check available storage.\n\n${getUserFriendlyErrorMessage(e)}`
+      );
     } finally {
       setIsBackingUp(false);
     }
@@ -150,15 +155,17 @@ export default function CloseFYScreen() {
     </View>
   );
 
+  // STEP 5.5 STEP 1 Count = 0 path
   if (!activeFY) {
     return (
       <TwoToneWrapper title="Close Financial Year" showBack headerContent={headerPills}>
         <View style={s.centerBox}>
-          <Lock size={48} color={colors.vjText} style={{ opacity: 0.3 }} />
-          <Text style={[s.emptyTitle, { color: colors.vjText }]}>No Active FY</Text>
-          <Text style={[s.emptySub, { color: colors.vjText }]}>
-            You do not currently have an active financial year to close.
+          <ShieldAlert size={48} color="#ef4444" style={{ marginBottom: 12 }} />
+          <Text style={[s.emptyTitle, { color: colors.vjText }]}>No Active Financial Year</Text>
+          <Text style={[s.emptySub, { color: colors.vjText, marginBottom: 24 }]}>
+            No active financial year found. Run Verify My Data to diagnose.
           </Text>
+          <GlassButton title="Run Verify My Data" onPress={() => router.push('/settings/verify')} />
         </View>
       </TwoToneWrapper>
     );
@@ -172,7 +179,8 @@ export default function CloseFYScreen() {
         </View>
         <Text style={[s.headerTitle, { color: colors.vjText }]}>Step 1: Database Integrity</Text>
         <Text style={[s.headerDesc, { color: colors.vjText }]}>
-          Running constitutional pre-close checks for {activeFY.label}
+          Running constitutional pre-close checks for {activeFY.label} (
+          {formatDate(activeFY.startDate)} — {formatDate(activeFY.endDate)})
         </Text>
       </View>
 
@@ -254,7 +262,7 @@ export default function CloseFYScreen() {
           can always be reconstructed.
         </Text>
         <GlassButton
-          title={isBackingUp ? 'Securing Snapshot...' : 'Create Snapshot & Continue'}
+          title={isBackingUp ? 'Creating safety backup...' : 'Create Snapshot & Continue'}
           onPress={handleBackup}
           loading={isBackingUp}
         />
@@ -270,7 +278,8 @@ export default function CloseFYScreen() {
         </View>
         <Text style={[s.headerTitle, { color: '#ef4444' }]}>Step 3: Point of No Return</Text>
         <Text style={[s.headerDesc, { color: colors.vjText }]}>
-          Type CLOSE below to permanently finalize and lock {activeFY.label}.
+          {activeFY.label} is about to be permanently closed. This cannot be undone. Type CLOSE
+          below to proceed.
         </Text>
       </View>
 
@@ -287,7 +296,7 @@ export default function CloseFYScreen() {
                 marginBottom: 4,
               }}
             >
-              Verified Snapshot Secured:
+              Backup Saved:
             </Text>
             <Text
               style={{
@@ -298,16 +307,6 @@ export default function CloseFYScreen() {
               }}
             >
               {backupPathInfo}
-            </Text>
-          </View>
-        )}
-
-        {!mirroredToPublic && (
-          <View style={s.localOnlyNotice}>
-            <AlertTriangle size={16} color="#B45309" style={{ marginTop: 1 }} />
-            <Text style={s.localOnlyNoticeText}>
-              Saved on this phone only. This copy is deleted if app data is cleared or the app is
-              uninstalled. Grant the public backup folder in Settings &gt; Backup/Restore.
             </Text>
           </View>
         )}
@@ -325,7 +324,7 @@ export default function CloseFYScreen() {
 
         <View style={{ marginTop: 24 }}>
           <GlassButton
-            title={isClosing ? 'Locking Financial Year...' : 'Permanently Close FY'}
+            title={isClosing ? 'Locking Financial Year...' : 'Close FY'}
             onPress={handleCloseFY}
             disabled={confirmText.trim() !== 'CLOSE' || isClosing}
             loading={isClosing}
@@ -340,8 +339,7 @@ export default function CloseFYScreen() {
       <CheckCircle2 size={56} color="#15803d" style={{ marginBottom: 16 }} />
       <Text style={[s.emptyTitle, { color: colors.vjText }]}>Financial Year Closed</Text>
       <Text style={[s.emptySub, { color: colors.vjText, marginBottom: 32 }]}>
-        {activeFY.label} has been locked. Audit logs have been indexed and opening stock balances
-        rolled over per constitutional retention rules.
+        {activeFY.label} has been closed successfully. Your data is safe.
       </Text>
       <GlassButton title="Return to Dashboard" onPress={() => router.replace('/dashboard')} />
     </View>
@@ -480,24 +478,6 @@ const s = StyleSheet.create({
     lineHeight: 22,
     fontSize: 13.5,
     opacity: 0.7,
-  },
-  localOnlyNotice: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    backgroundColor: 'rgba(245, 158, 11, 0.12)',
-    borderColor: 'rgba(245, 158, 11, 0.35)',
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 16,
-  },
-  localOnlyNoticeText: {
-    flex: 1,
-    fontSize: 11.5,
-    fontWeight: '700',
-    color: '#92400E',
-    lineHeight: 16,
   },
   confirmLabel: {
     fontSize: 12.5,

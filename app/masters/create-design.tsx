@@ -1,21 +1,41 @@
-// app/masters/create-design.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with FEAT-LOOSE-STOCK-1 (v2.24), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13), and MastersSyncStore
+// app/masters/create-design.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with STEP 3, FEAT-LOOSE-STOCK-1 / FIX-DESIGNSTEP3-STOCKTYPE-UI-1 (v2.24),
+// STEP EC error message mapping, and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect } from 'react';
-import { View, Text, StyleSheet, Alert, Modal, TouchableOpacity, ActivityIndicator, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  StyleSheet,
+  Alert,
+  Modal,
+  TouchableOpacity,
+  ActivityIndicator,
+  useWindowDimensions,
+} from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { HeaderPill, GlassCard, GlassButton, GlassInput, GlassPickerInput, GlassMetalSelector, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
+import {
+  HeaderPill,
+  GlassCard,
+  GlassButton,
+  GlassInput,
+  GlassPickerInput,
+  GlassMetalSelector,
+  FixedGlassBar,
+  fixedBarStyles,
+} from '@/components/ui/Glass';
 import { GlassPickerModal, GlassPickerOption } from '@/components/ui/GlassPickerModal';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
-import { Tag, CheckCircle, ShieldCheck, Plus, Barcode, Layers, Boxes } from 'lucide-react-native';
+import { Tag, CheckCircle, ShieldCheck, Plus, Barcode, Boxes } from 'lucide-react-native';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { categoryRepository } from '@/repositories/phase2/categoryRepository';
 import { designService } from '@/services/phase2/designService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { Category } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
@@ -27,14 +47,14 @@ export default function CreateDesignScreen() {
   const isTablet = width >= 768;
 
   const { activeFirmId } = useFirmStore();
-  
+
   const [categories, setCategories] = useState<Category[]>([]);
-  
+
   const [newName, setNewName] = useState('');
   const [newMetal, setNewMetal] = useState<'GOLD' | 'SILVER'>('GOLD');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
   const [stockType, setStockType] = useState<'SERIALIZED' | 'LOOSE'>('SERIALIZED');
-  
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
@@ -70,17 +90,19 @@ export default function CreateDesignScreen() {
   }, [activeFirmId]);
 
   useEffect(() => {
-    loadCategories();
+    void loadCategories();
   }, [loadCategories, categoryVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      loadCategories();
+      void loadCategories();
     }, [loadCategories])
   );
 
   const handleAdd = async () => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch {}
     if (!activeFirmId) return;
 
     const trimmedName = newName.trim();
@@ -94,58 +116,71 @@ export default function CreateDesignScreen() {
       return;
     }
 
-    const words = trimmedName.split(/\s+/);
-    if (words.length > 2) {
-      Alert.alert('Validation Error', 'Design name should be 1 or 2 words only (e.g. "Classic Band", "Solitaire").');
+    // STEP 3: UI enforces 1 or 2 words, letters only
+    const words = trimmedName.split(/\s+/).filter((w) => w.length > 0);
+    if (words.length === 0 || words.length > 2 || !words.every((w) => /^[A-Za-z]+$/.test(w))) {
+      Alert.alert(
+        'Validation Error',
+        'Design name must be 1 or 2 words containing letters only (e.g. "Classic Band", "Solitaire").'
+      );
       return;
     }
 
     setIsSubmitting(true);
     try {
-      await designService.createDesign({
-        name: trimmedName,
-        metal: newMetal,
-        categoryId: selectedCategoryId,
-        stockType,
-        defaultHsn: '7113',
-      }, activeFirmId);
-      
-      setSuccessMessage(`Design "${trimmedName}" (${stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'}) created successfully.`);
-    } catch (e: any) {
-      if (e.message?.includes('DESIGN_NAME_TAKEN') || e.message?.includes('UNIQUE')) {
-        Alert.alert('Duplicate Design', `A design named "${trimmedName}" in ${newMetal} already exists.`);
-      } else {
-        Alert.alert('Error', e.message || 'Failed to create design.');
-      }
+      await designService.createDesign(
+        {
+          name: trimmedName,
+          metal: newMetal,
+          categoryId: selectedCategoryId,
+          stockType,
+          defaultHsn: '7113',
+        },
+        activeFirmId
+      );
+
+      setSuccessMessage(
+        `Design "${trimmedName}" (${stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'}) created successfully.`
+      );
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleSuccessDone = () => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
     setSuccessMessage(null);
     router.back();
   };
 
   const createDesignHeaderPills = (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+    <View
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}
+    >
       <HeaderPill icon={<Tag size={12} color={colors.vjBg} />} label="Design Pattern" />
-      <HeaderPill icon={<ShieldCheck size={12} color="#4ADE80" />} label="Category Linked" variant="success" />
+      <HeaderPill
+        icon={<ShieldCheck size={12} color="#4ADE80" />}
+        label="Category Linked"
+        variant="success"
+      />
     </View>
   );
 
   return (
     <TwoToneWrapper title="New Design" showBack headerContent={createDesignHeaderPills}>
       <View style={{ flex: 1 }}>
-        <KeyboardAwareScrollView 
-          style={s.container} 
-          showsVerticalScrollIndicator={false} 
-          contentContainerStyle={{ 
-            paddingTop: 24, 
+        <KeyboardAwareScrollView
+          style={s.container}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingTop: 24,
             paddingBottom: Math.max(insets.bottom + 120, 160),
             alignItems: isTablet ? 'center' : undefined,
-          }} 
+          }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           enableOnAndroid={true}
@@ -157,22 +192,24 @@ export default function CreateDesignScreen() {
             <GlassCard style={{ padding: 24, marginBottom: 16, borderColor: `${colors.vjAccent}25` }}>
               {/* Interactive Real-Time Monogram & Metal Preview */}
               <View style={s.previewContainer}>
-                <JewelryMonogramEmblem 
-                  designName={newName.trim() || 'Design'} 
-                  metal={newMetal} 
-                  categoryName={categories.find(c => c.id === selectedCategoryId)?.name || undefined}
-                  size={60} 
+                <JewelryMonogramEmblem
+                  designName={newName.trim() || 'Design'}
+                  metal={newMetal}
+                  categoryName={
+                    categories.find((c) => c.id === selectedCategoryId)?.name || undefined
+                  }
+                  size={60}
                 />
                 <Text style={[s.previewText, { color: colors.vjText }]}>
-                  {newName.trim() 
-                    ? `${newName.trim()} • ${newMetal} • ${stockType === 'LOOSE' ? 'Loose' : 'Serialized'}` 
+                  {newName.trim()
+                    ? `${newName.trim()} • ${newMetal} • ${stockType === 'LOOSE' ? 'Loose' : 'Serialized'}`
                     : `Live Design Preview (${newMetal})`}
                 </Text>
               </View>
 
               <View style={s.formGroup}>
-                <GlassInput 
-                  label="Design Name * (1 or 2 words only)"
+                <GlassInput
+                  label="Design Name * (1 or 2 words, letters only)"
                   value={newName}
                   onChangeText={setNewName}
                   placeholder="e.g. Classic Band"
@@ -188,33 +225,38 @@ export default function CreateDesignScreen() {
                 }}
               />
 
-              {/* Stock Type Selector */}
+              {/* Stock Type Selector (FIX-DESIGNSTEP3-STOCKTYPE-UI-1) */}
               <View style={s.formGroup}>
                 <View style={s.labelRow}>
                   <Text style={[s.label, { color: colors.vjText, opacity: 0.7 }]}>
                     Stock Tracking Model *
                   </Text>
-                  <Text style={[s.immutableBadge, { color: colors.vjAccent }]}>
-                    Immutable
-                  </Text>
+                  <Text style={[s.immutableBadge, { color: colors.vjAccent }]}>Immutable</Text>
                 </View>
 
                 <View style={s.stockTypeRow}>
-                  {/* Serialized Option */}
                   <TouchableOpacity
                     testID="stock-type-serialized-btn"
                     activeOpacity={0.8}
                     onPress={() => {
-                      try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                      try {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                      } catch {}
                       setStockType('SERIALIZED');
                     }}
                     style={[
                       s.stockTypeCard,
                       {
-                        backgroundColor: stockType === 'SERIALIZED'
-                          ? (isDark ? `${colors.vjAccent}25` : `${colors.vjAccent}14`)
-                          : (isDark ? 'rgba(255, 255, 255, 0.05)' : '#ffffff'),
-                        borderColor: stockType === 'SERIALIZED' ? colors.vjAccent : `${colors.vjAccent}25`,
+                        backgroundColor:
+                          stockType === 'SERIALIZED'
+                            ? isDark
+                              ? `${colors.vjAccent}25`
+                              : `${colors.vjAccent}14`
+                            : isDark
+                              ? 'rgba(255, 255, 255, 0.05)'
+                              : '#ffffff',
+                        borderColor:
+                          stockType === 'SERIALIZED' ? colors.vjAccent : `${colors.vjAccent}25`,
                         borderWidth: stockType === 'SERIALIZED' ? 1.8 : 1,
                       },
                     ]}
@@ -224,25 +266,32 @@ export default function CreateDesignScreen() {
                     </View>
                     <Text style={[s.stockTypeTitle, { color: colors.vjText }]}>Serialized</Text>
                     <Text style={[s.stockTypeSubtitle, { color: colors.vjText, opacity: 0.65 }]}>
-                      Individual Barcode, SKU & Tagging
+                      Individual Barcode, SKU &amp; HUID Tagging
                     </Text>
                   </TouchableOpacity>
 
-                  {/* Loose Stock Option */}
                   <TouchableOpacity
                     testID="stock-type-loose-btn"
                     activeOpacity={0.8}
                     onPress={() => {
-                      try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                      try {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                      } catch {}
                       setStockType('LOOSE');
                     }}
                     style={[
                       s.stockTypeCard,
                       {
-                        backgroundColor: stockType === 'LOOSE'
-                          ? (isDark ? `${colors.vjAccent}25` : `${colors.vjAccent}14`)
-                          : (isDark ? 'rgba(255, 255, 255, 0.05)' : '#ffffff'),
-                        borderColor: stockType === 'LOOSE' ? colors.vjAccent : `${colors.vjAccent}25`,
+                        backgroundColor:
+                          stockType === 'LOOSE'
+                            ? isDark
+                              ? `${colors.vjAccent}25`
+                              : `${colors.vjAccent}14`
+                            : isDark
+                              ? 'rgba(255, 255, 255, 0.05)'
+                              : '#ffffff',
+                        borderColor:
+                          stockType === 'LOOSE' ? colors.vjAccent : `${colors.vjAccent}25`,
                         borderWidth: stockType === 'LOOSE' ? 1.8 : 1,
                       },
                     ]}
@@ -252,7 +301,7 @@ export default function CreateDesignScreen() {
                     </View>
                     <Text style={[s.stockTypeTitle, { color: colors.vjText }]}>Loose Stock</Text>
                     <Text style={[s.stockTypeSubtitle, { color: colors.vjText, opacity: 0.65 }]}>
-                      Bulk Lot Weights without Barcode Tags
+                      Bulk Lot Weights (disables Barcode &amp; HUID)
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -269,7 +318,10 @@ export default function CreateDesignScreen() {
                 }
                 onPress={() => {
                   if (categories.length === 0) {
-                    Alert.alert('No Categories Found', 'Please create at least one category before adding a design.');
+                    Alert.alert(
+                      'No Categories Found',
+                      'Please create at least one category before adding a design.'
+                    );
                     return;
                   }
                   setPickerModal({
@@ -293,24 +345,33 @@ export default function CreateDesignScreen() {
         </KeyboardAwareScrollView>
 
         <FixedGlassBar>
-          <View style={[{ width: '100%', flexDirection: 'row', gap: 12 }, isTablet && { maxWidth: 640, alignSelf: 'center' }]}>
+          <View
+            style={[
+              { width: '100%', flexDirection: 'row', gap: 12 },
+              isTablet && { maxWidth: 640, alignSelf: 'center' },
+            ]}
+          >
             <TouchableOpacity
               testID="cancel-design-btn"
               style={[fixedBarStyles.pillSecondaryBtn, { flex: 1, flexBasis: 0 }]}
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                } catch {}
                 router.back();
               }}
               disabled={isSubmitting}
             >
-              <Text style={[fixedBarStyles.pillSecondaryText, { color: colors.vjText }]}>Cancel</Text>
+              <Text style={[fixedBarStyles.pillSecondaryText, { color: colors.vjText }]}>
+                Cancel
+              </Text>
             </TouchableOpacity>
             <TouchableOpacity
               testID="save-design-btn"
               style={[
-                fixedBarStyles.pillPrimaryBtn, 
+                fixedBarStyles.pillPrimaryBtn,
                 { flex: 1, flexBasis: 0, backgroundColor: colors.vjAccent },
-                (!selectedCategoryId || !newName.trim() || isSubmitting) && { opacity: 0.5 }
+                (!selectedCategoryId || !newName.trim() || isSubmitting) && { opacity: 0.5 },
               ]}
               onPress={handleAdd}
               disabled={isSubmitting || !selectedCategoryId || !newName.trim()}
@@ -329,20 +390,25 @@ export default function CreateDesignScreen() {
       </View>
 
       {/* Success Modal */}
-      <Modal visible={!!successMessage} transparent animationType="fade" onRequestClose={handleSuccessDone}>
-        <TouchableOpacity 
+      <Modal
+        visible={!!successMessage}
+        transparent
+        animationType="fade"
+        onRequestClose={handleSuccessDone}
+      >
+        <TouchableOpacity
           style={s.modalOverlayCenter}
           activeOpacity={1}
           onPress={handleSuccessDone}
         >
-          <TouchableOpacity 
-            activeOpacity={1} 
+          <TouchableOpacity
+            activeOpacity={1}
             style={[
-              s.successModalContent, 
-              { 
-                backgroundColor: isDark ? '#1C1418' : colors.vjBg, 
-                borderColor: isDark ? 'rgba(212, 175, 55, 0.35)' : colors.border 
-              }
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#1C1418' : colors.vjBg,
+                borderColor: isDark ? 'rgba(212, 175, 55, 0.35)' : colors.border,
+              },
             ]}
           >
             <View style={s.successIconContainer}>
@@ -350,12 +416,9 @@ export default function CreateDesignScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Success!</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>{successMessage}</Text>
-            
+
             <View style={{ width: '100%', marginTop: 16 }}>
-              <GlassButton 
-                title="Done" 
-                onPress={handleSuccessDone} 
-              />
+              <GlassButton title="Done" onPress={handleSuccessDone} />
             </View>
           </TouchableOpacity>
         </TouchableOpacity>
@@ -393,10 +456,10 @@ const s = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 8,
   },
-  label: { 
-    fontSize: 12, 
-    fontWeight: '700', 
-    textTransform: 'uppercase', 
+  label: {
+    fontSize: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
   },
   immutableBadge: {
     fontSize: 10,

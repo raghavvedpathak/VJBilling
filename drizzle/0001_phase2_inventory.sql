@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS `urd_purchases` (
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
 	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE no action,
+	FOREIGN KEY (`fy_id`) REFERENCES `financial_years`(`id`) ON UPDATE no action ON DELETE no action,
 	FOREIGN KEY (`old_metal_lot_id`) REFERENCES `old_metal_lots`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
@@ -294,7 +295,7 @@ CREATE TABLE IF NOT EXISTS `loose_stock_events` (
 -- =============================================================================
 
 CREATE TRIGGER IF NOT EXISTS prevent_phantom_stock_id_update BEFORE UPDATE OF phantom_stock_id ON items
-WHEN OLD.phantom_stock_id IS NOT NULL AND NEW.phantom_stock_id IS NOT OLD.phantom_stock_id
+WHEN OLD.phantom_stock_id IS NOT NULL AND NEW.phantom_stock_id IS NOT NULL AND NEW.phantom_stock_id != OLD.phantom_stock_id
 BEGIN
   SELECT RAISE(ABORT, 'PHANTOM_STOCK_ID_IMMUTABLE: cannot change once set');
 END;

@@ -80,7 +80,7 @@ jest.mock('@/services/phase1/safeModeService', () => ({
 import { db } from '@/db/client';
 import { karigarFlowService } from '@/services/phase4/karigarFlowService';
 import { karigarFlowRepository } from '@/repositories/phase4/karigarFlowRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { karigarMasterRepository } from '@/repositories/phase3/karigarMasterRepository';
 import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';

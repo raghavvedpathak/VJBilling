@@ -1,8 +1,19 @@
-// app/inventory/barcode-print.tsx — Phase 2 v2.34 Canonical Screen with Inline Action Dock & Offline Tag Generation
-// Aligned with STEP 5.1 (50mm x 12mm Dumbbell Tag Specification) and RULE-1A-WEIGHT-DISPLAY (v1.54)
+// app/inventory/barcode-print.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with STEP 5.1 (Mandatory Two-Sided Preview, 50mm x 12mm Dumbbell Tag),
+// RULE-1A-WEIGHT-DISPLAY (v1.54), and STEP EC error message mapping.
 
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, ActivityIndicator, Alert, TouchableOpacity, Modal, StyleSheet, ScrollView, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  ActivityIndicator,
+  Alert,
+  TouchableOpacity,
+  Modal,
+  StyleSheet,
+  ScrollView,
+  useWindowDimensions,
+} from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
@@ -12,6 +23,7 @@ import { HeaderPill, GlassCard, GlassButton } from '@/components/ui/Glass';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { barcodeLabelService } from '@/services/phase2/barcodeLabelService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { Printer, Share, CheckCircle, RefreshCcw, Tag, Scale, Sparkles } from 'lucide-react-native';
 import QRCode from 'react-native-qrcode-svg';
@@ -22,12 +34,13 @@ export default function BarcodePrintScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
   const isTablet = width >= 768;
-  const { itemId } = useLocalSearchParams<{ itemId: string }>();
+  const params = useLocalSearchParams<{ itemId: string }>();
+  const itemId = Array.isArray(params.itemId) ? params.itemId[0] : params.itemId;
   const { activeFirmId } = useFirmStore();
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const isDark = activeTheme === 'dark';
   const colors = getThemeColors(activeTheme);
-  
+
   const [label, setLabel] = useState<BarcodeLabel | null>(null);
   const [loading, setLoading] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -38,18 +51,23 @@ export default function BarcodePrintScreen() {
   useEffect(() => {
     let active = true;
     const fetchLabel = async () => {
-      if (!activeFirmId || !itemId) return;
+      if (!activeFirmId || !itemId) {
+        if (active) setLoading(false);
+        return;
+      }
       try {
         const data = await barcodeLabelService.generateBarcodeLabel(itemId, activeFirmId);
         if (active) setLabel(data);
-      } catch (e: any) {
-        Alert.alert('Error', e.message || 'Failed to load barcode label data.');
+      } catch (e: unknown) {
+        Alert.alert('Error', getUserFriendlyErrorMessage(e));
       } finally {
         if (active) setLoading(false);
       }
     };
-    fetchLabel();
-    return () => { active = false; };
+    void fetchLabel();
+    return () => {
+      active = false;
+    };
   }, [activeFirmId, itemId]);
 
   // Extract base64 raster from native SVG for 100% offline-resilient printing
@@ -68,10 +86,10 @@ export default function BarcodePrintScreen() {
     });
   };
 
-  // STEP 5.1 & RULE-1A-WEIGHT-DISPLAY (v1.54): Purity Displayed After Design Name on 50mm × 12mm Dumbbell Tag
+  // STEP 5.1 & RULE-1A-WEIGHT-DISPLAY (v1.54): 50mm x 12mm Dumbbell Tag
   const generateTagHTML = (qrDataUri: string) => {
     if (!label) return '';
-    
+
     return `
       <!DOCTYPE html>
       <html>
@@ -102,11 +120,11 @@ export default function BarcodePrintScreen() {
               margin: 0;
               padding: 0;
             }
-            body { 
-              font-family: Arial, Helvetica, sans-serif; 
-              width: 50mm; 
-              height: 12mm; 
-              background-color: white; 
+            body {
+              font-family: Arial, Helvetica, sans-serif;
+              width: 50mm;
+              height: 12mm;
+              background-color: white;
               overflow: hidden;
             }
             .dumbbell-tag {
@@ -212,7 +230,9 @@ export default function BarcodePrintScreen() {
 
   const handlePrint = async () => {
     if (!label || !activeFirmId || !itemId) return;
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
     setIsProcessing(true);
     try {
       const qrDataUri = await getQrBase64();
@@ -224,8 +244,8 @@ export default function BarcodePrintScreen() {
       });
       await barcodeLabelService.logBarcodeReprint(itemId, activeFirmId);
       setSuccessMessage('Label sent to printer and reprint logged in timeline.');
-    } catch (e: any) {
-      Alert.alert('Print Failed', e.message || 'Could not complete print job.');
+    } catch (e: unknown) {
+      Alert.alert('Print Failed', getUserFriendlyErrorMessage(e));
     } finally {
       setIsProcessing(false);
     }
@@ -233,7 +253,9 @@ export default function BarcodePrintScreen() {
 
   const handleSaveToDevice = async () => {
     if (!label || !activeFirmId || !itemId) return;
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
     setIsProcessing(true);
     try {
       const qrDataUri = await getQrBase64();
@@ -243,7 +265,7 @@ export default function BarcodePrintScreen() {
         width: 142,
         height: 34,
       });
-      
+
       if (!(await Sharing.isAvailableAsync())) {
         Alert.alert('Sharing Unavailable', 'Sharing is not available on your device.');
         return;
@@ -252,17 +274,26 @@ export default function BarcodePrintScreen() {
       await Sharing.shareAsync(uri, { UTI: '.pdf', mimeType: 'application/pdf' });
       await barcodeLabelService.logBarcodeReprint(itemId, activeFirmId);
       setSuccessMessage('Label exported as PDF and reprint logged in timeline.');
-    } catch (e: any) {
-      Alert.alert('Save Failed', e.message || 'Could not export label PDF.');
+    } catch (e: unknown) {
+      Alert.alert('Save Failed', getUserFriendlyErrorMessage(e));
     } finally {
       setIsProcessing(false);
     }
   };
 
   const barcodeHeaderPills = label ? (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
-      <HeaderPill icon={<Tag size={12} color={colors.vjBg} />} label={`${label.frontSide.designName.toUpperCase()} · ${label.frontSide.purityDisplay}`} />
-      <HeaderPill icon={<Scale size={12} color="#4ADE80" />} label={`Nt: ${label.frontSide.netWeightDisplay}`} variant="success" />
+    <View
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}
+    >
+      <HeaderPill
+        icon={<Tag size={12} color={colors.vjBg} />}
+        label={`${label.frontSide.designName.toUpperCase()} · ${label.frontSide.purityDisplay}`}
+      />
+      <HeaderPill
+        icon={<Scale size={12} color="#4ADE80" />}
+        label={`Nt: ${label.frontSide.netWeightDisplay}`}
+        variant="success"
+      />
     </View>
   ) : null;
 
@@ -278,8 +309,8 @@ export default function BarcodePrintScreen() {
 
   return (
     <TwoToneWrapper title="Print Barcode Tag" showBack headerContent={barcodeHeaderPills}>
-      <ScrollView 
-        style={{ flex: 1 }} 
+      <ScrollView
+        style={{ flex: 1 }}
         contentContainerStyle={{
           paddingTop: 16,
           paddingBottom: 60,
@@ -289,19 +320,24 @@ export default function BarcodePrintScreen() {
         showsVerticalScrollIndicator={false}
       >
         {/* ITEM OVERVIEW BANNER */}
-        <View style={[
-          s.overviewCard,
-          {
-            backgroundColor: isDark ? 'rgba(28, 20, 24, 0.96)' : 'rgba(252, 251, 248, 0.98)',
-            borderColor: isDark ? 'rgba(212, 175, 55, 0.25)' : 'rgba(212, 175, 55, 0.2)',
-          }
-        ]}>
-          <JewelryMonogramEmblem
-            designName={label.frontSide.designName}
-            size={40}
-          />
+        <View
+          style={[
+            s.overviewCard,
+            {
+              backgroundColor: isDark ? 'rgba(28, 20, 24, 0.96)' : 'rgba(252, 251, 248, 0.98)',
+              borderColor: isDark ? 'rgba(212, 175, 55, 0.25)' : 'rgba(212, 175, 55, 0.2)',
+            },
+          ]}
+        >
+          <JewelryMonogramEmblem designName={label.frontSide.designName} size={40} />
           <View style={{ flex: 1 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
               <Text style={[s.overviewDesignName, { color: colors.vjText }]} numberOfLines={1}>
                 {label.frontSide.designName.toUpperCase()}
               </Text>
@@ -310,48 +346,75 @@ export default function BarcodePrintScreen() {
                 <Text style={s.purityBadgeText}>{label.frontSide.purityDisplay}</Text>
               </View>
             </View>
-            <Text style={[s.overviewSku, { color: isDark ? 'rgba(255,255,255,0.65)' : 'rgba(92,22,35,0.65)' }]}>
-              SKU: <Text style={{ fontFamily: 'monospace', fontWeight: '800' }}>{label.backSide.skuDisplay}</Text> • Firm: {label.backSide.firmCode}
+            <Text
+              style={[
+                s.overviewSku,
+                { color: isDark ? 'rgba(255,255,255,0.65)' : 'rgba(92,22,35,0.65)' },
+              ]}
+            >
+              SKU:{' '}
+              <Text style={{ fontFamily: 'monospace', fontWeight: '800' }}>
+                {label.backSide.skuDisplay}
+              </Text>{' '}
+              • Firm: {label.backSide.firmCode}
             </Text>
           </View>
         </View>
 
-        <Text style={{ fontSize: 13, fontWeight: '800', color: colors.vjText, opacity: 0.75, textTransform: 'uppercase', letterSpacing: 0.8, marginBottom: 12 }}>
+        <Text
+          style={{
+            fontSize: 13,
+            fontWeight: '800',
+            color: colors.vjText,
+            opacity: 0.75,
+            textTransform: 'uppercase',
+            letterSpacing: 0.8,
+            marginBottom: 12,
+          }}
+        >
           Dumbbell Tag Live Preview (50mm × 12mm)
         </Text>
-        
-        <GlassCard style={{
-          padding: 16,
-          marginBottom: 20,
-          backgroundColor: isDark ? 'rgba(28, 20, 24, 0.96)' : 'rgba(252, 251, 248, 0.98)',
-          borderColor: isDark ? 'rgba(212, 175, 55, 0.22)' : 'rgba(212, 175, 55, 0.25)',
-        }}>
-          <View style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            backgroundColor: isDark ? 'rgba(18, 14, 16, 0.95)' : '#F8FAFC',
-            borderRadius: 14,
-            borderWidth: 1,
-            borderColor: isDark ? 'rgba(255,255,255,0.1)' : '#E2E8F0',
-            padding: 10,
-            shadowColor: '#000',
-            shadowOffset: { width: 0, height: 2 },
-            shadowOpacity: 0.08,
-            shadowRadius: 6,
-            elevation: 3,
-          }}>
-            
-            {/* LEFT WING (DETAILS: Purity after Design Name) */}
-            <View style={{
-              flex: 1,
-              backgroundColor: '#FFFFFF',
-              borderRadius: 10,
+
+        <GlassCard
+          style={{
+            padding: 16,
+            marginBottom: 20,
+            backgroundColor: isDark ? 'rgba(28, 20, 24, 0.96)' : 'rgba(252, 251, 248, 0.98)',
+            borderColor: isDark ? 'rgba(212, 175, 55, 0.22)' : 'rgba(212, 175, 55, 0.25)',
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: isDark ? 'rgba(18, 14, 16, 0.95)' : '#F8FAFC',
+              borderRadius: 14,
               borderWidth: 1,
-              borderColor: '#CBD5E1',
+              borderColor: isDark ? 'rgba(255,255,255,0.1)' : '#E2E8F0',
               padding: 10,
-              justifyContent: 'center',
-            }}>
-              <Text style={{ fontSize: 13, fontWeight: '900', color: '#1E293B', marginBottom: 4 }} numberOfLines={1}>
+              shadowColor: '#000',
+              shadowOffset: { width: 0, height: 2 },
+              shadowOpacity: 0.08,
+              shadowRadius: 6,
+              elevation: 3,
+            }}
+          >
+            {/* LEFT WING (FRONT SIDE) */}
+            <View
+              style={{
+                flex: 1,
+                backgroundColor: '#FFFFFF',
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: '#CBD5E1',
+                padding: 10,
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{ fontSize: 13, fontWeight: '900', color: '#1E293B', marginBottom: 4 }}
+                numberOfLines={1}
+              >
                 {label.frontSide.designName.toUpperCase()}{' '}
                 <Text style={{ color: '#D4AF37' }}>{label.frontSide.purityDisplay}</Text>
               </Text>
@@ -363,57 +426,99 @@ export default function BarcodePrintScreen() {
               </Text>
             </View>
 
-            {/* DUMBBELL CENTER TAIL STEM */}
+            {/* DUMBBELL CENTER STEM */}
             <View style={{ width: 28, height: 40, justifyContent: 'center', alignItems: 'center' }}>
-              <View style={{ width: '100%', height: 2, borderStyle: 'dashed', borderWidth: 1, borderColor: '#94A3B8' }} />
-              <View style={{ position: 'absolute', backgroundColor: '#94A3B8', borderRadius: 6, paddingHorizontal: 4, paddingVertical: 1 }}>
+              <View
+                style={{
+                  width: '100%',
+                  height: 2,
+                  borderStyle: 'dashed',
+                  borderWidth: 1,
+                  borderColor: '#94A3B8',
+                }}
+              />
+              <View
+                style={{
+                  position: 'absolute',
+                  backgroundColor: '#94A3B8',
+                  borderRadius: 6,
+                  paddingHorizontal: 4,
+                  paddingVertical: 1,
+                }}
+              >
                 <Text style={{ fontSize: 8, fontWeight: '900', color: '#FFFFFF' }}>STEM</Text>
               </View>
             </View>
 
-            {/* RIGHT WING (BARCODE LOBE: 3 Lines) */}
-            <View style={{
-              flex: 1,
-              backgroundColor: '#FFFFFF',
-              borderRadius: 10,
-              borderWidth: 1,
-              borderColor: '#CBD5E1',
-              padding: 10,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}>
-              <Text style={{ fontSize: 11, fontWeight: '900', color: '#1E293B', marginBottom: 4 }}>{label.backSide.firmCode}</Text>
-              <View style={{ marginBottom: 4, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF', padding: 2 }}>
-                <QRCode 
-                  getRef={(c) => { qrRef.current = c; }}
-                  value={label.backSide.barcodeValue} 
-                  size={42} 
-                  color="#000000" 
-                  backgroundColor="#ffffff" 
+            {/* RIGHT WING (BACK SIDE: raw barcodeValue encoded, skuDisplay printed) */}
+            <View
+              style={{
+                flex: 1,
+                backgroundColor: '#FFFFFF',
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: '#CBD5E1',
+                padding: 10,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: '900', color: '#1E293B', marginBottom: 4 }}>
+                {label.backSide.firmCode}
+              </Text>
+              <View
+                style={{
+                  marginBottom: 4,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: '#FFFFFF',
+                  padding: 2,
+                }}
+              >
+                <QRCode
+                  getRef={(c) => {
+                    qrRef.current = c;
+                  }}
+                  value={label.backSide.barcodeValue}
+                  size={42}
+                  color="#000000"
+                  backgroundColor="#ffffff"
                   quietZone={2}
                 />
               </View>
-              <Text style={{ fontSize: 12, fontWeight: '900', color: '#1E293B', fontFamily: 'monospace' }}>{label.backSide.skuDisplay}</Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: '900',
+                  color: '#1E293B',
+                  fontFamily: 'monospace',
+                }}
+              >
+                {label.backSide.skuDisplay}
+              </Text>
             </View>
-
           </View>
         </GlassCard>
 
         {/* Audit Notification Banner */}
-        <View style={{
-          backgroundColor: isDark ? 'rgba(212, 175, 55, 0.12)' : `${colors.vjAccent}10`,
-          padding: 16,
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: isDark ? 'rgba(212, 175, 55, 0.28)' : `${colors.vjAccent}25`,
-          marginBottom: 24,
-          flexDirection: 'row',
-          gap: 12,
-          alignItems: 'flex-start',
-        }}>
+        <View
+          style={{
+            backgroundColor: isDark ? 'rgba(212, 175, 55, 0.12)' : `${colors.vjAccent}10`,
+            padding: 16,
+            borderRadius: 14,
+            borderWidth: 1,
+            borderColor: isDark ? 'rgba(212, 175, 55, 0.28)' : `${colors.vjAccent}25`,
+            marginBottom: 24,
+            flexDirection: 'row',
+            gap: 12,
+            alignItems: 'flex-start',
+          }}
+        >
           <RefreshCcw size={18} color={colors.vjAccent} style={{ marginTop: 2 }} />
           <Text style={{ flex: 1, fontSize: 13, color: colors.vjText, opacity: 0.85, lineHeight: 19 }}>
-            Printing or saving this label will securely log a <Text style={{ fontWeight: '800' }}>BARCODE_REPRINTED</Text> event in the item's timeline for constitutional audit compliance.
+            Printing or saving this label will securely log a{' '}
+            <Text style={{ fontWeight: '800' }}>BARCODE_REPRINTED</Text> event in the item&apos;s
+            timeline for constitutional audit compliance.
           </Text>
         </View>
 
@@ -425,7 +530,7 @@ export default function BarcodePrintScreen() {
               {
                 backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#FFFFFF',
                 borderColor: isDark ? 'rgba(212, 175, 55, 0.3)' : `${colors.vjAccent}35`,
-              }
+              },
             ]}
             onPress={handleSaveToDevice}
             disabled={isProcessing}
@@ -451,32 +556,38 @@ export default function BarcodePrintScreen() {
             )}
           </TouchableOpacity>
         </View>
-
       </ScrollView>
 
       <Modal visible={!!successMessage} transparent animationType="fade">
         <View style={s.modalOverlayCenter}>
-          <View style={[
-            s.successModalContent,
-            {
-              backgroundColor: isDark ? '#23181C' : colors.vjBg,
-              borderColor: isDark ? 'rgba(212, 175, 55, 0.25)' : 'rgba(255,255,255,0.5)',
-            }
-          ]}>
+          <View
+            style={[
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#23181C' : colors.vjBg,
+                borderColor: isDark ? 'rgba(212, 175, 55, 0.25)' : 'rgba(255,255,255,0.5)',
+              },
+            ]}
+          >
             <View style={s.successIconContainer}>
               <CheckCircle size={56} color="#10B981" />
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Success!</Text>
-            <Text style={[s.successSubtitle, { color: isDark ? 'rgba(255,255,255,0.65)' : 'rgba(92,22,35,0.6)' }]}>
+            <Text
+              style={[
+                s.successSubtitle,
+                { color: isDark ? 'rgba(255,255,255,0.65)' : 'rgba(92,22,35,0.6)' },
+              ]}
+            >
               {successMessage}
             </Text>
             <View style={{ width: '100%', marginTop: 16 }}>
-              <GlassButton 
-                title="Done" 
+              <GlassButton
+                title="Done"
                 onPress={() => {
                   setSuccessMessage(null);
                   router.back();
-                }} 
+                }}
               />
             </View>
           </View>

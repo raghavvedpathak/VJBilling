@@ -1,8 +1,18 @@
-// app/inventory/drafts.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 6.5, Step 10.5, and MastersSyncStore
+// app/inventory/drafts.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 6.5, Step 6.7.1 (FIX-V189-RETIRE-1: deleteItem replaces discardDraftItem),
+// Step 10.5, and STEP EC error message mapping.
 
 import React, { useState, useCallback, useMemo, memo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Modal, Alert, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  Modal,
+  useWindowDimensions,
+} from 'react-native';
 import { FlashList } from '@shopify/flash-list';
 import { useRouter, useFocusEffect } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -11,6 +21,7 @@ import { HeaderPill, GlassButton } from '@/components/ui/Glass';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
 import { itemService } from '@/services/phase2/itemService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { ItemSearchResult } from '@/types/phase2/phase2.types';
 import { getDisplayPurity, formatKaratBadge, formatSKUDisplay, formatWeightMg as formatWeight } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
@@ -174,7 +185,15 @@ export default function DraftsScreen() {
   const [metalFilter, setMetalFilter] = useState<'ALL' | 'GOLD' | 'SILVER'>('ALL');
 
   const [successSku, setSuccessSku] = useState<string | null>(null);
-  const [confirmActivate, setConfirmActivate] = useState<{ itemId: string; displaySku: string } | null>(null);
+  const [confirmActivate, setConfirmActivate] = useState<{
+    itemId: string;
+    displaySku: string;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ itemId: string; displaySku: string } | null>(
+    null
+  );
+  const [deleteReason, setDeleteReason] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const activeTheme = appSettingsStore((s: any) => s.theme);
@@ -196,43 +215,57 @@ export default function DraftsScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadDrafts();
+      void loadDrafts();
     }, [loadDrafts])
   );
 
-  const handleEdit = useCallback((itemId: string) => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-    router.push({ pathname: '/inventory/edit-draft', params: { itemId } });
-  }, [router]);
+  const handleEdit = useCallback(
+    (itemId: string) => {
+      try {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      } catch {}
+      router.push({ pathname: '/inventory/edit-draft', params: { itemId } });
+    },
+    [router]
+  );
 
   const handleActivate = useCallback((itemId: string, displaySku: string) => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch {}
     setConfirmActivate({ itemId, displaySku });
   }, []);
 
   const handleDiscard = useCallback((itemId: string, displaySku: string) => {
-    Alert.alert(
-      'Discard Draft',
-      `Are you sure you want to permanently discard draft item ${displaySku}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Discard',
-          style: 'destructive',
-          onPress: async () => {
-            if (!activeFirmId) return;
-            try {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
-              await itemService.discardDraftItem(itemId, activeFirmId);
-              await loadDrafts();
-            } catch (err: any) {
-              Alert.alert('Discard Failed', err.message || 'Could not discard draft.');
-            }
-          },
-        },
-      ]
-    );
-  }, [activeFirmId, loadDrafts]);
+    setDeleteTarget({ itemId, displaySku });
+    setDeleteReason('');
+  }, []);
+
+  // FIX-V189-RETIRE-1: Routes draft deletion through canonical itemService.deleteItem() with reason
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || !activeFirmId) return;
+    const trimmed = deleteReason.trim();
+    if (!trimmed) {
+      setErrorMessage('Please enter a reason to delete this draft item.');
+      return;
+    }
+
+    setIsDeleting(true);
+    try {
+      try {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } catch {}
+      await itemService.deleteItem(deleteTarget.itemId, activeFirmId, trimmed);
+      setDeleteTarget(null);
+      setDeleteReason('');
+      await loadDrafts();
+    } catch (err: unknown) {
+      setDeleteTarget(null);
+      setErrorMessage(getUserFriendlyErrorMessage(err));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   const handleConfirmActivate = async () => {
     if (!confirmActivate || !activeFirmId) return;
@@ -241,17 +274,17 @@ export default function DraftsScreen() {
     setIsActivating(true);
     try {
       await itemService.updateItemStatus(
-        itemId, 
-        activeFirmId, 
-        'AVAILABLE', 
+        itemId,
+        activeFirmId,
+        'AVAILABLE',
         'Manually verified and activated from drafts'
       );
       setConfirmActivate(null);
       setSuccessSku(displaySku);
       await loadDrafts();
-    } catch (error: any) {
+    } catch (error: unknown) {
       setConfirmActivate(null);
-      setErrorMessage(error.message || 'Failed to activate draft item.');
+      setErrorMessage(getUserFriendlyErrorMessage(error));
     } finally {
       setIsActivating(false);
     }
@@ -375,6 +408,75 @@ export default function DraftsScreen() {
         )}
       </View>
 
+      {/* DELETE DRAFT MODAL (STEP 6.7.1 — Mandatory Reason) */}
+      <Modal
+        visible={!!deleteTarget}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !isDeleting && setDeleteTarget(null)}
+      >
+        <TouchableOpacity
+          style={s.modalOverlayCenter}
+          activeOpacity={1}
+          onPress={() => !isDeleting && setDeleteTarget(null)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={[
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#23181C' : '#FCFBF8',
+                borderColor: 'rgba(239, 68, 68, 0.35)',
+              },
+            ]}
+          >
+            <View style={[s.successIconContainer, { backgroundColor: 'rgba(239, 68, 68, 0.1)' }]}>
+              <Trash2 size={36} color="#EF4444" />
+            </View>
+            <Text style={[s.successTitle, { color: '#DC2626' }]}>Delete Draft Item</Text>
+            <Text style={[s.successSubtitle, { color: colors.vjText, marginBottom: 12 }]}>
+              Permanently delete draft <Text style={{ fontWeight: '800' }}>{deleteTarget?.displaySku}</Text>? An audit record will be preserved.
+            </Text>
+
+            <TextInput
+              testID="draft-delete-reason-input"
+              value={deleteReason}
+              onChangeText={setDeleteReason}
+              placeholder="Enter reason for deletion..."
+              placeholderTextColor={`${colors.vjText}55`}
+              maxLength={200}
+              multiline
+              style={[
+                s.reasonInput,
+                {
+                  color: colors.vjText,
+                  borderColor: `${colors.vjAccent}35`,
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#ffffff',
+                },
+              ]}
+            />
+
+            <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title="Cancel"
+                  onPress={() => setDeleteTarget(null)}
+                  variant="secondary"
+                  disabled={isDeleting}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title={isDeleting ? 'Deleting...' : 'Delete'}
+                  onPress={handleConfirmDelete}
+                  disabled={isDeleting || deleteReason.trim().length === 0}
+                />
+              </View>
+            </View>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
+
       {/* SUCCESS ACTIVATED MODAL */}
       <Modal visible={!!successSku} transparent animationType="fade">
         <TouchableOpacity 
@@ -471,7 +573,7 @@ export default function DraftsScreen() {
             <View style={[s.successIconContainer, { backgroundColor: 'rgba(239, 68, 68, 0.1)' }]}>
               <Text style={{ fontSize: 32 }}>⚠️</Text>
             </View>
-            <Text style={[s.successTitle, { color: colors.vjText }]}>Activation Failed</Text>
+            <Text style={[s.successTitle, { color: colors.vjText }]}>Action Failed</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>{errorMessage}</Text>
             <View style={{ width: '100%', marginTop: 16 }}>
               <GlassButton title="Dismiss" onPress={() => setErrorMessage(null)} />
@@ -714,5 +816,14 @@ const s = StyleSheet.create({
     opacity: 0.7, 
     marginBottom: 20, 
     lineHeight: 20 
+  },
+  reasonInput: {
+    width: '100%',
+    minHeight: 72,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    fontSize: 13.5,
+    textAlignVertical: 'top',
   },
 });

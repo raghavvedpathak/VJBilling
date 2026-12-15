@@ -1,8 +1,13 @@
 import type { URDTemplateParams } from '../urdTemplate.types';
 
+function stripGramSuffix(val: string | null | undefined): string {
+  return String(val ?? '0.000').trim().replace(/\s*g$/i, '');
+}
+
 /**
- * URD Template 1: Standard A5 Landscape URD Purchase Bill
- * Preserves exact original HTML/CSS styling word-for-word line-for-line, with adjustment (+/-) support.
+ * URD Template 1: Standard A5 Landscape URD Purchase Bill (Phase 2 v2.59 STEP 12.13)
+ * Displays Gross Wt (g), Purity (%), Fine Wt (g), Rate/g, Total Value, Amount in Words,
+ * bank reference (if BANK/UPI), seller confirmation statement, and computer-generated footer.
  */
 export function renderURDTemplate1(params: URDTemplateParams): string {
   const {
@@ -17,7 +22,6 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
     adjustmentRupees,
     hasAdjustment,
     adjustmentSign,
-    formattedAdjustment,
     discountRupees,
     hasDiscount,
     totalRupees,
@@ -31,14 +35,26 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
     upiAmt,
   } = params;
 
+  const cleanGross = stripGramSuffix(grossGrams);
+  const cleanFine = stripGramSuffix(fineGrams);
+
   const fullFirmAddress = [
     firm.addressLine1,
     firm.addressLine2,
     firm.city,
-    firm.stateName ? (firm.pincode ? `${firm.stateName} - ${firm.pincode}` : firm.stateName) : firm.pincode,
+    firm.stateName
+      ? firm.pincode
+        ? `${firm.stateName} - ${firm.pincode}`
+        : firm.stateName
+      : firm.pincode,
   ]
     .filter((p) => p && String(p).trim().length > 0)
     .join(', ');
+
+  const bankRefRow =
+    urd.paymentMode !== 'CASH' && urd.bankAccountId
+      ? `<tr><td>A/C / REF</td><td>${urd.bankAccountId}</td></tr>`
+      : '';
 
   return `
 <!DOCTYPE html>
@@ -147,7 +163,7 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
   }
   .cust-label {
     font-weight: bold;
-    width: 75px;
+    width: 85px;
   }
   .cust-val {
     font-weight: 500;
@@ -194,25 +210,6 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
     width: 100%;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
-  }
-  .watermark-circle {
-    width: 140px;
-    height: 140px;
-    border: 3px solid #8b2538;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 60px;
-    font-weight: bold;
-    color: #8b2538;
-    margin: 0 auto 5px auto;
-  }
-  .watermark-text {
-    font-size: 16px;
-    font-weight: bold;
-    color: #8b2538;
-    letter-spacing: 2px;
   }
   .summary-grid {
     display: flex;
@@ -274,14 +271,34 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
   .totals-table tr.highlight-net {
     background-color: #f9fafb;
   }
+  .seller-confirm {
+    padding: 4px 12px 0 12px;
+    font-size: 8.5px;
+    font-style: italic;
+    color: #222;
+    position: relative;
+    z-index: 2;
+  }
   .footer-row {
     display: flex;
     justify-content: space-between;
     align-items: flex-end;
-    padding: 8px 12px 4px 12px;
+    padding: 6px 12px 4px 12px;
     font-size: 9.5px;
     font-weight: bold;
     background: transparent;
+    position: relative;
+    z-index: 2;
+  }
+  .legal-footer {
+    border-top: 1px solid #e5e7eb;
+    padding: 3px 12px;
+    font-size: 7.5px;
+    color: #444;
+    display: flex;
+    justify-content: space-between;
+    position: relative;
+    z-index: 2;
   }
 </style>
 </head>
@@ -290,16 +307,20 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
 
     <!-- WATERMARK -->
     <div class="watermark">
-      ${firmLogoUri ? `
+      ${
+        firmLogoUri
+          ? `
         <img src="${firmLogoUri}" alt="Watermark Logo" style="max-width: 260px; max-height: 150px; object-fit: contain; display: block; margin: 0 auto; opacity: 1; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;" />
-      ` : `
+      `
+          : `
         <svg width="180" height="140" viewBox="0 0 200 200" fill="none" xmlns="http://www.w3.org/2000/svg">
           <circle cx="100" cy="100" r="90" stroke="#8b2538" stroke-width="2" stroke-dasharray="4 4" fill="none"/>
           <circle cx="100" cy="100" r="75" stroke="#8b2538" stroke-width="1.5" fill="none"/>
           <circle cx="100" cy="100" r="45" stroke="#8b2538" stroke-width="2" fill="none"/>
           <text x="100" y="118" font-size="52" fill="#8b2538" font-weight="bold" text-anchor="middle">${firm.name.charAt(0)}</text>
         </svg>
-      `}
+      `
+      }
     </div>
 
     <!-- MAROON HEADER BANNER -->
@@ -331,32 +352,34 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
       </div>
       <div class="cust-right" style="text-align: right;">
         <div class="cust-row" style="justify-content: flex-end;"><span class="cust-label" style="text-align: right; width: auto; margin-right: 4px;">Date:</span><span class="cust-val">${formattedDate}</span></div>
-        <div class="cust-row" style="justify-content: flex-end;"><span class="cust-label" style="text-align: right; width: auto; margin-right: 4px;">Invoice No.:</span><span class="cust-val">${urd.urdNumber || 'DRAFT'}</span></div>
+        <div class="cust-row" style="justify-content: flex-end;"><span class="cust-label" style="text-align: right; width: auto; margin-right: 4px;">URD No.:</span><span class="cust-val">${urd.urdNumber || 'DRAFT'}</span></div>
       </div>
     </div>
 
-    <!-- TABLE OF ITEMS -->
+    <!-- TABLE OF ITEMS (STEP 12.13: Description, Gross Wt, Purity, Fine Wt, Rate/g, Total) -->
     <table class="items-table">
       <thead>
         <tr>
           <th style="width: 4%;">#</th>
-          <th style="width: 32%;">Description</th>
-          <th style="width: 10%;">HSN</th>
-          <th style="width: 14%;">Net Wt (g)</th>
-          <th style="width: 12%;">Purity</th>
-          <th style="width: 14%;">Rate (${symbol})</th>
-          <th style="width: 14%;">Amount (${symbol})</th>
+          <th style="width: 28%;">Description</th>
+          <th style="width: 8%;">HSN</th>
+          <th style="width: 12%;">Gross Wt (g)</th>
+          <th style="width: 10%;">Purity (%)</th>
+          <th style="width: 12%;">Fine Wt (g)</th>
+          <th style="width: 13%;">Rate (${symbol}/g)</th>
+          <th style="width: 13%;">Amount (${symbol})</th>
         </tr>
       </thead>
       <tbody>
         <tr>
           <td>1</td>
-          <td style="text-align: left; font-weight: 600;">OLD ${urd.metalType} ORNAMENT - Fine: ${fineGrams}g</td>
+          <td style="text-align: left; font-weight: 600;">OLD ${urd.metalType} ORNAMENT (${urd.purityPercent}%)</td>
           <td>7113</td>
-          <td>${grossGrams}</td>
+          <td>${cleanGross} g</td>
           <td>${urd.purityPercent}%</td>
+          <td>${cleanFine} g</td>
           <td>${symbol}${rateRupees}</td>
-          <td style="font-weight: bold;">${symbol}${(hasAdjustment || hasDiscount) ? grossValueRupees : totalRupees}</td>
+          <td style="font-weight: bold;">${symbol}${hasAdjustment || hasDiscount ? grossValueRupees : totalRupees}</td>
         </tr>
       </tbody>
     </table>
@@ -366,9 +389,10 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
       <div class="summary-left">
         <table class="pay-table">
           <tr><td>CASH</td><td>${symbol}${cashAmt}</td></tr>
-          <tr><td>NEFT</td><td>${symbol}${bankAmt}</td></tr>
+          <tr><td>NEFT / BANK</td><td>${symbol}${bankAmt}</td></tr>
           <tr><td>CHEQUE</td><td>${symbol}${chequeAmt}</td></tr>
           <tr><td>UPI/MOBILE</td><td>${symbol}${upiAmt}</td></tr>
+          ${bankRefRow}
         </table>
         <div class="words-row">
           Amt. In Words : <span style="font-weight: normal;">${words}</span>
@@ -376,36 +400,50 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
       </div>
       <div class="summary-right">
         <table class="totals-table">
-          ${hasAdjustment ? `
+          ${
+            hasAdjustment
+              ? `
             <tr><td>GROSS TOTAL</td><td>${symbol}${grossValueRupees}</td></tr>
             <tr><td>Round Off</td><td>0.00</td></tr>
             <tr><td>Adjusted Amount</td><td>${adjustmentSign || '+'}${symbol}${adjustmentRupees}</td></tr>
-          ` : (hasDiscount ? `
+          `
+              : hasDiscount
+                ? `
             <tr><td>GROSS TOTAL</td><td>${symbol}${grossValueRupees}</td></tr>
             <tr><td>Round Off</td><td>0.00</td></tr>
             <tr><td>Less: Discount</td><td>-${symbol}${discountRupees}</td></tr>
-          ` : `
+          `
+                : `
             <tr><td>GROSS TOTAL</td><td>${symbol}${grossValueRupees}</td></tr>
             <tr><td>Round Off</td><td>0.00</td></tr>
-          `)}
+          `
+          }
           <tr class="highlight-net"><td>NET AMOUNT</td><td>${symbol}${totalRupees}</td></tr>
-          <tr><td>AMT RECEIVED</td><td>${symbol}${totalRupees}</td></tr>
+          <tr><td>AMT PAID</td><td>${symbol}${totalRupees}</td></tr>
           <tr><td>BALANCE</td><td>${symbol}0.00</td></tr>
         </table>
       </div>
     </div>
 
-    <!-- FOOTER SIGNATURES -->
-    <div class="footer-row" style="margin-top: 35px; padding-top: 10px;">
-      <div style="min-height: 45px; display: flex; flex-direction: column; justify-content: space-between;">
-        <div style="border-top: 1px dotted #000; width: 120px; margin-bottom: 4px;"></div>
-        <div>Customer Signature</div>
+    <!-- STEP 12.13 SELLER CONFIRMATION & SIGNATURES -->
+    <div class="seller-confirm">
+      I confirm that I have sold the above article(s) and received the stated amount.
+    </div>
+    <div class="footer-row" style="margin-top: 22px; padding-top: 6px;">
+      <div style="min-height: 40px; display: flex; flex-direction: column; justify-content: space-between;">
+        <div style="border-top: 1px dotted #000; width: 130px; margin-bottom: 3px;"></div>
+        <div>Seller Signature (${urd.customerName})</div>
       </div>
       <div style="font-size: 11px; font-weight: bold; align-self: flex-end; margin-bottom: 4px;">! Thank You !</div>
-      <div style="min-height: 45px; display: flex; flex-direction: column; justify-content: space-between; text-align: right;">
+      <div style="min-height: 40px; display: flex; flex-direction: column; justify-content: space-between; text-align: right;">
         <div>तर्फे : ${firm.name}</div>
-        <div style="margin-top: 25px;">Authorised Signatory</div>
+        <div style="margin-top: 20px;">Authorized Signatory</div>
       </div>
+    </div>
+
+    <div class="legal-footer">
+      <span>This is a computer-generated URD Purchase Bill.</span>
+      <span>${fullFirmAddress}</span>
     </div>
 
   </div>

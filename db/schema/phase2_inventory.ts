@@ -11,7 +11,7 @@ import {
   check,
 } from 'drizzle-orm/sqlite-core';
 import { isNotNull, sql } from 'drizzle-orm';
-import { firms } from './phase1_core';
+import { firms, financialYears } from './phase1_core';
 
 // =============================================================================
 // PHASE 2 — INVENTORY TRUTH LAYER (v2.59 SPECIFICATION)
@@ -436,6 +436,7 @@ export const urdPurchases = sqliteTable(
   },
   (table) => ({
     firmFk: foreignKey({ columns: [table.firmId], foreignColumns: [firms.id] }),
+    fyFk: foreignKey({ columns: [table.fyId], foreignColumns: [financialYears.id] }),
     lotFk: foreignKey({ columns: [table.oldMetalLotId], foreignColumns: [oldMetalLots.id] }),
     idxUrdPurchasesFirm: index('idx_urd_purchases_firm').on(
       table.firmId,

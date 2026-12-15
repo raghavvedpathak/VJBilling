@@ -1,5 +1,5 @@
 // constants/errorCodes/phase3.ts
-// Canonical Phase 3 Error Codes (80 entries: STEP 0 & STEP E Money Truth Layer)
+// Canonical Phase 3 Error Codes (STEP 0 & STEP E Money Truth Layer)
 // Covers Rates, Taxes, Karigar Settlements, Invoicing, System Integrity Checks 1-10, Bank Accounts
 
 export const ERR_PHASE3 = {
@@ -24,6 +24,7 @@ export const ERR_PHASE3 = {
   CREDIT_NOTE_NOT_VALID: 'CREDIT_NOTE_NOT_VALID',
   ITEM_NOT_SOLD: 'ITEM_NOT_SOLD',
   ITEM_NOT_RETURNED: 'ITEM_NOT_RETURNED',
+  PHANTOM_ITEM_ALREADY_SOLD: 'PHANTOM_ITEM_ALREADY_SOLD',
   BANK_ACCOUNT_REQUIRED: 'BANK_ACCOUNT_REQUIRED',
   SUPPLIER_NOT_FOUND: 'SUPPLIER_NOT_FOUND',
   PURCHASE_STOCK_LINE_INCOMPLETE: 'PURCHASE_STOCK_LINE_INCOMPLETE',
@@ -84,7 +85,6 @@ export const ERR_PHASE3 = {
   // --- Phase 3 Transaction Share (Step 20) ---
   INVALID_SHARE_METHOD: 'INVALID_SHARE_METHOD',
   EMAIL_NOT_AVAILABLE: 'EMAIL_NOT_AVAILABLE',
-
 } as const;
 
 export type ErrCodePhase3 = (typeof ERR_PHASE3)[keyof typeof ERR_PHASE3];

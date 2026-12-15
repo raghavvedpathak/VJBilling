@@ -5,6 +5,7 @@
 import { safeTransaction } from '@/db/safeTransaction';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
+import { categoryRepository } from '@/repositories/phase2/categoryRepository';
 import { designRepository } from '@/repositories/phase2/designRepository';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
@@ -75,6 +76,14 @@ export async function createDesign(
   const result = safeTransaction((tx) => {
     validateDesignName(input.name); // Validate raw input before sanitizeText()
     const sanitizedName = sanitizeText(input.name);
+
+    // RED-9: Validate optional categoryId ownership before writing design_category_map
+    if (input.categoryId) {
+      const cat = categoryRepository.getById(tx, input.categoryId, firmId);
+      if (!cat || cat.firmId !== firmId) {
+        throw new Error(ERR.CATEGORY_NOT_FOUND_OR_WRONG_FIRM);
+      }
+    }
 
     const existing = tx
       .select()

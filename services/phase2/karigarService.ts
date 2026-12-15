@@ -171,11 +171,13 @@ export async function getKarigarIssuedItems(firmId: string): Promise<KarigarIssu
 
   return rawRows.map((row) => {
     let karigarName: string | null = null;
+    let karigarId: string | null = null;
     if (row.auditPayload) {
       try {
         const parsed =
           typeof row.auditPayload === 'string' ? JSON.parse(row.auditPayload) : row.auditPayload;
         karigarName = parsed.karigarName ?? null;
+        karigarId = parsed.karigarId ?? null;
       } catch (e) {
         console.error('[karigarService] Failed to parse audit payload', e);
       }
@@ -192,7 +194,7 @@ export async function getKarigarIssuedItems(firmId: string): Promise<KarigarIssu
       grossWeightMg: row.grossWeightMg,
       netWeightMg: row.netWeightMg,
       karigarName,
-      karigarId: null,
+      karigarId,
       updatedAt: row.updatedAt,
     };
   });

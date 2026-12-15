@@ -1,5 +1,5 @@
-// app/masters/edit-category.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 3.5, Step 16, and MastersSyncStore
+// app/masters/edit-category.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 3.5, Step 16, STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, Alert, Modal, TouchableOpacity, ActivityIndicator, useWindowDimensions } from 'react-native';
@@ -14,6 +14,7 @@ import { Edit2, CheckCircle, ShieldCheck, Tag, Save } from 'lucide-react-native'
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { categoryService } from '@/services/phase2/categoryService';
 import { categoryRepository } from '@/repositories/phase2/categoryRepository';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 
@@ -77,12 +78,8 @@ export default function EditCategoryScreen() {
     try {
       await categoryService.updateCategory(id, activeFirmId, trimmedName);
       setSuccessMessage(`Category "${trimmedName}" updated successfully.`);
-    } catch (e: any) {
-      if (e.message?.includes('CATEGORY_NAME_DUPLICATE') || e.message?.includes('UNIQUE')) {
-        Alert.alert('Duplicate Category', 'A category with this name already exists in your firm.');
-      } else {
-        Alert.alert('Error', e.message || 'Failed to update category.');
-      }
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }

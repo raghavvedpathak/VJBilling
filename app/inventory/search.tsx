@@ -5,7 +5,7 @@
 import React, { useState, useEffect, useCallback, memo, useRef } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator, Modal, Alert, Keyboard, useWindowDimensions } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -15,16 +15,12 @@ import { formatWeightMg as formatWeight, formatKaratBadge } from '@/utils/purity
 import { formatSKUDisplay } from '@/utils/skuDisplay';
 import type { ItemSearchResult } from '@/types/phase2/phase2.types';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
+import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { HeaderPill } from '@/components/ui/Glass';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
-import { COLORS as CENTRAL_COLORS, getThemeColors } from '@/constants/theme';
-
-const COLORS = {
-  ...CENTRAL_COLORS,
-  highlight: 'rgba(212, 175, 55, 0.22)',
-};
+import { COLORS, getThemeColors } from '@/constants/theme';
 
 const HighlightText = memo(({ text, query, style }: { text?: string | null; query: string; style: any }) => {
   if (!text) return null;
@@ -202,12 +198,23 @@ export default function InventorySearchScreen() {
   const [results, setResults] = useState<ItemSearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [permission, requestPermission] = useCameraPermissions();
   const isScanningRef = useRef(false);
 
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const colors = getThemeColors(activeTheme);
   const isDark = activeTheme === 'dark';
+
+  const designVersion = useMastersSyncStore((st) => st.designVersion);
+  const categoryVersion = useMastersSyncStore((st) => st.categoryVersion);
+
+  // Re-run active search when returning from Item Detail (reflects edits/deletions)
+  useFocusEffect(
+    useCallback(() => {
+      setRefreshNonce((n) => n + 1);
+    }, [])
+  );
 
   useEffect(() => {
     const trimmedQuery = query.trim();
@@ -241,7 +248,7 @@ export default function InventorySearchScreen() {
       isCurrent = false;
       clearTimeout(delayDebounceFn);
     };
-  }, [query, activeFirmId]);
+  }, [query, activeFirmId, refreshNonce, designVersion, categoryVersion]);
 
   const handleItemPress = useCallback((itemId: string) => {
     router.push({ pathname: '/inventory/item-detail', params: { itemId } });

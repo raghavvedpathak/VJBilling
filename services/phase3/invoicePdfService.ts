@@ -18,7 +18,7 @@ import { customerRepository } from '@/repositories/phase3/customerRepository';
 import { bankAccountRepository } from '@/repositories/phase3/bankAccountRepository';
 import { invoicePrintSettingsService } from '@/services/phase3/invoicePrintSettingsService';
 import { paymentRepository } from '@/repositories/phase3/paymentRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { amountToWords } from '@/utils/currency';
 import { getDeviceId } from '@/utils/deviceId';

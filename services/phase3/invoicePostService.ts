@@ -14,7 +14,7 @@ import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';
 import { looseStockLotRepository } from '@/repositories/phase2/looseStockLotRepository';
 import { sellFromLooseLot } from '@/services/phase2/itemService';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { ledgerRepository } from '@/repositories/phase3/ledgerRepository';
 import { paymentRepository } from '@/repositories/phase3/paymentRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';

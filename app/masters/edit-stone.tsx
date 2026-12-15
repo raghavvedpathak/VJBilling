@@ -1,5 +1,5 @@
-// app/masters/edit-stone.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 4.5, Step 16, and MastersSyncStore
+// app/masters/edit-stone.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 4.5, Step 16, STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useEffect } from 'react';
 import {
@@ -30,6 +30,7 @@ import { Edit2, CheckCircle, ShieldCheck, Save, Check } from 'lucide-react-nativ
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { stoneService } from '@/services/phase2/stoneService';
 import { stoneRepository } from '@/repositories/phase2/stoneRepository';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import type { StoneType } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
@@ -152,12 +153,8 @@ export default function EditStoneScreen() {
       );
 
       setSuccessMessage(`Stone "${trimmedName}" updated successfully.`);
-    } catch (e: any) {
-      if (e.message?.includes('STONE_NAME_DUPLICATE') || e.message?.includes('UNIQUE')) {
-        Alert.alert('Duplicate Stone', `A stone named "${trimmedName}" already exists.`);
-      } else {
-        Alert.alert('Error', e.message || 'Failed to update stone.');
-      }
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
@@ -237,7 +234,11 @@ export default function EditStoneScreen() {
                         style={[
                           s.typeCard,
                           {
-                            backgroundColor: isSelected ? st.bg : 'rgba(255, 255, 255, 0.65)',
+                            backgroundColor: isSelected
+                              ? st.bg
+                              : isDark
+                                ? 'rgba(255, 255, 255, 0.06)'
+                                : 'rgba(255, 255, 255, 0.65)',
                             borderColor: isSelected ? st.color : `${colors.vjAccent}25`,
                           },
                         ]}

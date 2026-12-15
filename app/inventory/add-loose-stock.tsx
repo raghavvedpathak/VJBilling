@@ -1,7 +1,7 @@
 // app/inventory/add-loose-stock.tsx — Phase 2 v2.59 Canonical Screen
 // Aligned with FEAT-LOOSE-STOCK-1 (v2.23/v2.28), FIX-EFFPRICE-PURITYROUND-1 (v2.14),
 // FIX-LOOSE-CATEGORY-1 (v2.38: required categoryId, pre-filled & locked on existing lot),
-// and FIX-LOOSE-HSN-1 (v2.42).
+// FIX-LOOSE-HSN-1 (v2.42), and CURRENCY-DISPLAY-RULE (v1.54).
 
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import {
@@ -189,7 +189,7 @@ export default function AddLooseStockScreen() {
     return {
       avgWeightGrams: avgWeightGrams.toFixed(3),
       effectivePricePerGram: effPricePerGram,
-      totalValueRupees: Math.round(totalRupees),
+      totalValueRupees: totalRupees,
       hasCalculatedRate: r > 0 && selectedPurity !== null,
     };
   }, [weightGrams, pieceCount, ratePerGram, wastagePercent, selectedPurity, selectedDesign]);
@@ -639,7 +639,10 @@ export default function AddLooseStockScreen() {
               }}
             >
               {getCurrencySymbol()}
-              {previewData.totalValueRupees.toLocaleString('en-IN')}
+              {previewData.totalValueRupees.toLocaleString('en-IN', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
             </Text>
           </View>
         </GlassCard>

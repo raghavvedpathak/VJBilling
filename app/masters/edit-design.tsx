@@ -1,48 +1,78 @@
-// app/masters/edit-design.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 3.5, Step 16, FEAT-LOOSE-STOCK-1 (v2.24), and MastersSyncStore
+// app/masters/edit-design.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with STEP 3, FEAT-LOOSE-STOCK-1 (v2.24), STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, Alert, Modal, TouchableOpacity, ActivityIndicator, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  StyleSheet,
+  Alert,
+  Modal,
+  TouchableOpacity,
+  ActivityIndicator,
+  useWindowDimensions,
+} from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { HeaderPill, GlassCard, GlassButton, GlassInput, GlassMetalBadge, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
+import {
+  HeaderPill,
+  GlassCard,
+  GlassButton,
+  GlassInput,
+  GlassMetalBadge,
+  FixedGlassBar,
+  fixedBarStyles,
+} from '@/components/ui/Glass';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { Edit2, CheckCircle, ShieldCheck, Tag, Save, Barcode, Layers } from 'lucide-react-native';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { designService } from '@/services/phase2/designService';
 import { designRepository } from '@/repositories/phase2/designRepository';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { getThemeColors } from '@/constants/theme';
 
 export default function EditDesignScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { activeFirmId } = useFirmStore();
-  
-  const params = useLocalSearchParams<{ 
-    id: string; 
-    initialName?: string; 
-    initialMetal?: 'GOLD' | 'SILVER'; 
-    initialCode?: string; 
+
+  const params = useLocalSearchParams<{
+    id: string;
+    initialName?: string;
+    initialMetal?: 'GOLD' | 'SILVER';
+    initialCode?: string;
     initialDefaultHsn?: string;
     initialStockType?: 'SERIALIZED' | 'LOOSE';
   }>();
 
   const id = Array.isArray(params.id) ? params.id[0] : params.id;
-  const initialName = Array.isArray(params.initialName) ? params.initialName[0] : params.initialName;
-  const initialMetal = Array.isArray(params.initialMetal) ? params.initialMetal[0] : params.initialMetal;
-  const initialCode = Array.isArray(params.initialCode) ? params.initialCode[0] : params.initialCode;
-  const initialDefaultHsn = Array.isArray(params.initialDefaultHsn) ? params.initialDefaultHsn[0] : params.initialDefaultHsn;
-  const initialStockType = Array.isArray(params.initialStockType) ? params.initialStockType[0] : params.initialStockType;
-  
-  const [newName, setNewName] = useState(initialName || '');
+  const initialName = Array.isArray(params.initialName)
+    ? params.initialName[0]
+    : params.initialName;
+  const initialMetal = Array.isArray(params.initialMetal)
+    ? params.initialMetal[0]
+    : params.initialMetal;
+  const initialCode = Array.isArray(params.initialCode)
+    ? params.initialCode[0]
+    : params.initialCode;
+  const initialDefaultHsn = Array.isArray(params.initialDefaultHsn)
+    ? params.initialDefaultHsn[0]
+    : params.initialDefaultHsn;
+  const initialStockType = Array.isArray(params.initialStockType)
+    ? params.initialStockType[0]
+    : params.initialStockType;
+
+  const [newName, setNewName] = useState<string>(initialName || '');
   const [metal, setMetal] = useState<'GOLD' | 'SILVER'>(initialMetal || 'GOLD');
-  const [designCode, setDesignCode] = useState(initialCode || '');
-  const [defaultHsn, setDefaultHsn] = useState(initialDefaultHsn || '');
-  const [stockType, setStockType] = useState<'SERIALIZED' | 'LOOSE'>(initialStockType || 'SERIALIZED');
+  const [designCode, setDesignCode] = useState<string>(initialCode || '');
+  const [defaultHsn, setDefaultHsn] = useState<string>(initialDefaultHsn || '');
+  const [stockType, setStockType] = useState<'SERIALIZED' | 'LOOSE'>(
+    initialStockType || 'SERIALIZED'
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
@@ -52,11 +82,11 @@ export default function EditDesignScreen() {
   const isDark = activeTheme === 'dark';
   const colors = getThemeColors(activeTheme);
 
-  // ID-Driven Database Sync on Mount
   useEffect(() => {
     if (!id || !activeFirmId) return;
     let isMounted = true;
-    designRepository.getById(id, activeFirmId)
+    designRepository
+      .getById(id, activeFirmId)
       .then((d) => {
         if (isMounted && d) {
           if (d.name) setNewName(d.name);
@@ -75,7 +105,9 @@ export default function EditDesignScreen() {
   }, [id, activeFirmId]);
 
   const handleEditSubmit = async () => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch {}
     if (!activeFirmId || !id) return;
 
     const trimmedName = newName.trim();
@@ -84,64 +116,76 @@ export default function EditDesignScreen() {
       return;
     }
 
-    const words = trimmedName.split(/\s+/);
-    if (words.length > 2) {
-      Alert.alert('Validation Error', 'Design name should be 1 or 2 words only (e.g. "Classic Band", "Solitaire").');
+    // STEP 3: UI enforces 1 or 2 words, letters only
+    const words = trimmedName.split(/\s+/).filter((w) => w.length > 0);
+    if (words.length === 0 || words.length > 2 || !words.every((w) => /^[A-Za-z]+$/.test(w))) {
+      Alert.alert(
+        'Validation Error',
+        'Design name must be 1 or 2 words containing letters only (e.g. "Classic Band", "Solitaire").'
+      );
       return;
     }
 
     setIsSubmitting(true);
     try {
-      await designService.updateDesign(id, activeFirmId, { 
+      await designService.updateDesign(id, activeFirmId, {
         name: trimmedName,
         defaultHsn: defaultHsn.trim() || null,
       });
       setSuccessMessage(`Design "${trimmedName}" updated successfully.`);
-    } catch (e: any) {
-      if (e.message?.includes('DESIGN_NAME_TAKEN') || e.message?.includes('UNIQUE')) {
-        Alert.alert('Duplicate Design', `A design named "${trimmedName}" in ${metal} already exists.`);
-      } else if (e.message === 'DESIGN_NAME_INVALID') {
-        Alert.alert('Invalid Name', 'Design names cannot contain special characters and must be 1 or 2 words only.');
-      } else {
-        Alert.alert('Error', e.message || 'Failed to update design.');
-      }
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleSuccessDone = () => {
-    try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
     setSuccessMessage(null);
     router.back();
   };
 
   const editDesignHeaderPills = (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+    <View
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}
+    >
       {designCode ? (
         <HeaderPill icon={<Tag size={12} color={colors.vjBg} />} label={designCode} variant="warning" />
       ) : null}
       <HeaderPill icon={<Edit2 size={12} color={colors.vjBg} />} label={newName || 'Design'} />
       <HeaderPill label={metal} variant={metal === 'GOLD' ? 'warning' : 'default'} />
-      <HeaderPill 
-        icon={stockType === 'LOOSE' ? <Layers size={12} color={colors.vjBg} /> : <Barcode size={12} color={colors.vjBg} />}
-        label={stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'} 
+      <HeaderPill
+        icon={
+          stockType === 'LOOSE' ? (
+            <Layers size={12} color={colors.vjBg} />
+          ) : (
+            <Barcode size={12} color={colors.vjBg} />
+          )
+        }
+        label={stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'}
       />
-      <HeaderPill icon={<ShieldCheck size={12} color="#4ADE80" />} label="Firm Scoped" variant="success" />
+      <HeaderPill
+        icon={<ShieldCheck size={12} color="#4ADE80" />}
+        label="Firm Scoped"
+        variant="success"
+      />
     </View>
   );
 
   return (
     <TwoToneWrapper title="Edit Design" showBack headerContent={editDesignHeaderPills}>
       <View style={{ flex: 1 }}>
-        <KeyboardAwareScrollView 
-          style={s.container} 
-          showsVerticalScrollIndicator={false} 
-          contentContainerStyle={{ 
-            paddingTop: 24, 
+        <KeyboardAwareScrollView
+          style={s.container}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingTop: 24,
             paddingBottom: Math.max(insets.bottom + 120, 160),
             alignItems: isTablet ? 'center' : undefined,
-          }} 
+          }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           enableOnAndroid={true}
@@ -151,30 +195,31 @@ export default function EditDesignScreen() {
         >
           <View style={[{ width: '100%' }, isTablet && { maxWidth: 720 }]}>
             <GlassCard style={{ padding: 24, marginBottom: 16, borderColor: `${colors.vjAccent}25` }}>
-              {/* Interactive Real-Time Monogram & Metal Preview */}
               <View style={s.previewContainer}>
-                <JewelryMonogramEmblem 
-                  designName={newName.trim() || 'Design'} 
-                  metal={metal} 
-                  size={60} 
-                />
+                <JewelryMonogramEmblem designName={newName.trim() || 'Design'} metal={metal} size={60} />
                 <Text style={[s.previewText, { color: colors.vjText }]}>
-                  {newName.trim() 
-                    ? `${newName.trim()} • ${metal} • ${stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'}` 
+                  {newName.trim()
+                    ? `${newName.trim()} • ${metal} • ${stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized'}`
                     : `Design Preview (${metal})`}
                 </Text>
               </View>
 
               {designCode ? (
                 <View style={s.formGroup}>
-                  <Text style={[s.label, { color: colors.vjText, opacity: 0.6 }]}>Design Code (System ID)</Text>
-                  <View 
+                  <Text style={[s.label, { color: colors.vjText, opacity: 0.6 }]}>
+                    Design Code (System ID)
+                  </Text>
+                  <View
                     style={[
-                      s.codeBox, 
-                      { 
-                        backgroundColor: isDark ? 'rgba(212, 175, 55, 0.08)' : `${colors.vjAccent}12`, 
-                        borderColor: isDark ? 'rgba(212, 175, 55, 0.28)' : `${colors.vjAccent}30` 
-                      }
+                      s.codeBox,
+                      {
+                        backgroundColor: isDark
+                          ? 'rgba(212, 175, 55, 0.08)'
+                          : `${colors.vjAccent}12`,
+                        borderColor: isDark
+                          ? 'rgba(212, 175, 55, 0.28)'
+                          : `${colors.vjAccent}30`,
+                      },
                     ]}
                   >
                     <Tag size={14} color={colors.vjAccent} style={{ marginRight: 6 }} />
@@ -184,7 +229,7 @@ export default function EditDesignScreen() {
               ) : null}
 
               <View style={s.formGroup}>
-                <GlassInput 
+                <GlassInput
                   label="Design Name *"
                   value={newName}
                   onChangeText={setNewName}
@@ -193,30 +238,34 @@ export default function EditDesignScreen() {
                   maxLength={50}
                 />
                 <Text style={[s.helpText, { color: colors.vjText, opacity: 0.5 }]}>
-                  No special characters. Max 2 words.
+                  Letters only. No special characters. Max 2 words.
                 </Text>
               </View>
 
-              {/* Metal Type (Immutable) */}
               <View style={s.formGroup}>
-                <Text style={[s.label, { color: colors.vjText, opacity: 0.6 }]}>Metal Type (Immutable)</Text>
+                <Text style={[s.label, { color: colors.vjText, opacity: 0.6 }]}>
+                  Metal Type (Immutable)
+                </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}>
                   <GlassMetalBadge metal={metal} />
                 </View>
               </View>
 
-              {/* Stock Tracking Model (Immutable) */}
               <View style={s.formGroup}>
                 <Text style={[s.label, { color: colors.vjText, opacity: 0.6 }]}>
                   Stock Tracking Model (Immutable)
                 </Text>
-                <View 
+                <View
                   style={[
-                    s.immutableStockBadge, 
-                    { 
-                      backgroundColor: isDark ? 'rgba(212, 175, 55, 0.08)' : `${colors.vjAccent}12`, 
-                      borderColor: isDark ? 'rgba(212, 175, 55, 0.28)' : `${colors.vjAccent}30` 
-                    }
+                    s.immutableStockBadge,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(212, 175, 55, 0.08)'
+                        : `${colors.vjAccent}12`,
+                      borderColor: isDark
+                        ? 'rgba(212, 175, 55, 0.28)'
+                        : `${colors.vjAccent}30`,
+                    },
                   ]}
                 >
                   {stockType === 'LOOSE' ? (
@@ -229,8 +278,8 @@ export default function EditDesignScreen() {
                       {stockType === 'LOOSE' ? 'Loose Stock' : 'Serialized Inventory'}
                     </Text>
                     <Text style={[s.immutableStockSubtitle, { color: colors.vjText, opacity: 0.65 }]}>
-                      {stockType === 'LOOSE' 
-                        ? 'Aggregated bulk lot weights without individual barcode tags' 
+                      {stockType === 'LOOSE'
+                        ? 'Aggregated bulk lot weights without individual barcode tags'
                         : 'Individual items tracked with SKUs, barcodes, and HUID'}
                     </Text>
                   </View>
@@ -238,7 +287,7 @@ export default function EditDesignScreen() {
               </View>
 
               <View style={s.formGroup}>
-                <GlassInput 
+                <GlassInput
                   label="Default HSN Code (Optional)"
                   value={defaultHsn}
                   onChangeText={setDefaultHsn}
@@ -252,24 +301,33 @@ export default function EditDesignScreen() {
         </KeyboardAwareScrollView>
 
         <FixedGlassBar>
-          <View style={[{ width: '100%', flexDirection: 'row', gap: 12 }, isTablet && { maxWidth: 680, alignSelf: 'center' }]}>
+          <View
+            style={[
+              { width: '100%', flexDirection: 'row', gap: 12 },
+              isTablet && { maxWidth: 680, alignSelf: 'center' },
+            ]}
+          >
             <TouchableOpacity
               testID="cancel-edit-design-btn"
               style={[fixedBarStyles.pillSecondaryBtn, { flex: 1, flexBasis: 0 }]}
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                } catch {}
                 router.back();
               }}
               disabled={isSubmitting}
             >
-              <Text style={[fixedBarStyles.pillSecondaryText, { color: colors.vjText }]}>Cancel</Text>
+              <Text style={[fixedBarStyles.pillSecondaryText, { color: colors.vjText }]}>
+                Cancel
+              </Text>
             </TouchableOpacity>
             <TouchableOpacity
               testID="save-edit-design-btn"
               style={[
-                fixedBarStyles.pillPrimaryBtn, 
+                fixedBarStyles.pillPrimaryBtn,
                 { flex: 1, flexBasis: 0, backgroundColor: colors.vjAccent },
-                (!newName.trim() || isSubmitting) && { opacity: 0.5 }
+                (!newName.trim() || isSubmitting) && { opacity: 0.5 },
               ]}
               onPress={handleEditSubmit}
               disabled={isSubmitting || !newName.trim()}
@@ -288,20 +346,25 @@ export default function EditDesignScreen() {
       </View>
 
       {/* Success Modal */}
-      <Modal visible={!!successMessage} transparent animationType="fade" onRequestClose={handleSuccessDone}>
-        <TouchableOpacity 
+      <Modal
+        visible={!!successMessage}
+        transparent
+        animationType="fade"
+        onRequestClose={handleSuccessDone}
+      >
+        <TouchableOpacity
           style={s.modalOverlayCenter}
           activeOpacity={1}
           onPress={handleSuccessDone}
         >
-          <TouchableOpacity 
-            activeOpacity={1} 
+          <TouchableOpacity
+            activeOpacity={1}
             style={[
-              s.successModalContent, 
-              { 
-                backgroundColor: isDark ? '#1C1418' : colors.vjBg, 
-                borderColor: isDark ? 'rgba(212,175,55,0.35)' : colors.border 
-              }
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#1C1418' : colors.vjBg,
+                borderColor: isDark ? 'rgba(212,175,55,0.35)' : colors.border,
+              },
             ]}
           >
             <View style={s.successIconContainer}>
@@ -309,12 +372,9 @@ export default function EditDesignScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Success!</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>{successMessage}</Text>
-            
+
             <View style={{ width: '100%', marginTop: 16 }}>
-              <GlassButton 
-                title="Done" 
-                onPress={handleSuccessDone} 
-              />
+              <GlassButton title="Done" onPress={handleSuccessDone} />
             </View>
           </TouchableOpacity>
         </TouchableOpacity>

@@ -12,7 +12,7 @@ import { ERR } from '@/constants/errorCodes';
 import { now } from '@/utils/now';
 import { sanitizeText } from '@/utils/sanitize';
 import { karigarFlowRepository } from '@/repositories/phase4/karigarFlowRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepository';
 import { karigarMasterRepository } from '@/repositories/phase3/karigarMasterRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';

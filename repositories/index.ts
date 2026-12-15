@@ -19,7 +19,7 @@ export * from './phase2/inventoryDrillDownRepository';
 export * from './phase2/itemEventRepository';
 export * from './phase2/itemRepository';
 export * from './phase2/karigarRepository';
-export * from './phase2/oldGoldLotRepository';
+export * from './phase2/oldMetalLotRepository';
 export * from './phase2/stoneRepository';
 export * from './phase2/urdPurchaseRepository';
 export * from './phase2/looseStockLotRepository';

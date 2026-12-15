@@ -45,10 +45,25 @@ async function getBase64ImageUri(fileUri: string | null | undefined): Promise<st
 
 function maskAadhaar(aadhaar: string): string {
   const clean = aadhaar.replace(/\s+/g, '');
-  if (clean.length >= 4) {
-    return 'XXXX-XXXX-' + clean.slice(-4);
+  return 'XXXX-XXXX-' + (clean.length >= 4 ? clean.slice(-4) : clean);
+}
+
+// STEP 12.13: Mask Aadhaar to last 4 digits, show PAN as-is, or fallback 'Identity Proof: Not Provided'
+function buildIdProofHtml(
+  customerAadhaar: string | null | undefined,
+  customerPAN: string | null | undefined
+): string {
+  let html = '';
+  if (customerAadhaar) {
+    html += `<div class="cust-row"><span class="cust-label">Aadhaar:</span><span class="cust-val">${maskAadhaar(customerAadhaar)}</span></div>`;
   }
-  return 'XXXX-XXXX-' + clean;
+  if (customerPAN) {
+    html += `<div class="cust-row"><span class="cust-label">PAN:</span><span class="cust-val">${customerPAN}</span></div>`;
+  }
+  if (!html) {
+    html = `<div class="cust-row"><span class="cust-label">Identity Proof:</span><span class="cust-val">Not Provided</span></div>`;
+  }
+  return html;
 }
 
 /**
@@ -92,15 +107,7 @@ export async function generateURDPurchaseBill(
   const rateRupees = (urd.ratePerGramPaise / 100).toFixed(2);
   const words = amountToWords(urd.totalValuePaise);
   const formattedDate = formatDate(urd.purchaseDate);
-
-  let idProofHtml = '';
-  if (urd.customerAadhaar) {
-    const masked = maskAadhaar(urd.customerAadhaar);
-    idProofHtml = `<div class="cust-row"><span class="cust-label">Aadhaar:</span><span class="cust-val">${masked}</span></div>`;
-  }
-  if (urd.customerPAN) {
-    idProofHtml += `<div class="cust-row"><span class="cust-label">PAN:</span><span class="cust-val">${urd.customerPAN}</span></div>`;
-  }
+  const idProofHtml = buildIdProofHtml(urd.customerAadhaar, urd.customerPAN);
 
   const isBankMode =
     urd.paymentMode === 'BANK' ||
@@ -173,15 +180,7 @@ export async function generateURDCustomerDeclaration(
   const adjustmentRupees = (Math.abs(adjustmentPaise) / 100).toFixed(2);
   const formattedAdjustment = `${adjustmentSign}${symbol}${adjustmentRupees}`;
   const grossValueRupees = (grossValuePaise / 100).toFixed(2);
-
-  let idProofHtml = '';
-  if (urd.customerAadhaar) {
-    const masked = maskAadhaar(urd.customerAadhaar);
-    idProofHtml = `<div class="cust-row"><span class="cust-label">Aadhaar:</span><span class="cust-val">${masked}</span></div>`;
-  }
-  if (urd.customerPAN) {
-    idProofHtml += `<div class="cust-row"><span class="cust-label">PAN:</span><span class="cust-val">${urd.customerPAN}</span></div>`;
-  }
+  const idProofHtml = buildIdProofHtml(urd.customerAadhaar, urd.customerPAN);
 
   const idProofType = urd.customerAadhaar
     ? 'आधार कार्ड'

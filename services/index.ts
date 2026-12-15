@@ -80,7 +80,7 @@ export {
   getOldGoldLotById,
   getOldMetalLotsByFirm,
   getOldGoldLotsByFirm,
-} from './phase2/oldGoldLotService';
+} from './phase2/oldMetalLotService';
 export * from './phase2/skuEngine';
 export * from './phase2/stoneService';
 export * from './phase2/urdPrintService';

@@ -1,31 +1,59 @@
-// app/inventory/add-urd.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 12.9, Step 12.12, URD-BILL-DECIMAL-SPEC, and URD-AMOUNT-WORDS (v1.54)
+// app/inventory/add-urd.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 12.9–12.12, URD-BILL-DECIMAL-SPEC, FIX-URD-AMOUNTCAP-SYNC-1 (v2.53),
+// and FIX-URDSELLER-NOTE-1 (v2.59 Addendum 2: requires selecting/adding a customer before save).
 
 import React, { useState, useMemo } from 'react';
-import { View, Text, Alert, TouchableOpacity, Modal, StyleSheet, ActivityIndicator, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  Alert,
+  TouchableOpacity,
+  Modal,
+  StyleSheet,
+  ActivityIndicator,
+  useWindowDimensions,
+} from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { GlassCard, GlassInput, GlassButton, GlassPickerInput, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
+import {
+  GlassCard,
+  GlassInput,
+  GlassButton,
+  GlassPickerInput,
+  FixedGlassBar,
+  fixedBarStyles,
+} from '@/components/ui/Glass';
 import { GlassDatePickerModal } from '@/components/ui/GlassDatePickerModal';
+import { CustomerSearchPickerModal } from '@/components/phase3/CustomerSearchPickerModal';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
-import { urdPurchaseService } from '@/services/phase2/urdPurchaseService';
-import { 
-  getCurrencySymbol, 
-  formatRupees, 
-  computeURDCostBreakdown, 
-  parseCleanFloat, 
+import { urdPurchaseService, URD_MAX_TOTAL_PAISE } from '@/services/phase2/urdPurchaseService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
+import {
+  getCurrencySymbol,
+  formatRupees,
+  computeURDCostBreakdown,
+  parseCleanFloat,
   formatKaratBadge,
   getPurityPresets,
   isPresetMatchingPurity,
-  rupeesToPaise 
+  rupeesToPaise,
 } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
-import { User, Scale, Banknote, CheckCircle, Trash2, Plus, Calendar as CalendarIcon, Building2, Sparkles } from 'lucide-react-native';
+import {
+  User,
+  Banknote,
+  CheckCircle,
+  Trash2,
+  Plus,
+  Calendar as CalendarIcon,
+  Building2,
+} from 'lucide-react-native';
 import { formatDate } from '@/utils/formatDate';
 import type { URDMetalType, CreateURDPurchaseInput } from '@/types/phase2/phase2.types';
+import type { Customer } from '@/types/phase3/phase3.types';
 import { getThemeColors } from '@/constants/theme';
 
 export interface URDItemRow {
@@ -68,18 +96,35 @@ export default function AddURDScreen() {
   const [purchaseDate, setPurchaseDate] = useState(todayIso);
   const [showDatePicker, setShowDatePicker] = useState(false);
 
+  // FIX-URDSELLER-NOTE-1 (v2.59 Addendum 2): Seller customer record must be selected/created before save
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  const [showCustomerPicker, setShowCustomerPicker] = useState(false);
+
   const [customerName, setCustomerName] = useState('');
   const [customerMobile, setCustomerMobile] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
   const [customerAadhaar, setCustomerAadhaar] = useState('');
   const [customerPAN, setCustomerPAN] = useState('');
-  
+
   const [items, setItems] = useState<URDItemRow[]>([getEmptyRow()]);
   const [paymentMode, setPaymentMode] = useState<'CASH' | 'BANK' | 'UPI'>('CASH');
   const [bankAccountId, setBankAccountId] = useState('');
-  
+
   const [loading, setLoading] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  const handleSelectCustomer = (customer: Customer) => {
+    const kyc = customer as Customer & {
+      aadhaarNumber?: string | null;
+      panNumber?: string | null;
+    };
+    setSelectedCustomerId(customer.id);
+    setCustomerName(customer.name || '');
+    setCustomerMobile(customer.mobile || '');
+    setCustomerAddress(customer.address || '');
+    if (kyc.aadhaarNumber) setCustomerAadhaar(kyc.aadhaarNumber);
+    if (kyc.panNumber) setCustomerPAN(kyc.panNumber);
+  };
 
   const updateRow = (index: number, field: keyof URDItemRow, value: any) => {
     const newItems = [...items];
@@ -169,6 +214,13 @@ export default function AddURDScreen() {
       Alert.alert('Error', 'No active firm selected.');
       return;
     }
+    if (!selectedCustomerId) {
+      Alert.alert(
+        'Seller Required',
+        'Please select or add a customer record before saving a URD purchase.'
+      );
+      return;
+    }
     if (!customerName.trim()) {
       Alert.alert('Validation Error', 'Seller/Customer Name is required.');
       return;
@@ -219,6 +271,13 @@ export default function AddURDScreen() {
         Alert.alert('Validation Error', `Item #${i + 1}: Net valuation must be greater than zero. Deductions cannot exceed metal value.`);
         return;
       }
+      if (calc.totalValuePaise > URD_MAX_TOTAL_PAISE) {
+        Alert.alert(
+          'Amount Limit Exceeded',
+          `Item #${i + 1}: Valuation exceeds the maximum allowed URD amount (${formatRupees(URD_MAX_TOTAL_PAISE)}).`
+        );
+        return;
+      }
     }
 
     setLoading(true);
@@ -237,6 +296,7 @@ export default function AddURDScreen() {
 
         const payload: CreateURDPurchaseInput = {
           purchaseDate,
+          customerId: selectedCustomerId,
           customerName: cName,
           customerAddress: cAddr,
           customerMobile: cMob,
@@ -267,7 +327,7 @@ export default function AddURDScreen() {
           }
         }
       }
-      Alert.alert('Error', e.message || 'Failed to save URD purchases.');
+      Alert.alert('Error', getUserFriendlyErrorMessage(e) || 'Failed to save URD purchases.');
     } finally {
       setLoading(false);
     }
@@ -306,6 +366,17 @@ export default function AddURDScreen() {
                 selectedSublabel={purchaseDate === todayIso ? 'Today' : undefined}
                 onPress={() => setShowDatePicker(true)}
                 icon={<CalendarIcon size={18} color="#D4AF37" />}
+              />
+            </View>
+
+            <View style={{ marginBottom: 12 }}>
+              <GlassPickerInput
+                label="Customer Record *"
+                placeholder="Select or add customer..."
+                selectedLabel={selectedCustomerId ? customerName || 'Customer Selected' : undefined}
+                selectedSublabel={selectedCustomerId && customerMobile ? customerMobile : undefined}
+                onPress={() => setShowCustomerPicker(true)}
+                icon={<User size={18} color="#D4AF37" />}
               />
             </View>
 
@@ -723,6 +794,13 @@ export default function AddURDScreen() {
         maxDate={todayIso}
         onClose={() => setShowDatePicker(false)}
         onSelect={(d) => setPurchaseDate(d)}
+      />
+
+      <CustomerSearchPickerModal
+        visible={showCustomerPicker}
+        firmId={activeFirmId || ''}
+        onClose={() => setShowCustomerPicker(false)}
+        onSelectCustomer={handleSelectCustomer}
       />
     </TwoToneWrapper>
   );

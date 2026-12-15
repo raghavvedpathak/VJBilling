@@ -26,7 +26,7 @@ import { getThemeColors } from '@/constants/theme';
 import { refineryBatchService } from '@/services/phase4/refineryBatchService';
 import { refineryBatchRepository } from '@/repositories/phase4/refineryBatchRepository';
 import { supplierRepository } from '@/repositories/phase3/supplierRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldGoldLotRepository';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { formatWeightMg, formatKaratBadge } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { formatDate } from '@/utils/formatDate';

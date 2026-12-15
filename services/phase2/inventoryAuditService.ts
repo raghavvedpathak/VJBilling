@@ -31,14 +31,21 @@ export type Phase2AuditEventType =
   | 'OLD_GOLD_LOT_CREATED'
   | 'OLD_GOLD_LOT_STATUS_CHANGED';
 
+// STEP 11A canonical shape (+ additive maxIssuedSeq/gapCount aliases for existing callers)
 export interface SequenceCounterAuditRow {
   counterId: string;
-  scope: 'SKU' | 'URD';
+  scope: 'SKU' | 'DOCUMENT';
+  docType: 'URD' | null;
+  period: string; // MMYY for SKU, fyLabel for DOCUMENT
   currentSeq: number;
-  maxIssuedSeq: number;
-  status: 'OK' | 'BEHIND' | 'AHEAD';
+  maxUsedSeq: number;
+  maxIssuedSeq: number; // Alias of maxUsedSeq
+  status: 'OK' | 'AHEAD' | 'BEHIND';
+  missingSeqs: number[]; // Ascending, capped at 50
   gapCount: number;
 }
+
+const MAX_MISSING_SEQS = 50;
 
 function getSafeDeviceId(): string {
   try {
@@ -55,59 +62,107 @@ function parseSkuSeq(sku: string): { mmyy: string; seq: number } | null {
   return { mmyy: tail.slice(0, 4), seq: parseInt(tail.slice(4), 10) };
 }
 
-function parseUrdSeq(urdNumber: string): { fyLabel: string; seq: number } | null {
-  if (!urdNumber) return null;
-  const parts = urdNumber.split('/');
-  if (parts.length !== 3 || parts[0] !== 'URD') return null;
-  const seq = parseInt(parts[2], 10);
-  if (isNaN(seq)) return null;
-  return { fyLabel: parts[1], seq };
+function buildMissingSeqs(maxUsedSeq: number, usedSet: Set<number>): number[] {
+  const missing: number[] = [];
+  for (let n = 1; n <= maxUsedSeq && missing.length < MAX_MISSING_SEQS; n++) {
+    if (!usedSet.has(n)) missing.push(n);
+  }
+  return missing;
 }
 
-function computeIssuedMaxForCounter(
+interface CounterScanResult {
+  scope: 'SKU' | 'DOCUMENT';
+  docType: 'URD' | null;
+  period: string;
+  maxUsedSeq: number;
+  usedSet: Set<number>;
+  unknownDocumentType: boolean;
+}
+
+function scanCounterUsage(
   txOrDb: any,
   firmId: string,
   counterId: string,
   month: string
-): { scope: 'SKU' | 'URD'; maxIssuedSeq: number; issuedCount: number } {
-  const urdPrefix = `${firmId}_URD_`;
-  if (counterId.startsWith(urdPrefix)) {
-    const fyLabel = counterId.slice(urdPrefix.length);
+): CounterScanResult {
+  // Strip firmId prefix first so firmIds with underscores in tests still parse cleanly
+  const suffix = counterId.startsWith(`${firmId}_`)
+    ? counterId.slice(firmId.length + 1)
+    : counterId;
+
+  const firstSep = suffix.indexOf('_');
+
+  // 3-part key: {firmId}_{type}_{fyLabel} -> DOCUMENT scope (STEP 11A)
+  if (firstSep !== -1) {
+    const rawType = suffix.slice(0, firstSep);
+    const fyLabel = suffix.slice(firstSep + 1);
+
+    if (rawType !== 'URD') {
+      // STEP 11A: any other document type returns scope 'DOCUMENT', maxUsedSeq 0, status 'OK'
+      return {
+        scope: 'DOCUMENT',
+        docType: null,
+        period: fyLabel,
+        maxUsedSeq: 0,
+        usedSet: new Set<number>(),
+        unknownDocumentType: true,
+      };
+    }
+
+    const prefix = `URD/${fyLabel}/`;
     const urdRows = txOrDb
       .select({ urdNumber: urdPurchases.urdNumber })
       .from(urdPurchases)
       .where(and(eq(urdPurchases.firmId, firmId), isNotNull(urdPurchases.urdNumber)))
       .all();
 
-    let maxSeq = 0;
-    const seen = new Set<number>();
+    let maxUsedSeq = 0;
+    const usedSet = new Set<number>();
     for (const row of urdRows) {
-      if (!row.urdNumber) continue;
-      const parsed = parseUrdSeq(row.urdNumber);
-      if (parsed && parsed.fyLabel === fyLabel) {
-        seen.add(parsed.seq);
-        if (parsed.seq > maxSeq) maxSeq = parsed.seq;
-      }
+      if (!row.urdNumber || !row.urdNumber.startsWith(prefix)) continue;
+      const seqStr = row.urdNumber.slice(prefix.length);
+      if (!/^\d+$/.test(seqStr)) continue;
+      const seq = parseInt(seqStr, 10);
+      usedSet.add(seq);
+      if (seq > maxUsedSeq) maxUsedSeq = seq;
     }
-    return { scope: 'URD', maxIssuedSeq: maxSeq, issuedCount: seen.size };
+
+    return {
+      scope: 'DOCUMENT',
+      docType: 'URD',
+      period: fyLabel,
+      maxUsedSeq,
+      usedSet,
+      unknownDocumentType: false,
+    };
   }
 
+  // 2-part key: {firmId}_{MMYY} -> SKU scope (STEP 11A)
+  const period = suffix || month;
   const itemRows = txOrDb
     .select({ sku: items.sku })
     .from(items)
     .where(eq(items.firmId, firmId))
     .all();
 
-  let maxSeq = 0;
-  const seen = new Set<number>();
+  let maxUsedSeq = 0;
+  const usedSet = new Set<number>();
   for (const row of itemRows) {
     const parsed = parseSkuSeq(row.sku);
-    if (parsed && parsed.mmyy === month) {
-      seen.add(parsed.seq);
-      if (parsed.seq > maxSeq) maxSeq = parsed.seq;
+    if (parsed && parsed.mmyy === period) {
+      usedSet.add(parsed.seq);
+      if (parsed.seq > maxUsedSeq) maxUsedSeq = parsed.seq;
     }
   }
-  return { scope: 'SKU', maxIssuedSeq: maxSeq, issuedCount: seen.size };
+
+  return {
+    scope: 'SKU',
+    docType: null,
+    period,
+    maxUsedSeq,
+    usedSet,
+    unknownDocumentType: false,
+  };
 }
 
 /**
@@ -188,7 +243,7 @@ export async function validateDesignLinkage(firmId: string): Promise<VerifyIssue
 
 /**
  * STEP 11A (FIX-STEP11-SPEC-1, v2.36 ADDENDUM 4) — Read-only Sequence Counter Audit.
- * Audits both SKU ({firmId}_{MMYY}) and URD ({firmId}_URD_{fyLabel}) counters.
+ * Audits both SKU ({firmId}_{MMYY}) and DOCUMENT/URD ({firmId}_URD_{fyLabel}) counters.
  * Also consumed by inventoryVerifyService Check 8 (FIX-VERIFY-COUNTER-1, v2.53).
  */
 export async function auditSequenceCounters(firmId: string): Promise<SequenceCounterAuditRow[]> {
@@ -202,28 +257,33 @@ export async function auditSequenceCounters(firmId: string): Promise<SequenceCou
   const results: SequenceCounterAuditRow[] = [];
 
   for (const counter of counters) {
-    const { scope, maxIssuedSeq, issuedCount } = computeIssuedMaxForCounter(
-      db,
-      firmId,
-      counter.id,
-      counter.month
-    );
+    const scan = scanCounterUsage(db, firmId, counter.id, counter.month);
 
-    const status: 'OK' | 'BEHIND' | 'AHEAD' =
-      counter.currentSeq < maxIssuedSeq
+    const status: 'OK' | 'AHEAD' | 'BEHIND' = scan.unknownDocumentType
+      ? 'OK'
+      : counter.currentSeq < scan.maxUsedSeq
         ? 'BEHIND'
-        : counter.currentSeq > maxIssuedSeq
+        : counter.currentSeq > scan.maxUsedSeq
           ? 'AHEAD'
           : 'OK';
 
-    const gapCount = Math.max(0, maxIssuedSeq - issuedCount);
+    const missingSeqs = scan.unknownDocumentType
+      ? []
+      : buildMissingSeqs(scan.maxUsedSeq, scan.usedSet);
+    const gapCount = scan.unknownDocumentType
+      ? 0
+      : Math.max(0, scan.maxUsedSeq - scan.usedSet.size);
 
     results.push({
       counterId: counter.id,
-      scope,
+      scope: scan.scope,
+      docType: scan.docType,
+      period: scan.period,
       currentSeq: counter.currentSeq,
-      maxIssuedSeq,
+      maxUsedSeq: scan.maxUsedSeq,
+      maxIssuedSeq: scan.maxUsedSeq,
       status,
+      missingSeqs,
       gapCount,
     });
   }
@@ -255,13 +315,13 @@ export async function repairSequenceCounter(
       throw new Error(ERR.SEQUENCE_COUNTER_NOT_FOUND_OR_WRONG_FIRM);
     }
 
-    const { maxIssuedSeq } = computeIssuedMaxForCounter(tx, firmId, counter.id, counter.month);
-    if (counter.currentSeq >= maxIssuedSeq) {
+    const scan = scanCounterUsage(tx, firmId, counter.id, counter.month);
+    if (scan.unknownDocumentType || counter.currentSeq >= scan.maxUsedSeq) {
       throw new Error(ERR.SEQUENCE_COUNTER_NO_REPAIR_NEEDED);
     }
 
     const oldSeq = counter.currentSeq;
-    const newSeq = maxIssuedSeq;
+    const newSeq = scan.maxUsedSeq;
 
     tx.update(sequenceCounters)
       .set({ currentSeq: newSeq, lastUsedAt: now() })

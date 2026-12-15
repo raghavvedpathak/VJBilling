@@ -1,8 +1,19 @@
-// app/inventory/edit-urd.tsx — Phase 2 v2.34 Canonical Screen
-// Aligned with Step 12.9, Step 12.12, URD-BILL-DECIMAL-SPEC, and URD-AMOUNT-WORDS (v1.54)
+// app/inventory/edit-urd.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with Step 12.9–12.11A, FIX-URD-AMOUNTCAP-SYNC-1 (v2.53: 99999999999 paise),
+// FIX-URD-CANCEL-1 (v2.57: cancelURDPurchase with mandatory reason), and STEP EC error mapping.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { View, Text, Alert, TouchableOpacity, Modal, ActivityIndicator, StyleSheet, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  TextInput,
+  Alert,
+  TouchableOpacity,
+  Modal,
+  ActivityIndicator,
+  StyleSheet,
+  useWindowDimensions,
+} from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -10,7 +21,8 @@ import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { GlassCard, GlassInput, GlassButton, GlassPickerInput, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
 import { GlassDatePickerModal } from '@/components/ui/GlassDatePickerModal';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
-import { urdPurchaseService } from '@/services/phase2/urdPurchaseService';
+import { urdPurchaseService, URD_MAX_TOTAL_PAISE } from '@/services/phase2/urdPurchaseService';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { 
   getCurrencySymbol, 
   formatRupees, 
@@ -22,9 +34,18 @@ import {
   rupeesToPaise 
 } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
-import { User, Scale, Banknote, CheckCircle, Save, X, Building2, Trash2, Calendar as CalendarIcon } from 'lucide-react-native';
+import {
+  User,
+  Banknote,
+  CheckCircle,
+  Save,
+  X,
+  Building2,
+  Ban,
+  Calendar as CalendarIcon,
+} from 'lucide-react-native';
 import { formatDate } from '@/utils/formatDate';
-import type { URDMetalType, URDPurchase, CreateURDPurchaseInput } from '@/types/phase2/phase2.types';
+import type { URDMetalType } from '@/types/phase2/phase2.types';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { getThemeColors } from '@/constants/theme';
 
@@ -45,7 +66,6 @@ export default function EditURDScreen() {
   }, []);
 
   const [initialLoading, setInitialLoading] = useState(true);
-  const [urdRecord, setUrdRecord] = useState<URDPurchase | null>(null);
 
   const [purchaseDate, setPurchaseDate] = useState(todayIso);
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -68,6 +88,10 @@ export default function EditURDScreen() {
   const [loading, setLoading] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [isCancelling, setIsCancelling] = useState(false);
+
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const isDark = activeTheme === 'dark';
   const colors = getThemeColors(activeTheme);
@@ -87,12 +111,14 @@ export default function EditURDScreen() {
         }
 
         if (urd.status !== 'DRAFT') {
-          Alert.alert('Record Locked', 'Only DRAFT URD purchases can be edited. Confirmed vouchers are immutable.');
+          Alert.alert(
+            'Record Locked',
+            'Only DRAFT URD purchases can be edited. Confirmed and cancelled vouchers are immutable.'
+          );
           router.back();
           return;
         }
 
-        setUrdRecord(urd);
         setPurchaseDate(urd.purchaseDate || todayIso);
         setCustomerName(urd.customerName || '');
         setCustomerMobile(urd.customerMobile || '');
@@ -124,14 +150,14 @@ export default function EditURDScreen() {
             : (urd.paymentMode as any) || 'CASH'
         );
         setBankAccountId(urd.bankAccountId || '');
-      } catch (e: any) {
-        Alert.alert('Error loading draft', e.message || 'Failed to fetch URD draft.');
+      } catch (e: unknown) {
+        Alert.alert('Error loading draft', getUserFriendlyErrorMessage(e));
       } finally {
         if (active) setInitialLoading(false);
       }
     };
 
-    fetchURD();
+    void fetchURD();
     return () => { active = false; };
   }, [activeFirmId, urdId, router, todayIso]);
 
@@ -153,29 +179,34 @@ export default function EditURDScreen() {
     };
   }, [grossWeight, purityPercent, ratePerGram, discount, adjustmentType, metalType]);
 
-  const handleDiscard = useCallback(() => {
+  // FIX-URD-CANCEL-1 (v2.57): Discard DRAFT URD via audited cancelURDPurchase() (voids lot)
+  const handleOpenDiscard = useCallback(() => {
+    setCancelReason('');
+    setShowCancelModal(true);
+  }, []);
+
+  const handleConfirmDiscard = useCallback(async () => {
     if (!activeFirmId || !urdId) return;
-    Alert.alert(
-      'Discard Draft',
-      `Permanently discard this URD purchase draft from ${customerName || 'customer'}? This cannot be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Discard',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
-              await urdPurchaseService.deleteURDPurchase(urdId, activeFirmId);
-              router.back();
-            } catch (err: any) {
-              Alert.alert('Error', err.message || 'Failed to discard draft.');
-            }
-          },
-        },
-      ]
-    );
-  }, [activeFirmId, urdId, customerName, router]);
+    const trimmed = cancelReason.trim();
+    if (trimmed.length < 1 || trimmed.length > 200) {
+      Alert.alert('Reason Required', 'Please enter a cancellation reason (1 to 200 characters).');
+      return;
+    }
+
+    setIsCancelling(true);
+    try {
+      try {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } catch {}
+      await urdPurchaseService.cancelURDPurchase(urdId, activeFirmId, trimmed);
+      setShowCancelModal(false);
+      router.back();
+    } catch (err: unknown) {
+      Alert.alert('Discard Failed', getUserFriendlyErrorMessage(err));
+    } finally {
+      setIsCancelling(false);
+    }
+  }, [activeFirmId, urdId, cancelReason, router]);
 
   const handleSubmit = async () => {
     try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); } catch {}
@@ -229,8 +260,12 @@ export default function EditURDScreen() {
       return;
     }
 
-    if (calculation.totalValuePaise > 999999999) {
-      Alert.alert('Limit Exceeded', `URD Purchase valuation cannot exceed ${getCurrencySymbol()}99,99,999.99`);
+    // FIX-URD-AMOUNTCAP-SYNC-1 (v2.53): 99999999999 paise (₹99,99,99,999.99)
+    if (calculation.totalValuePaise > URD_MAX_TOTAL_PAISE) {
+      Alert.alert(
+        'Limit Exceeded',
+        `URD Purchase valuation cannot exceed ${formatRupees(URD_MAX_TOTAL_PAISE)}`
+      );
       return;
     }
 
@@ -265,8 +300,8 @@ export default function EditURDScreen() {
       );
 
       setSuccessMessage('URD Purchase Draft updated successfully.');
-    } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to update URD purchase.');
+    } catch (e: unknown) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -625,11 +660,11 @@ export default function EditURDScreen() {
 
           <TouchableOpacity
             style={[fixedBarStyles.pillSecondaryBtn, { borderColor: 'rgba(239, 68, 68, 0.3)', backgroundColor: 'rgba(239, 68, 68, 0.08)' }]}
-            onPress={handleDiscard}
+            onPress={handleOpenDiscard}
             disabled={loading}
             activeOpacity={0.7}
           >
-            <Trash2 size={16} color="#EF4444" />
+            <Ban size={16} color="#EF4444" />
             <Text style={[fixedBarStyles.pillSecondaryText, { color: '#EF4444' }]}>Discard</Text>
           </TouchableOpacity>
 
@@ -651,6 +686,75 @@ export default function EditURDScreen() {
           </TouchableOpacity>
         </FixedGlassBar>
       </View>
+
+      {/* Discard / Cancel Draft URD Modal (STEP 12.11A — FIX-URD-CANCEL-1) */}
+      <Modal
+        visible={showCancelModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !isCancelling && setShowCancelModal(false)}
+      >
+        <TouchableOpacity
+          style={s.modalOverlayCenter}
+          activeOpacity={1}
+          onPress={() => !isCancelling && setShowCancelModal(false)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={[
+              s.successModalContent,
+              {
+                backgroundColor: isDark ? '#1C1418' : colors.vjBg,
+                borderColor: 'rgba(239,68,68,0.35)',
+              },
+            ]}
+          >
+            <Text style={[s.successTitle, { color: '#DC2626' }]}>Discard Draft URD</Text>
+            <Text
+              style={[s.successSubtitle, { color: `${colors.vjText}99`, marginBottom: 12 }]}
+            >
+              Cancelling this draft URD for {customerName || 'customer'} voids its linked old metal
+              lot and preserves the audit trail.
+            </Text>
+
+            <TextInput
+              testID="edit-urd-cancel-reason-input"
+              value={cancelReason}
+              onChangeText={setCancelReason}
+              placeholder="Enter cancellation reason (1–200 chars)..."
+              placeholderTextColor={`${colors.vjText}55`}
+              maxLength={200}
+              multiline
+              style={[
+                s.reasonInput,
+                {
+                  color: colors.vjText,
+                  borderColor: `${colors.vjAccent}35`,
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#ffffff',
+                },
+              ]}
+            />
+
+            <View style={{ width: '100%', flexDirection: 'row', gap: 10, marginTop: 16 }}>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title="Keep Draft"
+                  variant="secondary"
+                  onPress={() => setShowCancelModal(false)}
+                  disabled={isCancelling}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <GlassButton
+                  title={isCancelling ? 'Discarding...' : 'Discard'}
+                  onPress={handleConfirmDiscard}
+                  disabled={isCancelling || cancelReason.trim().length === 0}
+                />
+              </View>
+            </View>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
 
       {/* Success Modal */}
       <Modal visible={!!successMessage} transparent animationType="fade">
@@ -736,5 +840,14 @@ const s = StyleSheet.create({
     textAlign: 'center',
     marginBottom: 24,
     opacity: 0.7,
+  },
+  reasonInput: {
+    width: '100%',
+    minHeight: 72,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    fontSize: 13.5,
+    textAlignVertical: 'top',
   },
 });
