@@ -1,7 +1,8 @@
-// repositories/phase2/itemRepository.ts — Phase 2 v2.59 Canonical Repository
+// repositories/phase2/itemRepository.ts — Phase 2 v2.62 Canonical Repository
 // Aligned with SEARCH-1 (v1.13), RED-7 (LIMIT 20), FEAT-STOCK-SUMMARY-1 (v1.63),
 // FEAT-PHANTOM-INVENTORY-1 (v1.67), Step P2-BACKDATE-SIZE (v1.76),
-// P2-8 getByIdWithDesign (v2.37), P2-11 setSaleInvoiceId (v2.39).
+// P2-8 getByIdWithDesign (v2.37), P2-11 setSaleInvoiceId (v2.39),
+// P2-18 findForKarigarReturn / getByIdForReturnTx (v2.60), and P2-19 sumFineInStockTx / sumFineCreatedTx (v2.60).
 
 import { eq, and, sql, inArray, like, or, asc } from 'drizzle-orm';
 import { db } from '@/db/client';
@@ -10,6 +11,8 @@ import type {
   DrizzleTransaction,
   Item,
   ItemWithDesign,
+  Metal,
+  MetalSource,
   NewItem,
   UpdateableItemFields,
   StockStatus,
@@ -26,6 +29,21 @@ export interface ItemRepository {
 
   // Seam P2-8 (FIX-ITEM-SALEVIEW-1, v2.37): firm-scoped read model joining designs.name as itemName
   getByIdWithDesign(tx: DrizzleTransaction, id: string, firmId: string): ItemWithDesign | null;
+
+  // Seam P2-18 (FIX-P2-KRETURNITEM-1, v2.60): karigar return item lookup & in-tx re-check
+  findForKarigarReturn(firmId: string, metal: Metal): Promise<ItemSearchResult[]>;
+  getByIdForReturnTx(tx: DrizzleTransaction, itemId: string): Item | undefined;
+
+  // Seam P2-19 (FIX-P2-ITEMFINESUM-1, v2.60): stored fine weight sums for Phase 4 carry-forward
+  sumFineInStockTx(tx: DrizzleTransaction, firmId: string, metal: Metal): number;
+  sumFineCreatedTx(
+    tx: DrizzleTransaction,
+    firmId: string,
+    metal: Metal,
+    source: MetalSource,
+    from: string,
+    to: string
+  ): number;
 
   findBySku(firmId: string, sku: string): Promise<Item | null>;
   findBySku(tx: DrizzleTransaction, firmId: string, sku: string): Item | null;
@@ -138,6 +156,125 @@ export const itemRepository: ItemRepository = {
 
     if (!row) return null;
     return { ...(row.item as Item), itemName: row.itemName };
+  },
+
+  // Seam P2-18 (FIX-P2-KRETURNITEM-1, v2.60): AVAILABLE JOB_WORK_RETURN items not yet booked in karigar_returns
+  async findForKarigarReturn(firmId: string, metal: Metal): Promise<ItemSearchResult[]> {
+    const runQuery = (excludeBookedReturns: boolean) => {
+      const conditions = [
+        eq(items.firmId, firmId),
+        eq(items.status, 'AVAILABLE'),
+        eq(items.metalSource, 'JOB_WORK_RETURN'),
+        eq(designs.metal, metal),
+      ];
+      if (excludeBookedReturns) {
+        conditions.push(
+          sql`NOT EXISTS (SELECT 1 FROM karigar_returns WHERE item_id = ${items.id})`
+        );
+      }
+
+      return db
+        .select({
+          itemId: items.id,
+          sku: items.sku,
+          designName: designs.name,
+          categoryName: categories.name,
+          metal: items.metal,
+          grossWeightMg: items.grossWeightMg,
+          purityPercent: items.purityPercent,
+          huid: items.huid,
+          status: items.status,
+          location: items.location,
+          barcode: items.barcode,
+          netWeightMg: items.netWeightMg,
+          purityKarat: items.purityKarat,
+          sizeValue: items.sizeValue,
+          sizeUnit: items.sizeUnit,
+        })
+        .from(items)
+        .innerJoin(designs, and(eq(items.designId, designs.id), eq(designs.firmId, items.firmId)))
+        .innerJoin(
+          categories,
+          and(eq(items.categoryId, categories.id), eq(categories.firmId, items.firmId))
+        )
+        .where(and(...conditions))
+        .orderBy(asc(designs.name), asc(items.sku))
+        .limit(20);
+    };
+
+    let rows;
+    try {
+      rows = await runQuery(true);
+    } catch (err: unknown) {
+      const msg = String((err as Error)?.message ?? err);
+      if (/no such table:\s*karigar_returns/i.test(msg)) {
+        rows = await runQuery(false);
+      } else {
+        throw err;
+      }
+    }
+
+    return rows.map((r) => ({
+      ...r,
+      metal: r.metal as 'GOLD' | 'SILVER',
+      status: r.status as 'AVAILABLE' | 'PHANTOM_AVAILABLE',
+      sizeUnit: r.sizeUnit as 'INCH' | 'MM' | 'CM' | 'RING_SIZE' | null,
+    }));
+  },
+
+  // Seam P2-18 (FIX-P2-KRETURNITEM-1, v2.60): synchronous tx read for in-transaction re-check
+  getByIdForReturnTx(tx: DrizzleTransaction, itemId: string): Item | undefined {
+    const res = tx.select().from(items).where(eq(items.id, itemId)).get();
+    return res as Item | undefined;
+  },
+
+  // Seam P2-19 (FIX-P2-ITEMFINESUM-1, v2.60): stored fine weight of AVAILABLE + DAMAGED items
+  sumFineInStockTx(tx: DrizzleTransaction, firmId: string, metal: Metal): number {
+    const row = tx
+      .select({
+        total: sql<number>`COALESCE(SUM(${items.fineWeightMg}), 0)`,
+      })
+      .from(items)
+      .innerJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
+      .where(
+        and(
+          eq(items.firmId, firmId),
+          inArray(items.status, ['AVAILABLE', 'DAMAGED']),
+          eq(designs.metal, metal)
+        )
+      )
+      .get();
+
+    return Number(row?.total) || 0;
+  },
+
+  // Seam P2-19 (FIX-P2-ITEMFINESUM-1, v2.60): stored fine weight of items by source & entry date range
+  sumFineCreatedTx(
+    tx: DrizzleTransaction,
+    firmId: string,
+    metal: Metal,
+    source: MetalSource,
+    from: string,
+    to: string
+  ): number {
+    const row = tx
+      .select({
+        total: sql<number>`COALESCE(SUM(${items.fineWeightMg}), 0)`,
+      })
+      .from(items)
+      .innerJoin(designs, and(eq(designs.id, items.designId), eq(designs.firmId, items.firmId)))
+      .where(
+        and(
+          eq(items.firmId, firmId),
+          eq(designs.metal, metal),
+          eq(items.metalSource, source),
+          sql`substr(${items.createdAt}, 1, 10) >= ${from}`,
+          sql`substr(${items.createdAt}, 1, 10) <= ${to}`
+        )
+      )
+      .get();
+
+    return Number(row?.total) || 0;
   },
 
   findBySku(first: DrizzleTransaction | string, second: string, third?: string): any {

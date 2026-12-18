@@ -1,6 +1,6 @@
-// components/phase2/InventoryStockSummary.tsx — Phase 2 v2.59 Canonical Implementation
+// components/phase2/InventoryStockSummary.tsx — Phase 2 v2.62 Canonical Implementation
 // Aligned with STEP 9-Lite (v1.63), RULE-1A-WEIGHT-DISPLAY (v1.54), FEAT-PHANTOM-INVENTORY-1 (v1.67),
-// FIX-INVSUMMARY-LOOSE-1 (v2.38), and FIX-OLDMETAL-STAGES-1 (v2.55).
+// FIX-INVSUMMARY-LOOSE-1 (v2.38), FIX-OLDMETAL-STAGES-1 (v2.55), and FIX-P2-FINESTOCK-1 (v2.60).
 
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
@@ -22,10 +22,11 @@ import {
   ShieldCheck,
   Layers,
   Recycle,
+  Sparkles,
   ChevronRight,
 } from 'lucide-react-native';
 import { COLORS, getThemeColors } from '@/constants/theme';
-import type { OldMetalStage, StockWeightSummary } from '@/types/phase2/phase2.types';
+import type { Metal, OldMetalStage, StockWeightSummary } from '@/types/phase2/phase2.types';
 
 export interface InventoryStockSummaryProps {
   firmId: string;
@@ -35,7 +36,7 @@ export interface InventoryStockSummaryProps {
 }
 
 interface SummaryCardProps {
-  metal: 'GOLD' | 'SILVER';
+  metal: Metal;
   totalMg: number;
   debtMg: number;
   balanceMg: number;
@@ -53,9 +54,9 @@ const formatLiveValue = (mg: number, ratePerGramPaise?: number | undefined) => {
   return `${getCurrencySymbol()}${(totalValuePaise / 100).toFixed(2)}`;
 };
 
-const stageLabel = (metal: 'GOLD' | 'SILVER', stage: OldMetalStage): string => {
+const stageLabel = (metal: Metal, stage: OldMetalStage): string => {
   const metalName = metal === 'GOLD' ? 'Gold' : 'Silver';
-  if (stage === 'FINE') return `Fine ${metalName}`;
+  if (stage === 'FINE') return `Legacy Fine ${metalName} Lots`;
   if (stage === 'MELTED') return `Melted ${metalName}`;
   return `Old ${metalName}`;
 };
@@ -287,7 +288,7 @@ export function InventoryStockSummary({
     };
   }, [firmId, refreshTrigger]);
 
-  const openOldMetalScreen = (metal?: 'GOLD' | 'SILVER', stage?: OldMetalStage) => {
+  const openOldMetalScreen = (metal?: Metal, stage?: OldMetalStage) => {
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
@@ -299,6 +300,16 @@ export function InventoryStockSummary({
     } else {
       router.push('/inventory/old-metal-lots');
     }
+  };
+
+  const openFineStockScreen = (metal: Metal) => {
+    try {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch {}
+    router.push({
+      pathname: '/inventory/fine-stock',
+      params: { metal },
+    });
   };
 
   const hasLooseStock =
@@ -374,9 +385,7 @@ export function InventoryStockSummary({
           >
             <View style={s.extraHeader}>
               <Recycle size={14} color={colors.vjAccent} />
-              <Text style={[s.extraTitle, { color: colors.vjText }]}>
-                Old &amp; Refined Metal (On Hand)
-              </Text>
+              <Text style={[s.extraTitle, { color: colors.vjText }]}>Old Metal (On Hand)</Text>
             </View>
             <ChevronRight size={14} color={colors.vjAccent} style={{ opacity: 0.6 }} />
           </TouchableOpacity>
@@ -400,6 +409,58 @@ export function InventoryStockSummary({
               </View>
             </TouchableOpacity>
           ))}
+        </GlassCard>
+      )}
+
+      {/* FIX-P2-FINESTOCK-1 (v2.60, STEP 9-Lite QUERY 3): Always-rendered Fine Gold & Fine Silver rows */}
+      {extraSummary && (
+        <GlassCard
+          testID="fine-stock-summary-card"
+          style={[s.extraCard, { borderColor: `${colors.vjAccent}28` }]}
+        >
+          <TouchableOpacity
+            style={s.extraHeaderRow}
+            activeOpacity={0.75}
+            onPress={() => openFineStockScreen('GOLD')}
+          >
+            <View style={s.extraHeader}>
+              <Sparkles size={14} color={COLORS.goldAccent} />
+              <Text style={[s.extraTitle, { color: colors.vjText }]}>
+                Fine Stock (100% Free Metal)
+              </Text>
+            </View>
+            <ChevronRight size={14} color={colors.vjAccent} style={{ opacity: 0.6 }} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            testID="fine-stock-row-gold"
+            activeOpacity={0.75}
+            onPress={() => openFineStockScreen('GOLD')}
+            style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}
+          >
+            <Text style={[s.extraRowLabel, { color: colors.vjText }]}>Fine Gold</Text>
+            <View style={s.extraValueWrap}>
+              <Text style={[s.extraRowValue, { color: COLORS.goldAccent }]}>
+                {formatWeight(extraSummary.fineStockGold.fineWeightMg)} fine
+              </Text>
+              <ChevronRight size={13} color={colors.vjAccent} style={{ opacity: 0.5 }} />
+            </View>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            testID="fine-stock-row-silver"
+            activeOpacity={0.75}
+            onPress={() => openFineStockScreen('SILVER')}
+            style={[s.extraRow, { borderTopColor: `${colors.vjAccent}14` }]}
+          >
+            <Text style={[s.extraRowLabel, { color: colors.vjText }]}>Fine Silver</Text>
+            <View style={s.extraValueWrap}>
+              <Text style={[s.extraRowValue, { color: COLORS.silverAccent }]}>
+                {formatWeight(extraSummary.fineStockSilver.fineWeightMg)} fine
+              </Text>
+              <ChevronRight size={13} color={colors.vjAccent} style={{ opacity: 0.5 }} />
+            </View>
+          </TouchableOpacity>
         </GlassCard>
       )}
     </View>

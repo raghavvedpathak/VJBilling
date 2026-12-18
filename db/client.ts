@@ -68,7 +68,7 @@ export async function runDatabaseMigrations(): Promise<void> {
       console.warn('[DB Client] Self-healing design_purity_thresholds check:', e);
     }
 
-    // 3b. Self-healing schema check for Phase 2 v2.59 column & index upgrades on existing DBs
+    // 3b. Self-healing schema check for Phase 2 v2.62 table, column & index upgrades on existing DBs
     try {
       const looseLotCols = sqlite.getAllSync<{ name: string }>('PRAGMA table_info(loose_stock_lots)');
       if (looseLotCols.length > 0 && !looseLotCols.some((c) => c.name === 'category_id')) {
@@ -86,6 +86,27 @@ export async function runDatabaseMigrations(): Promise<void> {
         sqlite.execSync('ALTER TABLE urd_purchases ADD COLUMN cancel_reason TEXT;');
       }
       sqlite.execSync(`
+        CREATE TABLE IF NOT EXISTS fine_stock_movements (
+          id TEXT PRIMARY KEY NOT NULL,
+          firm_id TEXT NOT NULL,
+          metal TEXT NOT NULL CHECK (metal IN ('GOLD', 'SILVER')),
+          direction TEXT NOT NULL CHECK (direction IN ('IN', 'OUT')),
+          fine_weight_mg INTEGER NOT NULL CHECK (fine_weight_mg > 0),
+          movement_type TEXT NOT NULL CHECK (movement_type IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT', 'ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL')),
+          movement_date TEXT NOT NULL,
+          ref_type TEXT,
+          ref_id TEXT,
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          CHECK (
+            (direction = 'IN' AND movement_type IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT'))
+            OR
+            (direction = 'OUT' AND movement_type IN ('ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL'))
+          ),
+          FOREIGN KEY (firm_id) REFERENCES firms(id) ON UPDATE NO ACTION ON DELETE NO ACTION
+        );
+        CREATE INDEX IF NOT EXISTS idx_fine_stock_firm_metal_date ON fine_stock_movements(firm_id, metal, movement_date);
+        CREATE INDEX IF NOT EXISTS idx_fine_stock_ref ON fine_stock_movements(movement_type, ref_id) WHERE ref_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_item_events_karigar ON item_events(firm_id, karigar_id) WHERE karigar_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_firm_status ON loose_stock_lots(firm_id, status);
         CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_category ON loose_stock_lots(firm_id, category_id);
@@ -102,7 +123,7 @@ export async function runDatabaseMigrations(): Promise<void> {
         }
       }
     } catch (e) {
-      console.warn('[DB Client] Self-healing Phase 2 v2.59 upgrade check:', e);
+      console.warn('[DB Client] Self-healing Phase 2 v2.62 upgrade check:', e);
     }
 
     // 4. Self-healing schema check for rate_engine_config (Phase 3 Step RE)

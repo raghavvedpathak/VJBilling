@@ -21,6 +21,7 @@ export {
   // Fine Weight & Purity Formulas
   resolveEffectivePurityPercent, // FIX-EFFPRICE-PURITYROUND-1 (v2.14)
   resolveFineWeightMg,
+  fineSqlExpr, // FIX-P2-PURITYSQL-1 (v2.60)
   karatToPercent,
   percentToKarat,
   getDisplayPurity,

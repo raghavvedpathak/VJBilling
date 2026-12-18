@@ -1,5 +1,5 @@
 // constants/errorCodes/phase2.ts
-// Canonical Phase 2 Error Codes — 86 keys (aligned with Phase 2 v2.59 STEP EC)
+// Canonical Phase 2 Error Codes — 91 keys (aligned with Phase 2 v2.62 STEP EC)
 // Zero overlap with Phase 1, Phase 3, and Phase 4 (enforced by AssertNoOverlap in constants/errorCodes/index.ts).
 
 export const ERR_PHASE2 = {
@@ -118,6 +118,13 @@ export const ERR_PHASE2 = {
   // v2.36 ADDENDUM 4, STEP 11B (2) — FIX-STEPEC-LIST-1
   SEQUENCE_COUNTER_NOT_FOUND_OR_WRONG_FIRM: 'SEQUENCE_COUNTER_NOT_FOUND_OR_WRONG_FIRM',
   SEQUENCE_COUNTER_NO_REPAIR_NEEDED: 'SEQUENCE_COUNTER_NO_REPAIR_NEEDED',
+
+  // v2.60 (5) — FIX-P2-LOTCOST-1 & FIX-P2-FINESTOCK-1
+  OLD_METAL_COST_CONFLICT: 'OLD_METAL_COST_CONFLICT',
+  OLD_METAL_TOTAL_AMOUNT_INVALID: 'OLD_METAL_TOTAL_AMOUNT_INVALID',
+  FINE_STOCK_INSUFFICIENT: 'FINE_STOCK_INSUFFICIENT',
+  FINE_STOCK_WEIGHT_INVALID: 'FINE_STOCK_WEIGHT_INVALID',
+  FINE_STOCK_MOVEMENT_INVALID: 'FINE_STOCK_MOVEMENT_INVALID',
 } as const;
 
 export type ErrCodePhase2 = (typeof ERR_PHASE2)[keyof typeof ERR_PHASE2];

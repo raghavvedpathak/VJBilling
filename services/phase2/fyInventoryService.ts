@@ -1,6 +1,7 @@
-// services/phase2/fyInventoryService.ts — Phase 2 v2.59 Canonical Inventory FY Service
+// services/phase2/fyInventoryService.ts — Phase 2 v2.62 Canonical Inventory FY Service
 // Implements STEP 5.5, P2-13 FY close hook summing + silver block (v2.39/v2.42/v2.49),
-// FIX-CLOSEFY-PURGECALL-1 (v2.43), FIX-SAFETX-1 (v2.50), FIX-FYCLOSE-DRAFTURD-1 (v2.58).
+// FIX-CLOSEFY-PURGECALL-1 (v2.43), FIX-SAFETX-1 (v2.50), FIX-FYCLOSE-DRAFTURD-1 (v2.58),
+// and FIX-P2-FINESTOCK-1 (v2.60: adds fine_stock_movements balance per metal to open-lot fine).
 
 import db from '@/db/client';
 import { safeTransaction } from '@/db/safeTransaction';
@@ -8,6 +9,7 @@ import { fyRepository } from '@/repositories/phase1/fyRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { fyInventoryRepository } from '@/repositories/phase2/fyInventoryRepository';
 import { urdPurchaseRepository } from '@/repositories/phase2/urdPurchaseRepository';
+import { fineStockService } from '@/services/phase2/fineStockService';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
 import { phase2VerifyService } from '@/services/phase2/inventoryVerifyService';
@@ -125,7 +127,7 @@ export async function preCloseChecks(
 }
 
 /**
- * Year-End Financial Year close orchestrator (STEP 5.5, v2.59).
+ * Year-End Financial Year close orchestrator (STEP 5.5, v2.62).
  * Acquires LeaseType.WRITE, runs verify outside tx, executes all DB mutations synchronously inside
  * safeTransaction(), releases the lease, and runs one post-commit purgeExpiredAuditLogs() call.
  */
@@ -167,9 +169,13 @@ export async function closeFY(fyId: string, firmId: string): Promise<void> {
       const draftUrds = urdPurchaseRepository.findDraftByFyId(tx, firmId, fyId);
       if (draftUrds.length > 0) throw new Error(ERR.FY_CLOSE_BLOCKED_DRAFT_URDS);
 
-      // Open lot fine weights (RECEIVED + PENDING only, stored fineWeightMg verbatim)
-      const openGoldLotFineMg = fyInventoryRepository.getOpenGoldLotFineWeightMg(tx, firmId);
-      const openSilverLotFineMg = fyInventoryRepository.getOpenSilverLotFineWeightMg(tx, firmId);
+      // Open lot fine weights (RECEIVED + PENDING) + Fine Stock perpetual balance (FIX-P2-FINESTOCK-1 v2.60)
+      const openGoldLotFineMg =
+        fyInventoryRepository.getOpenGoldLotFineWeightMg(tx, firmId) +
+        fineStockService.getBalanceTx(tx, firmId, 'GOLD');
+      const openSilverLotFineMg =
+        fyInventoryRepository.getOpenSilverLotFineWeightMg(tx, firmId) +
+        fineStockService.getBalanceTx(tx, firmId, 'SILVER');
 
       // GAP-I4 + FIX-P2-FYHOOK-1 (v2.39) + FIX-KARIGAR-TESTGAP-1 (v2.19):
       // Supports both canonical v2.59 { GOLD, SILVER } and current Phase 4 flat hook return shapes.

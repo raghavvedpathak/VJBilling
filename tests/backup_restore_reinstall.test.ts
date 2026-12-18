@@ -145,6 +145,9 @@ beforeAll(async () => {
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS loose_stock_events (
     id TEXT PRIMARY KEY, lot_id TEXT NOT NULL, firm_id TEXT NOT NULL, event_type TEXT NOT NULL, piece_count_delta INTEGER NOT NULL, weight_mg_delta INTEGER NOT NULL, purchase_rate_paise INTEGER, wastage_percent REAL, sale_invoice_id TEXT, credit_note_id TEXT, performed_by TEXT NOT NULL, timestamp TEXT NOT NULL
   )`);
+  await _rawClient.execute(`CREATE TABLE IF NOT EXISTS fine_stock_movements (
+    id TEXT PRIMARY KEY, firm_id TEXT NOT NULL, metal TEXT NOT NULL, direction TEXT NOT NULL, fine_weight_mg INTEGER NOT NULL, movement_type TEXT NOT NULL, movement_date TEXT NOT NULL, ref_type TEXT, ref_id TEXT, notes TEXT, created_at TEXT NOT NULL
+  )`);
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS hsn_codes (
     id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, description TEXT NOT NULL, chapter TEXT NOT NULL DEFAULT '71', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
   )`);

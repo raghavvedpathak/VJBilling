@@ -256,7 +256,7 @@ export default function AddURDScreen() {
       const calc = itemCalculations[i];
 
       if (isNaN(grossMg) || grossMg <= 0) {
-        Alert.alert('Validation Error', `Item #${i + 1}: Invalid Gross Weight.`);
+        Alert.alert('Validation Error', `Item #${i + 1}: Invalid Net Weight.`);
         return;
       }
       if (isNaN(purity) || purity <= 0 || purity > 100) {
@@ -489,7 +489,7 @@ export default function AddURDScreen() {
                 </View>
 
                 <GlassInput
-                  label="Gross Weight (Grams) *"
+                  label="Net Weight (Grams) *"
                   placeholder="0.000"
                   keyboardType="decimal-pad"
                   unit="g"
@@ -721,7 +721,7 @@ export default function AddURDScreen() {
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                <Text style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)', fontWeight: '600' }}>Total Gross Weight</Text>
+                <Text style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)', fontWeight: '600' }}>Total Net Weight</Text>
                 <Text style={{ fontSize: 12, color: '#FCFBF8', fontWeight: 'bold', fontFamily: 'monospace' }}>{batchSummary.totalGrossG} g</Text>
               </View>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>

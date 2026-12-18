@@ -88,6 +88,7 @@ export * from './phase2/urdPurchaseService';
 export * from './phase2/inventoryAuditService';
 export * from './phase2/inventoryBackupService';
 export * from './phase2/inventoryRestoreService';
+export * from './phase2/fineStockService';
 
 export * from './phase3/taxMasterService';
 export * from './phase3/accountingTruthService';

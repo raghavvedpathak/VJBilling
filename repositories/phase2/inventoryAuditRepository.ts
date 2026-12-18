@@ -1,5 +1,6 @@
-// repositories/phase2/inventoryAuditRepository.ts — Phase 2 v2.59 Canonical Audit Repository
+// repositories/phase2/inventoryAuditRepository.ts — Phase 2 v2.62 Canonical Audit Repository
 // Dedicated query and filtering layer for Phase 2 inventory-domain audit events.
+// Aligned with FIX-P2-FINESTOCK-1 (v2.60: includes FINE_STOCK_% audit events).
 
 import { eq, and, desc, inArray, or, like } from 'drizzle-orm';
 import db, { db as dbNamed } from '@/db/client';
@@ -26,6 +27,7 @@ export const INVENTORY_AUDIT_EVENT_PREFIXES = [
   'OLD_METAL_%',
   'OLD_GOLD_%',
   'LOOSE_STOCK_%',
+  'FINE_STOCK_%', // FIX-P2-FINESTOCK-1 (v2.60): FINE_STOCK_OPENING_RECORDED & FINE_STOCK_OPENING_REVERSED
   'BARCODE_%',
   'WEIGHT_%',
   'HUID_%',

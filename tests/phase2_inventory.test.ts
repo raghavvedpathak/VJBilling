@@ -42,7 +42,7 @@ jest.mock('@/services/phase1/safeModeService', () => ({
 // ─── IMPORTS ───────────────────────────────────────
 import { db } from '@/db/client';
 import { safeTransaction } from '@/db/safeTransaction';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import {
   categories,
   designs,
@@ -65,6 +65,7 @@ import {
   designPurityThresholds,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
   urdPurchases,
   schemaVersion,
   writerLeases,
@@ -77,8 +78,12 @@ import {
   computeEffectivePricePaisePerGram,
   computeEstTotalCostPaise,
   computeFineGoldChargedMg,
+  fineSqlExpr,
   getDisplayPurity,
+  resolveFineWeightMg,
 } from '@/utils/purity.constants';
+import { fineStockService } from '@/services/phase2/fineStockService';
+import { inventorySearchService } from '@/services/phase2/inventorySearchService';
 import { gemstoneLotService } from '@/services/phase2/gemstoneLotService';
 import { oldMetalLotService } from '@/services/phase2/oldMetalLotService';
 import { inventoryDrillDownService } from '@/services/phase2/inventoryDrillDownService';
@@ -186,6 +191,9 @@ beforeAll(async () => {
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS loose_stock_events (
     id TEXT PRIMARY KEY, lot_id TEXT NOT NULL, firm_id TEXT NOT NULL, event_type TEXT NOT NULL, piece_count_delta INTEGER NOT NULL, weight_mg_delta INTEGER NOT NULL, purchase_rate_paise INTEGER, wastage_percent REAL, sale_invoice_id TEXT, credit_note_id TEXT, performed_by TEXT NOT NULL, timestamp TEXT NOT NULL
   )`);
+  await _rawClient.execute(`CREATE TABLE IF NOT EXISTS fine_stock_movements (
+    id TEXT PRIMARY KEY, firm_id TEXT NOT NULL, metal TEXT NOT NULL, direction TEXT NOT NULL, fine_weight_mg INTEGER NOT NULL, movement_type TEXT NOT NULL, movement_date TEXT NOT NULL, ref_type TEXT, ref_id TEXT, notes TEXT, created_at TEXT NOT NULL
+  )`);
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS hsn_codes (
     id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, description TEXT NOT NULL, chapter TEXT NOT NULL DEFAULT '71', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
   )`);
@@ -208,6 +216,7 @@ beforeEach(async () => {
   fyService.clearFYCloseHooks();
 
   // Child-first FK-safe delete order (FIX-FKON-RESTORE-ORDER-1)
+  await db.delete(fineStockMovements);
   await db.delete(looseStockEvents);
   await db.delete(looseStockLots);
   await db.delete(urdPurchases);
@@ -1514,5 +1523,248 @@ describe('TEST 27 & 28: Check 8, Sequence Repair & Cross-Phase Seams', () => {
       )
     );
     expect(latestReturn?.oldValue).toBe('DAMAGED');
+  });
+});
+
+// ============================================================================
+// TEST 29: FIX-P2-FINESTOCK-1 (v2.60) + FIX-P2-PURCHFINE-1/TEST-1 (v2.61–v2.62)
+// ============================================================================
+describe('TEST 29: Fine Stock Movements (P2-17), PURCHASE_RECEIPT & FY Close', () => {
+  it('records IN/OUT including PURCHASE_RECEIPT, enforces FINE_STOCK_INSUFFICIENT, and includes balance in closeFY()', async () => {
+    const openingId = await fineStockService.recordOpeningFineStock(
+      { metal: 'GOLD', fineWeightMg: 25000, entryDate: '2026-07-01', notes: 'Opening bar' },
+      FIRM_ID
+    );
+
+    // FIX-P2-PURCHFINE-TEST-1 (v2.62): PURCHASE_RECEIPT enters fine stock (IN only)
+    safeTransaction((tx) => {
+      fineStockService.recordInTx(tx, {
+        firmId: FIRM_ID,
+        metal: 'GOLD',
+        fineWeightMg: 15000,
+        movementType: 'PURCHASE_RECEIPT',
+        movementDate: '2026-07-05',
+        refType: 'PURCHASE_INVOICE',
+        refId: 'PINV-BULLION-1',
+      });
+    });
+
+    // Rejects wrong direction & non-positive weights
+    expect(() =>
+      safeTransaction((tx) =>
+        fineStockService.recordOutTx(tx, {
+          firmId: FIRM_ID,
+          metal: 'GOLD',
+          fineWeightMg: 1000,
+          movementType: 'PURCHASE_RECEIPT',
+          movementDate: '2026-07-06',
+        })
+      )
+    ).toThrow(ERR.FINE_STOCK_MOVEMENT_INVALID);
+
+    expect(() =>
+      safeTransaction((tx) =>
+        fineStockService.recordOutTx(tx, {
+          firmId: FIRM_ID,
+          metal: 'GOLD',
+          fineWeightMg: 50000, // exceeds 40000 balance
+          movementType: 'ISSUED_TO_KARIGAR',
+          movementDate: '2026-07-06',
+        })
+      )
+    ).toThrow(ERR.FINE_STOCK_INSUFFICIENT);
+
+    // Valid OUT
+    safeTransaction((tx) => {
+      fineStockService.recordOutTx(tx, {
+        firmId: FIRM_ID,
+        metal: 'GOLD',
+        fineWeightMg: 10000,
+        movementType: 'GIVEN_TO_SUPPLIER',
+        movementDate: '2026-07-07',
+        refType: 'SUPPLIER_PAYMENT',
+        refId: 'SPAY-1',
+      });
+    });
+
+    const balAsOf04 = safeTransaction((tx) =>
+      fineStockService.getBalanceTx(tx, FIRM_ID, 'GOLD', '2026-07-04')
+    );
+    expect(balAsOf04).toBe(25000);
+
+    const balNow = safeTransaction((tx) => fineStockService.getBalanceTx(tx, FIRM_ID, 'GOLD'));
+    expect(balNow).toBe(30000);
+
+    // listMovements newest-first with running balance
+    const list = await fineStockService.listMovements(FIRM_ID, 'GOLD');
+    expect(list.length).toBe(3);
+    expect(list[0].runningBalanceMg).toBe(30000);
+    expect(list[1].movementType).toBe('PURCHASE_RECEIPT');
+    expect(list[1].runningBalanceMg).toBe(40000);
+
+    // Reverse opening entry once; second reversal fails
+    await fineStockService.reverseOpeningFineStock(openingId, 'Entered wrong bar', FIRM_ID);
+    await expect(
+      fineStockService.reverseOpeningFineStock(openingId, 'Duplicate reversal', FIRM_ID)
+    ).rejects.toThrow(ERR.FINE_STOCK_MOVEMENT_INVALID);
+
+    // Remaining balance: 5000mg (15000 PURCHASE_RECEIPT - 10000 GIVEN_TO_SUPPLIER)
+    const extra = await inventoryDrillDownService.getInventoryExtraStockSummary(FIRM_ID);
+    expect(extra.fineStockGold.fineWeightMg).toBe(5000);
+    expect(extra.fineStockSilver.fineWeightMg).toBe(0);
+
+    // closeFY() includes fine stock balance in openGoldLotFineMg / totalOpeningFineMg
+    await fyService.closeFY('mock_fy', FIRM_ID);
+    const fyLogs = await db
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.entityId, 'mock_fy'), eq(auditLogs.eventType, 'FY_CLOSE_FINE_BALANCE')));
+    const parsed = JSON.parse(fyLogs[0].payload || '{}');
+    expect(parsed.fineBalanceComponents.openGoldLotFineMg).toBe(5000);
+    expect(parsed.fineBalanceComponents.totalOpeningFineMg).toBe(5000);
+  });
+});
+
+// ============================================================================
+// TEST 30: FIX-P2-LOTCOST-1 (v2.60, Seam P2-16) — totalAmountPaise on OldMetalLot
+// ============================================================================
+describe('TEST 30: Old Metal Lot totalAmountPaise Cost Basis (P2-16)', () => {
+  it('derives purchaseRatePaise from totalAmountPaise and rejects conflicts/invalid amounts', async () => {
+    const lot = await oldMetalLotService.createOldMetalLot(
+      {
+        receivedFrom: 'Melt Batch #1',
+        receivedDate: '2026-07-15',
+        metal: 'GOLD',
+        grossWeightMg: 10000,
+        purityPercent: 99.5, // rounds to 10000mg fine
+        metalSource: 'MELT_OUTPUT',
+        totalAmountPaise: 7000000, // ₹70,000 for 10g -> ₹7,000/g (700000 paise/g)
+      },
+      FIRM_ID
+    );
+    expect(lot.totalAmountPaise).toBe(7000000);
+    expect(lot.purchaseRatePaise).toBe(700000);
+
+    await expect(
+      oldMetalLotService.createOldMetalLot(
+        {
+          receivedFrom: 'Conflict',
+          receivedDate: '2026-07-15',
+          metal: 'GOLD',
+          grossWeightMg: 10000,
+          purityPercent: 91.6,
+          purchaseRatePaise: 600000,
+          totalAmountPaise: 5000000,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.OLD_METAL_COST_CONFLICT);
+
+    await expect(
+      oldMetalLotService.createOldMetalLot(
+        {
+          receivedFrom: 'Negative',
+          receivedDate: '2026-07-15',
+          metal: 'GOLD',
+          grossWeightMg: 10000,
+          purityPercent: 91.6,
+          totalAmountPaise: -100,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.OLD_METAL_TOTAL_AMOUNT_INVALID);
+  });
+});
+
+// ============================================================================
+// TEST 31 & 32: Seams P2-18/P2-19 & FIX-P2-PURITYSQL-1 (v2.60)
+// ============================================================================
+describe('TEST 31 & 32: Karigar Return Search (P2-18), Item Fine Sums (P2-19) & fineSqlExpr()', () => {
+  it('supports findItemsForKarigarReturn, getByIdForReturnTx, sumFineInStockTx & sumFineCreatedTx', async () => {
+    const goldDesign = await createTestDesign('GOLD', 'SERIALIZED');
+    const silverDesign = await createTestDesign('SILVER', 'SERIALIZED');
+
+    const returnedGold = await itemService.createItem(
+      {
+        designId: goldDesign.id,
+        categoryId: 'CAT_1',
+        hsnCode: '7113',
+        purityPercent: 91.6,
+        purityKarat: 22,
+        grossWeightMg: 10000,
+        metalSource: 'JOB_WORK_RETURN',
+        entryDate: '2026-07-10',
+      },
+      FIRM_ID
+    );
+    await itemService.updateItemStatus(returnedGold.id, FIRM_ID, 'AVAILABLE');
+
+    const openingGold = await itemService.createItem(
+      {
+        designId: goldDesign.id,
+        categoryId: 'CAT_1',
+        hsnCode: '7113',
+        purityPercent: 99.5, // rounds to 5000mg fine
+        purityKarat: 24,
+        grossWeightMg: 5000,
+        metalSource: 'OPENING_BALANCE',
+        entryDate: '2026-07-12',
+      },
+      FIRM_ID
+    );
+    await itemService.updateItemStatus(openingGold.id, FIRM_ID, 'DAMAGED');
+
+    const silverItem = await itemService.createItem(
+      {
+        designId: silverDesign.id,
+        categoryId: 'CAT_1',
+        hsnCode: '7113',
+        purityPercent: 92.5,
+        purityKarat: 0,
+        grossWeightMg: 20000,
+        metalSource: 'JOB_WORK_RETURN',
+        entryDate: '2026-07-12',
+      },
+      FIRM_ID
+    );
+    await itemService.updateItemStatus(silverItem.id, FIRM_ID, 'AVAILABLE');
+
+    const goldReturns = await inventorySearchService.findItemsForKarigarReturn(FIRM_ID, 'GOLD');
+    expect(goldReturns.map((r) => r.itemId)).toEqual([returnedGold.id]);
+
+    const txRow = safeTransaction((tx) => itemRepository.getByIdForReturnTx(tx, returnedGold.id));
+    expect(txRow?.id).toBe(returnedGold.id);
+
+    const fineInStockGold = safeTransaction((tx) =>
+      itemRepository.sumFineInStockTx(tx, FIRM_ID, 'GOLD')
+    );
+    expect(fineInStockGold).toBe(9160 + 5000);
+
+    const openingGoldFine = safeTransaction((tx) =>
+      itemRepository.sumFineCreatedTx(tx, FIRM_ID, 'GOLD', 'OPENING_BALANCE', '2026-07-01', '2026-07-31')
+    );
+    expect(openingGoldFine).toBe(5000);
+  });
+
+  it('fineSqlExpr() matches resolveFineWeightMg() across rounded and standard purities', () => {
+    const expr = fineSqlExpr('weight_mg', 'purity_pct', 'metal');
+    const cases: Array<{ weight: number; purity: number; metal: 'GOLD' | 'SILVER' }> = [
+      { weight: 10000, purity: 99.5, metal: 'GOLD' },
+      { weight: 10000, purity: 99.9, metal: 'GOLD' },
+      { weight: 10000, purity: 99.99, metal: 'GOLD' },
+      { weight: 10000, purity: 91.6, metal: 'GOLD' },
+      { weight: 10000, purity: 99.9, metal: 'SILVER' },
+      { weight: 10000, purity: 99.5, metal: 'SILVER' },
+      { weight: 10000, purity: 92.5, metal: 'SILVER' },
+    ];
+
+    for (const c of cases) {
+      const row = db.get<{ fine: number }>(
+        sql.raw(
+          `SELECT ROUND(${expr}) AS fine FROM (SELECT ${c.weight} AS weight_mg, ${c.purity} AS purity_pct, '${c.metal}' AS metal)`
+        )
+      );
+      expect(row?.fine).toBe(resolveFineWeightMg(c.weight, c.purity, c.metal).fineWeightMg);
+    }
   });
 });

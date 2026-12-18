@@ -1,7 +1,7 @@
-// utils/purity.constants.ts — Phase 2 v2.59 Canonical Purity & Math Utilities
+// utils/purity.constants.ts — Phase 2 v2.62 Canonical Purity & Math Utilities
 // Implements STEP 6.1, RULE-1A-WEIGHT-DISPLAY (v1.54), FIX-24K-PURITY-1 (v1.57),
 // FIX-24KS-DISPLAY-1 (v2.25), FIX-EFFPRICE-PURITYROUND-1 (v2.14), FIX-WAST-NETBASIS-1 (v2.04),
-// FIX-FGC-ROUND-1 (v2.41), and FIX-SILVER-PURITY-1 / IS 2112:2025 (v1.94).
+// FIX-FGC-ROUND-1 (v2.41), FIX-SILVER-PURITY-1 / IS 2112:2025 (v1.94), and FIX-P2-PURITYSQL-1 (v2.60).
 
 import { ERR } from '@/constants/errorCodes';
 
@@ -129,6 +129,14 @@ export function resolveFineWeightMg(
     return { fineWeightMg: trueFineWeightMg, purityRoundingDeltaMg: 0 };
   }
   return { fineWeightMg: netWeightMg, purityRoundingDeltaMg: netWeightMg - trueFineWeightMg };
+}
+
+// FIX-P2-PURITYSQL-1 (v2.60): SQL form of resolveFineWeightMg() generated from PURITY_ROUND_TO_100
+// so Phase 3 and Phase 4 never hand-type the rounding list.
+export function fineSqlExpr(weightCol: string, purityCol: string, metalCol: string): string {
+  const clause = (m: 'GOLD' | 'SILVER') =>
+    PURITY_ROUND_TO_100[m].map((p) => `ABS(${purityCol} - ${p}) < 0.0001`).join(' OR ');
+  return `(CASE WHEN (${metalCol} = 'GOLD' AND (${clause('GOLD')})) OR (${metalCol} = 'SILVER' AND (${clause('SILVER')})) THEN ${weightCol} ELSE ${weightCol} * ${purityCol} / 100.0 END)`;
 }
 
 // UI DISPLAY LAYER ONLY — getDisplayPurity() (Step 6.1 / PURITY-INTAKE-1 v1.21 / FIX-24KS-DISPLAY-1 v2.25)

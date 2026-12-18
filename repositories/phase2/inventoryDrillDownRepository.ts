@@ -1,8 +1,8 @@
-// repositories/phase2/inventoryDrillDownRepository.ts — Phase 2 v2.59 Canonical Repository
+// repositories/phase2/inventoryDrillDownRepository.ts — Phase 2 v2.62 Canonical Repository
 // FEAT-DRILL-DOWN-1 (v1.65), FIX-LOWSTOCK-PURITYGRAIN-1 (v2.13), FEAT-SCREEN-C-SIZE-1 (v2.13),
 // FIX-INVSUMMARY-LOOSE-1 + FIX-DRILLDOWN-LOOSE-1 + FIX-LOWSTOCK-LOOSE-1 (v2.38),
 // FIX-SCREENC-COLS-1 + FIX-ITEMDETAIL-REPRINT-1 + FIX-TIMELINE-FANOUT-1 (v2.41),
-// FIX-OLDMETAL-STAGES-1 (v2.55). All methods are strictly read-only.
+// FIX-OLDMETAL-STAGES-1 (v2.55), and FIX-P2-FINESTOCK-1 QUERY 3 (v2.60). All methods are strictly read-only.
 
 import { sql, eq, and, or, gt, desc, asc, inArray, isNull } from 'drizzle-orm';
 import { db, expoDb } from '@/db/client';
@@ -16,6 +16,7 @@ import {
   oldMetalLots,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
 } from '@/db/schema';
 import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import type {
@@ -52,6 +53,9 @@ export interface InventoryExtraStockSummary {
   meltedSilver: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
   fineGold: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
   fineSilver: { grossWeightMg: number; fineWeightMg: number; lotCount: number };
+  // FIX-P2-FINESTOCK-1 (v2.60, QUERY 3): perpetual fine stock balance from fine_stock_movements only
+  fineStockGold: { fineWeightMg: number };
+  fineStockSilver: { fineWeightMg: number };
   totalOldMetalGrossWeightMg: number;
   totalOldMetalFineWeightMg: number;
   totalOldMetalLotCount: number;
@@ -267,26 +271,52 @@ export const inventoryDrillDownRepository = {
     };
   },
 
-  // --- Inventory Header Extra Stock Summary (FIX-INVSUMMARY-LOOSE-1 v2.38 + FIX-OLDMETAL-STAGES-1 v2.55) ---
-  // QUERY 1: counts every loose lot holding any pieces OR any weight regardless of status (STEP 9-Lite GAP-7).
-  // QUERY 2: positive selection of RECEIVED and PENDING excludes SENT_TO_REFINERY, SENT_TO_MELT,
-  // ISSUED_TO_KARIGAR, SETTLED, VOIDED, and GIVEN_TO_SUPPLIER.
+  // --- Inventory Header Extra Stock Summary (v2.38 + v2.55 + v2.60 QUERY 3) ---
+  // QUERY 1: loose lots holding any pieces or weight.
+  // QUERY 2: on-hand old_metal_lots (RECEIVED, PENDING) grouped by metal + stage.
+  // QUERY 3: perpetual fine_stock_movements balance per metal (legacy REFINERY_OUTPUT lots NOT added here).
   async getInventoryExtraStockSummary(firmId: string): Promise<InventoryExtraStockSummary> {
-    const looseRows = await db
-      .select({
-        metal: looseStockLots.metal,
-        pieceCount: sql<number>`SUM(${looseStockLots.pieceCount})`,
-        totalWeightMg: sql<number>`SUM(${looseStockLots.totalWeightMg})`,
-        lotCount: sql<number>`COUNT(${looseStockLots.id})`,
-      })
-      .from(looseStockLots)
-      .where(
-        and(
-          eq(looseStockLots.firmId, firmId),
-          or(gt(looseStockLots.pieceCount, 0), gt(looseStockLots.totalWeightMg, 0))
+    const [looseRows, onHandLots, fineStockRows] = await Promise.all([
+      db
+        .select({
+          metal: looseStockLots.metal,
+          pieceCount: sql<number>`SUM(${looseStockLots.pieceCount})`,
+          totalWeightMg: sql<number>`SUM(${looseStockLots.totalWeightMg})`,
+          lotCount: sql<number>`COUNT(${looseStockLots.id})`,
+        })
+        .from(looseStockLots)
+        .where(
+          and(
+            eq(looseStockLots.firmId, firmId),
+            or(gt(looseStockLots.pieceCount, 0), gt(looseStockLots.totalWeightMg, 0))
+          )
         )
-      )
-      .groupBy(looseStockLots.metal);
+        .groupBy(looseStockLots.metal),
+
+      db
+        .select({
+          metal: oldMetalLots.metal,
+          metalSource: oldMetalLots.metalSource,
+          grossWeightMg: oldMetalLots.grossWeightMg,
+          fineWeightMg: oldMetalLots.fineWeightMg,
+        })
+        .from(oldMetalLots)
+        .where(
+          and(
+            eq(oldMetalLots.firmId, firmId),
+            inArray(oldMetalLots.status, ['RECEIVED', 'PENDING'])
+          )
+        ),
+
+      db
+        .select({
+          metal: fineStockMovements.metal,
+          fineWeightMg: sql<number>`COALESCE(SUM(CASE ${fineStockMovements.direction} WHEN 'IN' THEN ${fineStockMovements.fineWeightMg} ELSE -${fineStockMovements.fineWeightMg} END), 0)`,
+        })
+        .from(fineStockMovements)
+        .where(eq(fineStockMovements.firmId, firmId))
+        .groupBy(fineStockMovements.metal),
+    ]);
 
     const looseGold = { pieceCount: 0, totalWeightMg: 0, lotCount: 0 };
     const looseSilver = { pieceCount: 0, totalWeightMg: 0, lotCount: 0 };
@@ -300,21 +330,6 @@ export const inventoryDrillDownRepository = {
       if (r.metal === 'GOLD') Object.assign(looseGold, entry);
       else if (r.metal === 'SILVER') Object.assign(looseSilver, entry);
     }
-
-    const onHandLots = await db
-      .select({
-        metal: oldMetalLots.metal,
-        metalSource: oldMetalLots.metalSource,
-        grossWeightMg: oldMetalLots.grossWeightMg,
-        fineWeightMg: oldMetalLots.fineWeightMg,
-      })
-      .from(oldMetalLots)
-      .where(
-        and(
-          eq(oldMetalLots.firmId, firmId),
-          inArray(oldMetalLots.status, ['RECEIVED', 'PENDING'])
-        )
-      );
 
     const buckets: Record<`${Metal}_${OldMetalStage}`, OldMetalStageSummaryRow> = {
       GOLD_OLD: { metal: 'GOLD', stage: 'OLD', grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 },
@@ -349,7 +364,16 @@ export const inventoryDrillDownRepository = {
       totalOldMetalFineWeightMg += fine;
     }
 
-    // Old Gold & Old Silver always shown; Melted & Fine included only while they hold lots (v2.55)
+    const fineStockGold = { fineWeightMg: 0 };
+    const fineStockSilver = { fineWeightMg: 0 };
+
+    for (const r of fineStockRows) {
+      const val = Number(r.fineWeightMg) || 0;
+      if (r.metal === 'GOLD') fineStockGold.fineWeightMg = val;
+      else if (r.metal === 'SILVER') fineStockSilver.fineWeightMg = val;
+    }
+
+    // Old Gold & Old Silver always shown; Melted & legacy Fine lots shown only while lotCount > 0
     const oldMetalByStage: OldMetalStageSummaryRow[] = [
       buckets.GOLD_OLD,
       buckets.SILVER_OLD,
@@ -393,6 +417,8 @@ export const inventoryDrillDownRepository = {
         fineWeightMg: buckets.SILVER_FINE.fineWeightMg,
         lotCount: buckets.SILVER_FINE.lotCount,
       },
+      fineStockGold,
+      fineStockSilver,
       totalOldMetalGrossWeightMg,
       totalOldMetalFineWeightMg,
       totalOldMetalLotCount: onHandLots.length,

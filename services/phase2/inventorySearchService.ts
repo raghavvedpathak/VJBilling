@@ -1,13 +1,17 @@
-// services/phase2/inventorySearchService.ts — Phase 2 v2.34 Canonical Service
-// Step 3 / Step 6 / RED-7 (LIMIT 20) / RED-9 / Step P2-BACKDATE-SIZE (v1.76)
+// services/phase2/inventorySearchService.ts — Phase 2 v2.62 Canonical Service
+// Step 3 / Step 6 / Step 15 / RED-7 (LIMIT 20) / RED-9 / FIX-P2-KRETURNITEM-1 (v2.60, seam P2-18).
 
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { designRepository } from '@/repositories/phase2/designRepository';
-import type { ItemSearchResult, DesignStockResult, Item } from '@/types/phase2/phase2.types';
+import type {
+  ItemSearchResult,
+  DesignStockResult,
+  Item,
+  Metal,
+} from '@/types/phase2/phase2.types';
 import { ERR } from '@/constants/errorCodes';
 
 // --- searchItems (Step 6 / RED-7 LIMIT 20) ---
-// Read-only search query for available stock items matching SKU, barcode, design, category, HUID, or numeric size
 export async function searchItems(firmId: string, query: string): Promise<ItemSearchResult[]> {
   if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
   const trimmedQuery = query?.trim() ?? '';
@@ -16,12 +20,24 @@ export async function searchItems(firmId: string, query: string): Promise<ItemSe
 }
 
 // --- searchDesignStock (Step 3 / RED-7 LIMIT 20) ---
-// Read-only search query for design stock aggregates matching design name, category, or numeric size
-export async function searchDesignStock(firmId: string, query: string): Promise<DesignStockResult[]> {
+export async function searchDesignStock(
+  firmId: string,
+  query: string
+): Promise<DesignStockResult[]> {
   if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
   const trimmedQuery = query?.trim() ?? '';
   if (trimmedQuery.length === 0) return [];
   return designRepository.searchStock(firmId, trimmedQuery);
+}
+
+// --- findItemsForKarigarReturn (STEP 15 / Seam P2-18 — FIX-P2-KRETURNITEM-1, v2.60) ---
+// Read-only: lists AVAILABLE JOB_WORK_RETURN items of one metal not yet booked in karigar_returns.
+export async function findItemsForKarigarReturn(
+  firmId: string,
+  metal: Metal
+): Promise<ItemSearchResult[]> {
+  if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+  return itemRepository.findForKarigarReturn(firmId, metal);
 }
 
 // --- getItemBySku (Exact Single Item SKU / Barcode Lookup) ---
@@ -35,5 +51,6 @@ export async function getItemBySku(firmId: string, sku: string): Promise<Item | 
 export const inventorySearchService = {
   searchItems,
   searchDesignStock,
+  findItemsForKarigarReturn,
   getItemBySku,
 };

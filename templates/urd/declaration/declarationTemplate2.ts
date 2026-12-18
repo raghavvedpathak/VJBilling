@@ -277,7 +277,7 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
         <tr>
           <th style="width: 8%; text-align: center;">Sr. No.</th>
           <th style="width: 42%;">Description of Jewellery</th>
-          <th style="width: 16%; text-align: center;">Gross Weight (g)</th>
+          <th style="width: 16%; text-align: center;">Net Weight (g)</th>
           <th style="width: 16%; text-align: center;">Fine Weight (g)</th>
           <th style="width: 18%; text-align: right;">Value</th>
         </tr>
@@ -344,7 +344,7 @@ export function renderURDTemplate2(params: URDTemplateParams): string {
         <td class="val-cell" style="width: 55%;">${receiptNo}</td>
       </tr>
       <tr>
-        <td class="label-cell">Total Gross Weight (g):</td>
+        <td class="label-cell">Total Net Weight (g):</td>
         <td class="val-cell">${cleanGross} g</td>
       </tr>
       <tr>

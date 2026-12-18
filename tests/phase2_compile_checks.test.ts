@@ -96,13 +96,13 @@ describe('Phase 2 v2.59 Compile-Time Checks & Error Registry Shape', () => {
     expect(true).toBe(true);
   });
 
-  // FIX-STEPT-ERRSPLIT-1 (v2.59): Split error registry shape & zero-overlap invariant
-  it('enforces exact 50 Phase 1 keys, 86 Phase 2 keys, key === value, and zero overlap', () => {
+  // FIX-STEPT-ERRSPLIT-1 (v2.59) + v2.62 (91 Phase 2 keys): Split error registry shape & zero-overlap invariant
+  it('enforces exact 50 Phase 1 keys, 91 Phase 2 keys, key === value, and zero overlap', () => {
     const p1Entries = Object.entries(ERR_PHASE1);
     const p2Entries = Object.entries(ERR_PHASE2);
 
     expect(p1Entries.length).toBe(50);
-    expect(p2Entries.length).toBe(86);
+    expect(p2Entries.length).toBe(91);
 
     for (const [k, v] of p1Entries) {
       expect(v).toBe(k);
@@ -115,11 +115,13 @@ describe('Phase 2 v2.59 Compile-Time Checks & Error Registry Shape', () => {
     const p2Keys = new Set(Object.keys(ERR_PHASE2));
     const overlap = [...p2Keys].filter((k) => p1Keys.has(k));
     expect(overlap).toEqual([]);
-    expect(p1Keys.size + p2Keys.size).toBe(136);
+    expect(p1Keys.size + p2Keys.size).toBe(141);
 
     // Merged ERR exposes every Phase 1 and Phase 2 key
     expect(ERR.FIRM_NOT_FOUND).toBe('FIRM_NOT_FOUND');
     expect(ERR.FY_CLOSE_BLOCKED_DRAFT_URDS).toBe('FY_CLOSE_BLOCKED_DRAFT_URDS');
     expect(ERR.URD_ALREADY_CANCELLED).toBe('URD_ALREADY_CANCELLED');
+    expect(ERR.FINE_STOCK_INSUFFICIENT).toBe('FINE_STOCK_INSUFFICIENT');
+    expect(ERR.OLD_METAL_COST_CONFLICT).toBe('OLD_METAL_COST_CONFLICT');
   });
 });

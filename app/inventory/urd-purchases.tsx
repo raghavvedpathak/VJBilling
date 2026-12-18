@@ -219,7 +219,7 @@ const URDPurchaseRow = memo(({ item, colors, isSelected, isTablet, onSelect }: U
             <View style={s.iconRow}>
               <Scale size={isTablet ? 13 : 11.5} color={colors.vjAccent} style={{ opacity: 0.7 }} />
               <Text style={[s.detailLabel, { color: colors.vjText, fontSize: isTablet ? 11.5 : 9.5 }]}>
-                Gross Wt
+                Net Wt
               </Text>
             </View>
             <Text
@@ -1060,7 +1060,7 @@ export default function URDPurchasesScreen() {
                 <View style={s.modalSummaryRow}>
                   <Text style={[s.modalSummaryLabel, { color: colors.vjText }]}>Weights</Text>
                   <Text style={[s.modalSummaryValue, { color: colors.vjText }]}>
-                    Gross: {formatWeight(confirmingPurchase.grossWeightMg)} · Fine:{' '}
+                    Net: {formatWeight(confirmingPurchase.grossWeightMg)} · Fine:{' '}
                     {formatWeight(confirmingPurchase.fineWeightMg)}
                   </Text>
                 </View>

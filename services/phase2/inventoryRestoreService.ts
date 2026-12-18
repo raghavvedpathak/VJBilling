@@ -1,6 +1,6 @@
-// services/phase2/inventoryRestoreService.ts — Phase 2 Canonical Inventory Restore Service
-// Handles atomic deletion and restoration of Phase 2 jewelry inventory tables in strict dependency order.
-// Automatically registers as an extension handler with Phase 1 backupService/restoreService.
+// services/phase2/inventoryRestoreService.ts — Phase 2 v2.62 Canonical Inventory Restore Service
+// Handles atomic deletion and restoration of all 15 Phase 2 tables in strict FK dependency order
+// (FIX-FKON-RESTORE-ORDER-1 v2.50, FIX-P2-FINESTOCK-1 v2.60).
 
 import {
   categories,
@@ -17,11 +17,15 @@ import {
   urdPurchases,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
 } from '@/db/schema/phase2_inventory';
+import { CANONICAL_HSN_CODES } from '@/db/seed';
 import { registerRestoreHandler } from '@/services/phase1/backupService';
 import db, { db as dbNamed } from '@/db/client';
 
 type DbOrTx = any;
+
+const INSERT_CHUNK_SIZE = 25;
 
 function getDb(customTx?: any): DbOrTx {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
@@ -31,14 +35,29 @@ function getDb(customTx?: any): DbOrTx {
   return (fallback as any)?.db ? (fallback as any).db : fallback;
 }
 
+function getRows(payload: Record<string, any>, key: string): any[] {
+  const direct = payload[key];
+  if (Array.isArray(direct) && direct.length > 0) return direct;
+  const nested = payload.tables?.[key];
+  if (Array.isArray(nested) && nested.length > 0) return nested;
+  return [];
+}
+
+function insertChunked(tx: DbOrTx, table: any, rows: any[]): void {
+  if (!rows.length) return;
+  for (let i = 0; i < rows.length; i += INSERT_CHUNK_SIZE) {
+    tx.insert(table).values(rows.slice(i, i + INSERT_CHUNK_SIZE)).run();
+  }
+}
+
 /**
- * Clears all Phase 2 inventory tables in reverse dependency order (children first).
- * FEAT-LOOSE-STOCK-SALE-1 (v5.35): loose_stock_events -> loose_stock_lots on delete
+ * Clears all 15 Phase 2 inventory tables in reverse dependency order (children first).
  */
 export function clearInventoryData(tx: DbOrTx): void {
   const targetTx = getDb(tx);
 
-  // Child tables deleted before parent tables to respect foreign keys
+  // Child tables deleted before parent tables to satisfy PRAGMA foreign_keys = ON
+  targetTx.delete(fineStockMovements).run();
   targetTx.delete(looseStockEvents).run();
   targetTx.delete(looseStockLots).run();
   targetTx.delete(urdPurchases).run();
@@ -56,79 +75,87 @@ export function clearInventoryData(tx: DbOrTx): void {
 }
 
 /**
- * Inserts all Phase 2 inventory tables in dependency order (parents first).
- * loose_stock_lots after designs, loose_stock_events after items/item_events on insert.
+ * Inserts all 15 Phase 2 inventory tables in dependency order (parents first).
+ * Chunks inserts to stay safely under SQLITE_MAX_VARIABLE_NUMBER on large inventories.
  */
 export function restoreInventoryData(tx: DbOrTx, payload: Record<string, any>): void {
   const targetTx = getDb(tx);
 
   // 1. Categories & Designs
-  if (payload.categories?.length) {
-    targetTx.insert(categories).values(payload.categories).run();
-  }
-  if (payload.designs?.length) {
-    targetTx.insert(designs).values(payload.designs).run();
-  }
-  if (payload.designPurityThresholds?.length) {
-    targetTx.insert(designPurityThresholds).values(payload.designPurityThresholds).run();
-  }
+  insertChunked(targetTx, categories, getRows(payload, 'categories'));
+  insertChunked(targetTx, designs, getRows(payload, 'designs'));
+  insertChunked(targetTx, designPurityThresholds, getRows(payload, 'designPurityThresholds'));
 
-  // 2. Loose stock lots (after designs)
-  if (payload.looseStockLots?.length) {
-    targetTx.insert(looseStockLots).values(payload.looseStockLots).run();
-  }
+  // 2. Loose stock lots (after designs & categories)
+  insertChunked(targetTx, looseStockLots, getRows(payload, 'looseStockLots'));
 
-  // 3. Stones & HSN codes
-  if (payload.stones?.length) {
-    targetTx.insert(stones).values(payload.stones).run();
-  }
-  if (payload.hsnCodes?.length) {
-    targetTx.insert(hsnCodes).values(payload.hsnCodes).run();
+  // 3. Stones & HSN codes (re-seed canonical Chapter 71 HSN codes if restoring a legacy backup without them)
+  insertChunked(targetTx, stones, getRows(payload, 'stones'));
+  const hsnRows = getRows(payload, 'hsnCodes');
+  if (hsnRows.length > 0) {
+    insertChunked(targetTx, hsnCodes, hsnRows);
+  } else {
+    const seededAt = new Date().toISOString();
+    insertChunked(
+      targetTx,
+      hsnCodes,
+      CANONICAL_HSN_CODES.map((h) => ({
+        id: `hsn_${h.code}`,
+        code: h.code,
+        description: h.description,
+        chapter: '71',
+        isActive: 1,
+        createdAt: seededAt,
+      }))
+    );
   }
 
   // 4. Items, Item Events, and Loose Stock Events
-  if (payload.items?.length) {
-    targetTx.insert(items).values(payload.items).run();
-  }
-  if (payload.itemEvents?.length) {
-    targetTx.insert(itemEvents).values(payload.itemEvents).run();
-  }
-  if (payload.looseStockEvents?.length) {
-    targetTx.insert(looseStockEvents).values(payload.looseStockEvents).run();
-  }
+  insertChunked(targetTx, items, getRows(payload, 'items'));
+  insertChunked(targetTx, itemEvents, getRows(payload, 'itemEvents'));
+  insertChunked(targetTx, looseStockEvents, getRows(payload, 'looseStockEvents'));
 
   // 5. Gemstones, Cross-references, Sequence Counters
-  if (payload.gemstoneLots?.length) {
-    targetTx.insert(gemstoneLots).values(payload.gemstoneLots).run();
-  }
-  if (payload.designCategoryMap?.length) {
-    targetTx.insert(designCategoryMap).values(payload.designCategoryMap).run();
-  }
-  if (payload.sequenceCounters?.length) {
-    targetTx.insert(sequenceCounters).values(payload.sequenceCounters).run();
-  }
+  insertChunked(targetTx, gemstoneLots, getRows(payload, 'gemstoneLots'));
+  insertChunked(targetTx, designCategoryMap, getRows(payload, 'designCategoryMap'));
+  insertChunked(targetTx, sequenceCounters, getRows(payload, 'sequenceCounters'));
 
-  // 6. Old Metal Lots (supports backward compatibility with older 'oldGoldLots' backups)
-  const lots = payload.oldMetalLots?.length ? payload.oldMetalLots : payload.oldGoldLots;
-  if (lots?.length) {
-    targetTx.insert(oldMetalLots).values(lots).run();
-  }
+  // 6. Old Metal Lots (supports backward compatibility with legacy 'oldGoldLots' backups)
+  const lots = getRows(payload, 'oldMetalLots');
+  insertChunked(targetTx, oldMetalLots, lots.length > 0 ? lots : getRows(payload, 'oldGoldLots'));
 
-  // 7. URD Purchases
-  if (payload.urdPurchases?.length) {
-    targetTx.insert(urdPurchases).values(payload.urdPurchases).run();
-  }
+  // 7. URD Purchases (after old_metal_lots & financial_years) & Fine Stock Movements
+  insertChunked(targetTx, urdPurchases, getRows(payload, 'urdPurchases'));
+  insertChunked(targetTx, fineStockMovements, getRows(payload, 'fineStockMovements'));
 }
 
+const PHASE2_ARRAY_KEYS = [
+  'categories',
+  'designs',
+  'designPurityThresholds',
+  'stones',
+  'hsnCodes',
+  'items',
+  'itemEvents',
+  'gemstoneLots',
+  'designCategoryMap',
+  'sequenceCounters',
+  'oldMetalLots',
+  'oldGoldLots',
+  'urdPurchases',
+  'looseStockLots',
+  'looseStockEvents',
+  'fineStockMovements',
+] as const;
+
 /**
- * Validates that an inventory backup payload conforms to Phase 2 expectations.
+ * Validates that an inventory backup payload conforms to Phase 2 v2.62 expectations.
  */
 export function validateInventoryPayload(payload: Record<string, any>): boolean {
   if (!payload || typeof payload !== 'object') return false;
-  // If inventory tables are present, check they are arrays
-  if (payload.categories && !Array.isArray(payload.categories)) return false;
-  if (payload.designs && !Array.isArray(payload.designs)) return false;
-  if (payload.items && !Array.isArray(payload.items)) return false;
+  for (const key of PHASE2_ARRAY_KEYS) {
+    if (payload[key] !== undefined && !Array.isArray(payload[key])) return false;
+  }
   return true;
 }
 

@@ -1,8 +1,9 @@
-// services/phase2/oldMetalLotService.ts — Phase 2 v2.59 Canonical Service
+// services/phase2/oldMetalLotService.ts — Phase 2 v2.62 Canonical Service
 // Implements STEP 12.6, 12.6A, 12.6B, P2-7 updateOldMetalLotStatusTx (v2.37), P2-12 metal filters (v2.39),
-// P2-14 createOldMetalLotTx (v2.39), FIX-OLDLOT-LINKGUARD-1 (v2.40),
-// FIX-OLDMETAL-INVENTORY-1 (v2.38), FIX-OLDMETAL-STAGES-1 / FINEISSUE-1 / SUPPLIER-1 (v2.55),
-// FIX-OLDMETAL-SUPPLIER-REV-1 (v2.56), FIX-URD-CANCEL-1 (v2.57).
+// P2-14 createOldMetalLotTx (v2.39), P2-16 totalAmountPaise cost basis (FIX-P2-LOTCOST-1 v2.60),
+// FIX-OLDLOT-LINKGUARD-1 (v2.40), FIX-OLDMETAL-INVENTORY-1 (v2.38),
+// FIX-OLDMETAL-STAGES-1 / FINEISSUE-1 / SUPPLIER-1 (v2.55), FIX-OLDMETAL-SUPPLIER-REV-1 (v2.56),
+// FIX-URD-CANCEL-1 (v2.57), and FIX-P2-STATE-1 (v2.60).
 
 import * as Crypto from 'expo-crypto';
 import { safeTransaction } from '@/db/safeTransaction';
@@ -157,7 +158,7 @@ export async function getPendingRefineryLots(firmId: string): Promise<OldMetalLo
   return oldMetalLotRepository.getPendingRefineryLots(firmId);
 }
 
-// --- findAvailableForIssuance (Seam P2-12 + FIX-OLDMETAL-FINEISSUE-1 v2.55) ---
+// --- findAvailableForIssuance (Seam P2-12; retained for history/legacy lots per FIX-P2-STATE-1 v2.60) ---
 export async function findAvailableForIssuance(
   firmId: string,
   metal?: Metal
@@ -184,7 +185,7 @@ export async function findBySaleInvoiceId(
   return oldMetalLotRepository.findBySaleInvoiceId(firmId, saleInvoiceId);
 }
 
-// --- createOldMetalLotTx (Seam P2-14 — FIX-P2-OLDLOTTX-1 v2.39 + FIX-OLDLOT-LINKGUARD-1 v2.40) ---
+// --- createOldMetalLotTx (Seams P2-14 & P2-16 — v2.39 + v2.40 + FIX-P2-LOTCOST-1 v2.60) ---
 // Synchronous transaction-scoped core. Caller holds Dual Guard and safeTransaction().
 export function createOldMetalLotTx(
   tx: DrizzleTransaction,
@@ -203,6 +204,16 @@ export function createOldMetalLotTx(
     throw new Error(ERR.OLD_METAL_LINK_CONFLICT);
   }
 
+  // FIX-P2-LOTCOST-1 (v2.60, seam P2-16): purchaseRatePaise and totalAmountPaise are mutually exclusive
+  const hasRate = input.purchaseRatePaise !== undefined && input.purchaseRatePaise !== null;
+  const hasTotal = input.totalAmountPaise !== undefined && input.totalAmountPaise !== null;
+  if (hasRate && hasTotal) {
+    throw new Error(ERR.OLD_METAL_COST_CONFLICT);
+  }
+  if (hasTotal && (!Number.isInteger(input.totalAmountPaise) || input.totalAmountPaise! < 0)) {
+    throw new Error(ERR.OLD_METAL_TOTAL_AMOUNT_INVALID);
+  }
+
   // FIX-PURITYROUND-SCOPE-EXPAND-1 (v2.26): applies to ALL metalSource values unconditionally
   const { fineWeightMg, purityRoundingDeltaMg } = resolveFineWeightMg(
     input.grossWeightMg,
@@ -210,9 +221,17 @@ export function createOldMetalLotTx(
     input.metal
   );
 
-  const totalAmountPaise = input.purchaseRatePaise
-    ? Math.round((fineWeightMg / 1000) * input.purchaseRatePaise)
-    : null;
+  let purchaseRatePaise: number | null = null;
+  let totalAmountPaise: number | null = null;
+
+  if (hasTotal) {
+    totalAmountPaise = input.totalAmountPaise!;
+    purchaseRatePaise =
+      fineWeightMg > 0 ? Math.round(totalAmountPaise / (fineWeightMg / 1000)) : null;
+  } else if (hasRate) {
+    purchaseRatePaise = input.purchaseRatePaise!;
+    totalAmountPaise = Math.round((fineWeightMg / 1000) * purchaseRatePaise);
+  }
 
   const sanitizedReceivedFrom = sanitizeText(input.receivedFrom);
   const sanitizedNotes = input.notes ? sanitizeText(input.notes) : null;
@@ -226,7 +245,7 @@ export function createOldMetalLotTx(
     receivedFrom: sanitizedReceivedFrom,
     fineWeightMg,
     purityRoundingDeltaMg,
-    purchaseRatePaise: input.purchaseRatePaise ?? null,
+    purchaseRatePaise,
     totalAmountPaise,
     receivedDate: input.receivedDate,
     grossWeightMg: input.grossWeightMg,

@@ -1,6 +1,7 @@
-// app/settings/audit-logs.tsx — Phase 1 v8.1 & Phase 2 v2.59 Canonical Screen
+// app/settings/audit-logs.tsx — Phase 1 v8.1 & Phase 2 v2.62 Canonical Screen
 // Obeys Step 1 Layer Hierarchy (UI -> auditService -> auditRepository)
-// Aligned with STEP R Audit Viewer Label Requirements (FIX-AUDITLABEL-LOOSE-1, FIX-AUDITLABEL-URD-1).
+// Aligned with STEP R Audit Viewer Label Requirements (FIX-AUDITLABEL-LOOSE-1, FIX-AUDITLABEL-URD-1)
+// and FIX-P2-FINESTOCK-1 (v2.60: FINE_STOCK_OPENING_RECORDED / FINE_STOCK_OPENING_REVERSED).
 
 import React, { useState, useEffect, useMemo, memo, useRef } from 'react';
 import {
@@ -134,6 +135,8 @@ const EVENT_MAPPING: Record<string, string> = {
   ITEM_ENTRY_DATE_CORRECTED: 'Item Entry Date Corrected',
   PHANTOM_ITEM_CREATED: 'Phantom Item Created',
   PHANTOM_RECONCILED: 'Phantom Item Reconciled',
+  FINE_STOCK_OPENING_RECORDED: 'Opening Fine Stock Recorded',
+  FINE_STOCK_OPENING_REVERSED: 'Opening Fine Stock Reversed',
 };
 
 const formatBytes = (bytes?: number): string => {
@@ -155,8 +158,12 @@ const formatCurrencyPaise = (paise?: number): string => {
 
 const formatIsoDateTime = (isoStr?: string, token = 'dd/MM/yyyy'): string => {
   if (!isoStr) return 'N/A';
+  const trimmed = String(isoStr).trim();
   try {
-    const d = parseISO(isoStr);
+    const d = parseISO(trimmed);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return format(d, token);
+    }
     return format(d, `${token}, hh:mm a`);
   } catch {
     return String(isoStr);
@@ -227,6 +234,7 @@ function getEventMeta(type: string, colors: ReturnType<typeof getThemeColors>) {
     type.includes('WEIGHT') ||
     type.includes('HUID') ||
     type.includes('LOOSE_STOCK') ||
+    type.includes('FINE_STOCK') ||
     type.includes('PHANTOM') ||
     type.includes('SKU') ||
     type.includes('BARCODE') ||
@@ -341,6 +349,14 @@ function getHumanSummary(eventType: string, payload: Record<string, any>): strin
       return `Reconciled phantom ${payload.phantomSku || ''} with real stock ${
         payload.realItemSku || ''
       } (${formatWeightMg(payload.netWeightMg)}).`;
+    case 'FINE_STOCK_OPENING_RECORDED':
+      return `Recorded opening ${payload.metal || 'GOLD'} fine stock (${formatWeightMg(
+        payload.fineWeightMg
+      )})${payload.entryDate ? ` dated ${payload.entryDate}` : ''}.`;
+    case 'FINE_STOCK_OPENING_REVERSED':
+      return `Reversed opening ${payload.metal || 'GOLD'} fine stock (${formatWeightMg(
+        payload.fineWeightMg
+      )}). Reason: ${payload.reason || 'Not specified'}.`;
     case 'CATEGORY_CREATED':
       return `Added new product category "${payload.name || 'Category'}" to store master.`;
     case 'DESIGN_CREATED':
@@ -473,6 +489,9 @@ const KEY_LABEL_MAPPING: Record<string, string> = {
   status: 'Current Status',
   oldStatus: 'Previous Status',
   newStatus: 'New Status',
+  entryDate: 'Entry Date',
+  movementId: 'Movement ID',
+  reversalMovementId: 'Reversal Movement ID',
   deletedCount: 'Records Cleaned',
   auditRetentionDays: 'Retention Window',
   executedAt: 'Execution Time',
@@ -814,7 +833,9 @@ const AuditLogItem = memo(
               k === 'firmCode' ||
               k === 'code' ||
               k === 'urdNumber' ||
-              k === 'counterId'
+              k === 'counterId' ||
+              k === 'movementId' ||
+              k === 'reversalMovementId'
             ) {
               formattedVal = String(v);
               isMonospace = true;

@@ -1,6 +1,6 @@
 // types/phase2/phase2.types.ts
-// Phase 2 canonical type definitions — strictly aligned with VJ BILLING Phase 2 v2.59
-// Preserves Phase 3/4 cross-phase seams (P2-1 through P2-15) and Phase 4 ItemEventType extensions.
+// Phase 2 canonical type definitions — strictly aligned with VJ BILLING Phase 2 v2.62
+// Preserves Phase 3/4 cross-phase seams (P2-1 through P2-19) and Phase 4 ItemEventType extensions.
 
 import {
   items,
@@ -16,6 +16,7 @@ import {
   urdPurchases,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
   designCategoryMap,
 } from '@/db/schema';
 
@@ -96,6 +97,50 @@ export type OldGoldStatus = OldMetalLotStatus;
 export type Metal = 'GOLD' | 'SILVER';
 export type URDPurchaseStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELLED'; // FIX-URD-CANCEL-1 (v2.57)
 export type URDMetalType = 'GOLD' | 'SILVER';
+
+// Fine Stock Types — STEP 12.16 (FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61)
+export type FineStockDirection = 'IN' | 'OUT';
+
+export type FineStockInMovementType =
+  | 'REFINERY_RECEIPT'
+  | 'SUPPLIER_PAYMENT_REVERSAL'
+  | 'KARIGAR_RETURN'
+  | 'KARIGAR_ISSUE_REVERSAL'
+  | 'OPENING'
+  | 'PURCHASE_RECEIPT';
+
+export type FineStockOutMovementType =
+  | 'ISSUED_TO_KARIGAR'
+  | 'GIVEN_TO_SUPPLIER'
+  | 'OPENING_REVERSAL';
+
+export type FineStockMovementType = FineStockInMovementType | FineStockOutMovementType;
+
+export type FineStockRefType =
+  | 'REFINERY_BATCH'
+  | 'KARIGAR_ISSUE'
+  | 'KARIGAR_RETURN'
+  | 'SUPPLIER_PAYMENT'
+  | 'FINE_STOCK_MOVEMENT'
+  | 'PURCHASE_INVOICE';
+
+export interface FineStockInput {
+  firmId: string;
+  metal: Metal;
+  fineWeightMg: number;
+  movementType: FineStockMovementType;
+  movementDate: string; // ISO date YYYY-MM-DD
+  refType?: FineStockRefType | string | null;
+  refId?: string | null;
+  notes?: string | null;
+}
+
+export interface RecordOpeningFineStockInput {
+  metal: Metal;
+  fineWeightMg: number;
+  entryDate: string; // ISO date YYYY-MM-DD
+  notes?: string;
+}
 
 // P4-FIX-2 (v1.9) + ALIGN-FIX-1 (v1.11) + FIX-MS-1 (v1.19) + FIX-OLDMETAL-VOID-1 (v2.33)
 export type MetalSource =
@@ -190,7 +235,8 @@ export interface CreateOldMetalLotInput {
   customerId?: string | null;
   saleInvoiceId?: string | null; // Mutually exclusive with urdPurchaseId (OLD_METAL_LINK_CONFLICT)
   urdPurchaseId?: string | null; // Mutually exclusive with saleInvoiceId
-  purchaseRatePaise?: number | null;
+  purchaseRatePaise?: number | null; // Mutually exclusive with totalAmountPaise (OLD_METAL_COST_CONFLICT)
+  totalAmountPaise?: number | null; // FIX-P2-LOTCOST-1 (v2.60, seam P2-16): pooled cost basis (>= 0 integer paise)
   notes?: string | null;
 }
 
@@ -259,6 +305,7 @@ export type OldGoldLot = OldMetalLot;
 export type URDPurchase = typeof urdPurchases.$inferSelect;
 export type LooseStockLot = typeof looseStockLots.$inferSelect;
 export type LooseStockEvent = typeof looseStockEvents.$inferSelect;
+export type FineStockMovement = typeof fineStockMovements.$inferSelect;
 export type DesignCategoryMap = typeof designCategoryMap.$inferSelect;
 export type SequenceCounter = typeof sequenceCounters.$inferSelect;
 export type ItemEvent = typeof itemEvents.$inferSelect;
@@ -277,7 +324,12 @@ export type NewOldGoldLot = NewOldMetalLot;
 export type NewURDPurchase = typeof urdPurchases.$inferInsert;
 export type NewLooseStockLot = typeof looseStockLots.$inferInsert;
 export type NewLooseStockEvent = typeof looseStockEvents.$inferInsert;
+export type NewFineStockMovement = typeof fineStockMovements.$inferInsert;
 export type NewDesignCategoryMap = typeof designCategoryMap.$inferInsert;
+
+export type FineStockMovementWithBalance = FineStockMovement & {
+  runningBalanceMg: number;
+};
 
 // Cross-phase read models — Seams P2-5 (v2.37), P2-8 (v2.37), P2-13 (v2.39)
 export type ItemWithDesign = Item & {
@@ -494,7 +546,7 @@ export interface LowStockDesignPurityVariant {
 
 export type LowStockDesign = LowStockDesignPurityVariant;
 
-// Canonical Phase 2 Audit Payload union (aligned with Phase 2 v2.59 STEP R + backward-compatible legacy events)
+// Canonical Phase 2 Audit Payload union (aligned with Phase 2 v2.62 STEP R — 39 canonical members + legacy compat)
 export type Phase2AuditPayload =
   | { eventType: 'CATEGORY_CREATED'; payload: { categoryId: string; name: string; code: string; restored?: boolean } }
   | { eventType: 'CATEGORY_UPDATED'; payload: { categoryId: string; oldName: string; newName: string } }
@@ -543,6 +595,8 @@ export type Phase2AuditPayload =
   | { eventType: 'LOOSE_STOCK_ADDED'; payload: { lotId: string; designId: string; categoryId: string; pieceCount: number; totalWeightMg: number } }
   | { eventType: 'LOOSE_STOCK_SOLD'; payload: { lotId: string; qtySold: number; weightSoldMg: number; saleInvoiceId: string } }
   | { eventType: 'LOOSE_STOCK_RESTORED'; payload: { lotId: string; qtyReturned: number; weightReturnedMg: number; creditNoteId: string } }
+  | { eventType: 'FINE_STOCK_OPENING_RECORDED'; payload: { movementId: string; metal: Metal; fineWeightMg: number; entryDate: string } } // v2.60 FIX-P2-FINESTOCK-1
+  | { eventType: 'FINE_STOCK_OPENING_REVERSED'; payload: { movementId: string; reversalMovementId: string; metal: Metal; fineWeightMg: number; reason: string } } // v2.60 FIX-P2-FINESTOCK-1
   | { eventType: 'ITEM_EDITED'; payload: { itemId: string; sku: string; changes: Record<string, { old: unknown; new: unknown }>; reason: string | null } }
   | { eventType: 'ITEM_SENT_TO_KARIGAR'; payload: { itemId: string; sku: string; karigarName: string; karigarId?: string | null; reason: string; priorKarigarCount: number } }
   | { eventType: 'ITEM_RETURNED_FROM_KARIGAR'; payload: { itemId: string; sku: string; outcome: string; nextStatus: string; karigarName: string; reason: string | null } }

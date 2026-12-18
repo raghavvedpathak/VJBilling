@@ -364,6 +364,20 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS fine_stock_movements (
+        id TEXT PRIMARY KEY NOT NULL,
+        firm_id TEXT NOT NULL,
+        metal TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        fine_weight_mg INTEGER NOT NULL,
+        movement_type TEXT NOT NULL,
+        movement_date TEXT NOT NULL,
+        ref_type TEXT,
+        ref_id TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS audit_archive_index (
         id TEXT PRIMARY KEY NOT NULL,
         firm_id TEXT NOT NULL,

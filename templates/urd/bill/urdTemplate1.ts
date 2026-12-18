@@ -363,7 +363,7 @@ export function renderURDTemplate1(params: URDTemplateParams): string {
           <th style="width: 4%;">#</th>
           <th style="width: 28%;">Description</th>
           <th style="width: 8%;">HSN</th>
-          <th style="width: 12%;">Gross Wt (g)</th>
+          <th style="width: 12%;">Net Wt (g)</th>
           <th style="width: 10%;">Purity (%)</th>
           <th style="width: 12%;">Fine Wt (g)</th>
           <th style="width: 13%;">Rate (${symbol}/g)</th>

@@ -14,7 +14,8 @@ import { isNotNull, sql } from 'drizzle-orm';
 import { firms, financialYears } from './phase1_core';
 
 // =============================================================================
-// PHASE 2 — INVENTORY TRUTH LAYER (v2.59 SPECIFICATION)
+// PHASE 2 — INVENTORY TRUTH LAYER (v2.62 SPECIFICATION)
+// Aligned with FIX-P2-FINESTOCK-1 (v2.60), FIX-P2-STATE-1 (v2.60), and FIX-P2-PURCHFINE-1 (v2.61).
 // Preserves Phase 4 item_events enum extensions and legacy oldGoldLots alias.
 // =============================================================================
 
@@ -322,6 +323,60 @@ export const looseStockEvents = sqliteTable(
   })
 );
 
+// Fine Stock Movements (STEP 12.16 — FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61)
+// Append-only perpetual fine-metal stock per firm & metal (counted in fine weight at 100%).
+// Consumed by Phase 3 (supplier metal payments & bullion purchase receipts) and Phase 4 (refinery & karigar).
+export const fineStockMovements = sqliteTable(
+  'fine_stock_movements',
+  {
+    id: text('id').primaryKey(),
+    firmId: text('firm_id').notNull(),
+    metal: text('metal', { enum: ['GOLD', 'SILVER'] }).notNull(),
+    direction: text('direction', { enum: ['IN', 'OUT'] }).notNull(),
+    fineWeightMg: integer('fine_weight_mg').notNull(), // integer > 0
+    movementType: text('movement_type', {
+      enum: [
+        'REFINERY_RECEIPT',
+        'SUPPLIER_PAYMENT_REVERSAL',
+        'KARIGAR_RETURN',
+        'KARIGAR_ISSUE_REVERSAL',
+        'OPENING',
+        'PURCHASE_RECEIPT',
+        'ISSUED_TO_KARIGAR',
+        'GIVEN_TO_SUPPLIER',
+        'OPENING_REVERSAL',
+      ],
+    }).notNull(),
+    movementDate: text('movement_date').notNull(), // ISO date YYYY-MM-DD
+    refType: text('ref_type'), // REFINERY_BATCH | KARIGAR_ISSUE | KARIGAR_RETURN | SUPPLIER_PAYMENT | FINE_STOCK_MOVEMENT | PURCHASE_INVOICE
+    refId: text('ref_id'),
+    notes: text('notes'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => ({
+    firmFk: foreignKey({ columns: [table.firmId], foreignColumns: [firms.id] }),
+    metalCheck: check('chk_fine_stock_metal', sql`${table.metal} IN ('GOLD', 'SILVER')`),
+    directionCheck: check('chk_fine_stock_direction', sql`${table.direction} IN ('IN', 'OUT')`),
+    weightCheck: check('chk_fine_stock_weight', sql`${table.fineWeightMg} > 0`),
+    movementTypeCheck: check(
+      'chk_fine_stock_movement_type',
+      sql`${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT','ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL')`
+    ),
+    directionMovementCheck: check(
+      'chk_fine_stock_dir_movement',
+      sql`(${table.direction} = 'IN' AND ${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT')) OR (${table.direction} = 'OUT' AND ${table.movementType} IN ('ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL'))`
+    ),
+    idxFineStockFirmMetalDate: index('idx_fine_stock_firm_metal_date').on(
+      table.firmId,
+      table.metal,
+      table.movementDate
+    ),
+    idxFineStockRef: index('idx_fine_stock_ref')
+      .on(table.movementType, table.refId)
+      .where(isNotNull(table.refId)),
+  })
+);
+
 // Sequence Counters (Step 5)
 export const sequenceCounters = sqliteTable(
   'sequence_counters',
@@ -342,7 +397,7 @@ export const sequenceCounters = sqliteTable(
   })
 );
 
-// Old Metal Lots (FIX-OLDMETAL-VOID-1 v2.33, FIX-FKON-NOFORWARD-1 v2.50, FIX-OLDMETAL-SUPPLIER-1 v2.55)
+// Old Metal Lots (FIX-OLDMETAL-VOID-1 v2.33, FIX-FKON-NOFORWARD-1 v2.50, FIX-OLDMETAL-SUPPLIER-1 v2.55, FIX-P2-STATE-1 v2.60)
 export const oldMetalLots = sqliteTable(
   'old_metal_lots',
   {
@@ -374,7 +429,7 @@ export const oldMetalLots = sqliteTable(
     customerId: text('customer_id'), // Plain TEXT (FIX-FKON-NOFORWARD-1 v2.50)
     saleInvoiceId: text('sale_invoice_id'), // Plain TEXT (FIX-FKON-NOFORWARD-1 v2.50)
     urdPurchaseId: text('urd_purchase_id'), // Plain TEXT — circular FK cut (FIX-FKON-NOFORWARD-1 v2.50)
-    fineWeightMg: integer('fine_weight_mg').notNull().default(0),
+    fineWeightMg: integer('fine_weight_mg').notNull().default(0), // FIX-P2-STATE-1 (v2.60): stored as-bought fine weight (read verbatim by Phase 4 & closeFY)
     purityRoundingDeltaMg: integer('purity_rounding_delta_mg').notNull().default(0),
     purchaseRatePaise: integer('purchase_rate_paise'),
     totalAmountPaise: integer('total_amount_paise'),
@@ -414,7 +469,7 @@ export const urdPurchases = sqliteTable(
     customerAadhaar: text('customer_aadhaar'),
     customerPAN: text('customer_pan'),
     metalType: text('metal_type').notNull(), // 'GOLD' | 'SILVER'
-    grossWeightMg: integer('gross_weight_mg').notNull(),
+    grossWeightMg: integer('gross_weight_mg').notNull(), // FIX-P2-URDNET-1 (v2.60): column name preserved; UI labels as Net Weight (no stone field exists)
     purityPercent: real('purity_percent').notNull(),
     fineWeightMg: integer('fine_weight_mg').notNull(),
     purityRoundingDeltaMg: integer('purity_rounding_delta_mg').notNull().default(0),
@@ -556,6 +611,9 @@ export type NewLooseStockLot = typeof looseStockLots.$inferInsert;
 
 export type LooseStockEvent = typeof looseStockEvents.$inferSelect;
 export type NewLooseStockEvent = typeof looseStockEvents.$inferInsert;
+
+export type FineStockMovement = typeof fineStockMovements.$inferSelect;
+export type NewFineStockMovement = typeof fineStockMovements.$inferInsert;
 
 export type SequenceCounter = typeof sequenceCounters.$inferSelect;
 export type NewSequenceCounter = typeof sequenceCounters.$inferInsert;

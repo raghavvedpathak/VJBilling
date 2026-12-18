@@ -243,7 +243,7 @@ export default function EditURDScreen() {
     const ratePaise = rupeesToPaise(parseCleanFloat(ratePerGram));
 
     if (isNaN(grossMg) || grossMg <= 0) { 
-      Alert.alert('Validation Error', 'Gross weight must be greater than 0.'); 
+      Alert.alert('Validation Error', 'Net weight must be greater than 0.'); 
       return; 
     }
     if (isNaN(purity) || purity <= 0 || purity > 100) { 
@@ -448,7 +448,7 @@ export default function EditURDScreen() {
             </View>
 
             <GlassInput
-              label="Gross Weight (Grams) *"
+              label="Net Weight (Grams) *"
               placeholder="0.000"
               keyboardType="decimal-pad"
               unit="g"

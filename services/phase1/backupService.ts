@@ -1,5 +1,5 @@
 // services/phase1/backupService.ts
-// Phase 1 v8.1 Canonical Implementation
+// Phase 1 v8.1 Canonical Implementation (aligned with Phase 2 v2.62 tables)
 // Implements FIX-V740-1, FIX-V742-3/5/10, FIX-V744-7, FIX-V745-1..3, FIX-V747-3..4, FIX-V81-1, FIX-V81-2
 
 import * as FileSystem from 'expo-file-system/legacy';
@@ -239,7 +239,7 @@ export async function createBackup(
         : [],
       settings: payload.settings ?? [],
 
-      // Phase 2
+      // Phase 2 (all 15 Phase 2 v2.62 tables + bisLogos)
       categories: payload.categories ?? [],
       designs: payload.designs ?? [],
       stones: payload.stones ?? [],
@@ -252,6 +252,8 @@ export async function createBackup(
       looseStockEvents: payload.looseStockEvents ?? [],
       itemEvents: payload.itemEvents ?? [],
       oldMetalLots: payload.oldMetalLots ?? payload.oldGoldLots ?? [],
+      urdPurchases: payload.urdPurchases ?? [],
+      fineStockMovements: payload.fineStockMovements ?? [],
       sequenceCounters: payload.sequenceCounters ?? [],
       bisLogos: payload.bisLogos ?? [],
 

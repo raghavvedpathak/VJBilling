@@ -17,6 +17,7 @@ import {
   urdPurchases,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
 } from '@/db/schema/phase2_inventory';
 import { registerBackupExporter } from '@/services/phase1/backupService';
 import db, { db as dbNamed } from '@/db/client';
@@ -47,6 +48,7 @@ export interface InventoryBackupPayload {
   urdPurchases: (typeof urdPurchases.$inferSelect)[];
   looseStockLots: (typeof looseStockLots.$inferSelect)[];
   looseStockEvents: (typeof looseStockEvents.$inferSelect)[];
+  fineStockMovements: (typeof fineStockMovements.$inferSelect)[];
   [key: string]: any;
 }
 
@@ -70,6 +72,7 @@ export function exportInventoryData(tx: DbOrTx): InventoryBackupPayload {
   const urdPurchasesRows = targetTx.select().from(urdPurchases).all();
   const looseStockLotsRows = targetTx.select().from(looseStockLots).all();
   const looseStockEventsRows = targetTx.select().from(looseStockEvents).all();
+  const fineStockMovementsRows = targetTx.select().from(fineStockMovements).all();
 
   return {
     categories: categoriesRows,
@@ -87,6 +90,7 @@ export function exportInventoryData(tx: DbOrTx): InventoryBackupPayload {
     urdPurchases: urdPurchasesRows,
     looseStockLots: looseStockLotsRows,
     looseStockEvents: looseStockEventsRows,
+    fineStockMovements: fineStockMovementsRows,
   };
 }
 
@@ -104,6 +108,7 @@ export function getInventoryRecordCounts(tx?: DbOrTx): Record<string, number> {
       urdPurchases: targetTx.select().from(urdPurchases).all().length,
       oldMetalLots: targetTx.select().from(oldMetalLots).all().length,
       looseStockLots: targetTx.select().from(looseStockLots).all().length,
+      fineStockMovements: targetTx.select().from(fineStockMovements).all().length,
     };
   } catch {
     return {};

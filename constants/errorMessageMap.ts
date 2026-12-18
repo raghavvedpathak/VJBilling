@@ -1,5 +1,5 @@
 // constants/errorMessageMap.ts — Phase 1–4 Canonical UI Error Message Registry
-// Strictly implements Phase 2 v2.59 STEP EC & Phase 3 STEP E UI Obligation:
+// Strictly implements Phase 2 v2.62 STEP EC & Phase 3 STEP E UI Obligation:
 // "The raw error code string must never be displayed to the shop owner."
 
 import { ERR } from './errorCodes';
@@ -13,7 +13,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.INVALID_TEXT_CONTENT]: 'Text contains invalid characters or unsafe content. Please check and try again.',
   [ERR.PIN_DATA_CORRUPTED]: 'Security PIN data is corrupted. Please reset your PIN in Settings.',
 
-  // --- Phase 2 v2.59 Inventory Truth Layer ---
+  // --- Phase 2 v2.62 Inventory Truth Layer ---
   [ERR.FIRM_ID_REQUIRED]: 'Active firm is required to complete this action.',
   [ERR.FIRM_ID_AND_CATEGORY_ID_REQUIRED]: 'Both firm and category must be specified.',
   [ERR.FIRM_ID_AND_DESIGN_ID_REQUIRED]: 'Both firm and design must be specified.',
@@ -79,7 +79,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.RECONCILE_DESIGN_MISMATCH]: 'The selected item has a different design than the phantom entry. Please select a matching item.',
   [ERR.RECONCILE_WEIGHT_MISMATCH]: "The selected item's weight does not match the phantom entry. Please select a matching item.",
   [ERR.RECONCILE_PURITY_MISMATCH]: "The selected item's purity does not match the phantom entry. Please select a matching item.",
-  // Verify issue codes (not ERR keys — STEP EC v2.59)
+  // Verify issue codes (not ERR keys — STEP EC v2.62)
   FY_CLOSE_BLOCKED_PHANTOM_ITEMS: 'You have unreconciled phantom items. Please reconcile all phantom inventory before closing the financial year.',
   STALE_PHANTOM_ITEMS: 'You have phantom items that have not been reconciled for over 30 days. Please review and reconcile them promptly.',
   SEQUENCE_COUNTER_BEHIND: 'One or more sequence counters are behind the highest issued number. Run counter repair before issuing new numbers.',
@@ -100,13 +100,15 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.OLD_METAL_TYPE_INVALID]: 'Old metal type must be GOLD or SILVER.',
   [ERR.OLD_METAL_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Old metal lot not found for the active firm.',
   [ERR.OLD_METAL_LINK_CONFLICT]: 'An old metal lot cannot link to both a sale invoice and a URD purchase.',
+  [ERR.OLD_METAL_COST_CONFLICT]: 'Specify either a purchase rate per gram or a total cost amount, not both.',
+  [ERR.OLD_METAL_TOTAL_AMOUNT_INVALID]: 'Total cost amount must be a whole number of paise (zero or greater).',
   [ERR.INVALID_LOT_TRANSITION]: 'This old metal lot status change is not permitted.',
   [ERR.ISSUED_TO_KARIGAR_REQUIRES_MELT_OUTPUT]: 'Only melted or refined fine-stage lots can be issued to a karigar.',
   [ERR.URD_NOT_FOUND_OR_WRONG_FIRM]: 'URD purchase not found for the active firm.',
   [ERR.URD_ALREADY_CONFIRMED]: 'This URD purchase is already confirmed.',
   [ERR.URD_NOT_CONFIRMED]: 'Only confirmed URD purchases can be printed.',
   [ERR.URD_CUSTOMER_NAME_REQUIRED]: 'Customer name is required for a URD purchase.',
-  [ERR.URD_GROSS_WEIGHT_INVALID]: 'URD gross weight must be greater than zero.',
+  [ERR.URD_GROSS_WEIGHT_INVALID]: 'URD net weight must be greater than zero.',
   [ERR.URD_PURITY_PERCENT_INVALID]: 'URD purity percentage must be greater than 0 and at most 100.',
   [ERR.URD_RATE_INVALID]: 'URD rate per gram must be greater than zero.',
   [ERR.URD_BANK_ACCOUNT_REQUIRED]: 'Please select a bank account for Bank/UPI payment mode.',
@@ -124,6 +126,11 @@ export const ERROR_MESSAGES: Record<string, string> = {
   [ERR.LOOSE_LOT_NOT_FOUND_OR_WRONG_FIRM]: 'Loose stock lot not found or is depleted.',
   [ERR.LOOSE_LOT_INSUFFICIENT_QUANTITY]: 'Quantity sold exceeds available pieces in this loose stock lot.',
   [ERR.LOOSE_LOT_INSUFFICIENT_WEIGHT]: 'Weight sold exceeds available weight in this loose stock lot.',
+
+  // Fine Stock (v2.60 FIX-P2-FINESTOCK-1)
+  [ERR.FINE_STOCK_INSUFFICIENT]: 'Not enough fine metal in stock for this amount. Record the fine metal receipt first.',
+  [ERR.FINE_STOCK_WEIGHT_INVALID]: 'Fine stock weight must be a whole number of milligrams greater than zero.',
+  [ERR.FINE_STOCK_MOVEMENT_INVALID]: 'This fine stock movement or opening reversal is not valid.',
 
   // --- Phase 3 Step E Canonical User-Facing Error Messages ---
   [ERR.KARIGAR_NOT_FOUND]: 'Karigar not found. Please check the karigar details and try again.',

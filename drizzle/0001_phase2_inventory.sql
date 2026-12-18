@@ -1,7 +1,8 @@
 -- =============================================================================
--- PHASE 2 — INVENTORY TRUTH LAYER MIGRATION (v2.59 ALIGNED)
+-- PHASE 2 — INVENTORY TRUTH LAYER MIGRATION (v2.62 ALIGNED)
 -- PRAGMA foreign_keys = ON safe: zero forward FKs to Phase 3, lot/URD cycle cut.
 -- All CREATE TABLE statements execute before CREATE INDEX statements.
+-- Includes fine_stock_movements (v2.60 FIX-P2-FINESTOCK-1 + v2.61 FIX-P2-PURCHFINE-1).
 -- Does NOT modify schema_version (owned by Phase 3 STEP 21, FIX-SCHEMAVER-OWNER-2).
 -- =============================================================================
 
@@ -290,8 +291,30 @@ CREATE TABLE IF NOT EXISTS `loose_stock_events` (
 );
 --> statement-breakpoint
 
+-- STEP 12.16 (FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61): Append-only fine metal stock
+CREATE TABLE IF NOT EXISTS `fine_stock_movements` (
+	`id` text PRIMARY KEY NOT NULL,
+	`firm_id` text NOT NULL,
+	`metal` text NOT NULL CHECK (`metal` IN ('GOLD', 'SILVER')),
+	`direction` text NOT NULL CHECK (`direction` IN ('IN', 'OUT')),
+	`fine_weight_mg` integer NOT NULL CHECK (`fine_weight_mg` > 0),
+	`movement_type` text NOT NULL CHECK (`movement_type` IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT', 'ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL')),
+	`movement_date` text NOT NULL,
+	`ref_type` text,
+	`ref_id` text,
+	`notes` text,
+	`created_at` text NOT NULL,
+	CHECK (
+		(`direction` = 'IN' AND `movement_type` IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT'))
+		OR
+		(`direction` = 'OUT' AND `movement_type` IN ('ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL'))
+	),
+	FOREIGN KEY (`firm_id`) REFERENCES `firms`(`id`) ON UPDATE no action ON DELETE no action
+);
+--> statement-breakpoint
+
 -- =============================================================================
--- CONSTITUTIONAL TRIGGERS & INDEXES (PHASE 2 v2.59 ALIGNED)
+-- CONSTITUTIONAL TRIGGERS & INDEXES (PHASE 2 v2.62 ALIGNED)
 -- =============================================================================
 
 CREATE TRIGGER IF NOT EXISTS prevent_phantom_stock_id_update BEFORE UPDATE OF phantom_stock_id ON items
@@ -350,6 +373,10 @@ CREATE INDEX IF NOT EXISTS idx_loose_stock_lots_category ON loose_stock_lots(fir
 CREATE INDEX IF NOT EXISTS idx_loose_stock_events_lot ON loose_stock_events(lot_id, timestamp DESC);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_loose_stock_events_firm ON loose_stock_events(firm_id, event_type);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_fine_stock_firm_metal_date ON fine_stock_movements(firm_id, metal, movement_date);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_fine_stock_ref ON fine_stock_movements(movement_type, ref_id) WHERE ref_id IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_designs_firm_active ON designs(firm_id, is_active);
 --> statement-breakpoint
