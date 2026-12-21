@@ -1439,7 +1439,7 @@ export default function AuditLogScreen() {
             animationType="fade"
             transparent={true}
             visible={showExportModal}
-            onRequestClose={() => !isExporting && setShowExportModal(false)}
+            onRequestClose={() => { if (!isExporting) setShowExportModal(false); }}
           >
             <View style={s.modalBackdrop}>
               <View

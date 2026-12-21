@@ -413,7 +413,7 @@ export default function DraftsScreen() {
         visible={!!deleteTarget}
         transparent
         animationType="fade"
-        onRequestClose={() => !isDeleting && setDeleteTarget(null)}
+        onRequestClose={() => { if (!isDeleting) setDeleteTarget(null); }}
       >
         <TouchableOpacity
           style={s.modalOverlayCenter}

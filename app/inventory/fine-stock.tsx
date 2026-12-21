@@ -398,7 +398,7 @@ export default function FineStockScreen() {
         visible={showOpeningModal}
         transparent
         animationType="fade"
-        onRequestClose={() => !isSubmitting && setShowOpeningModal(false)}
+        onRequestClose={() => { if (!isSubmitting) setShowOpeningModal(false); }}
       >
         <TouchableOpacity
           style={s.modalOverlay}
@@ -477,7 +477,7 @@ export default function FineStockScreen() {
         visible={!!reversingMovement}
         transparent
         animationType="fade"
-        onRequestClose={() => !isSubmitting && setReversingMovement(null)}
+        onRequestClose={() => { if (!isSubmitting) setReversingMovement(null); }}
       >
         <TouchableOpacity
           style={s.modalOverlay}

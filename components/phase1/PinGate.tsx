@@ -42,7 +42,7 @@ export function PinGate({ onSuccess }: { onSuccess: () => void }) {
   const [isPinVisible, setIsPinVisible] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const lockoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const checkInitialState = () => {

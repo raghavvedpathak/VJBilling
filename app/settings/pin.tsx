@@ -57,7 +57,7 @@ export default function PinSettingsScreen() {
   const [error, setError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
   const activeTheme = appSettingsStore((s) => s.theme);
   const colors = getThemeColors(activeTheme);

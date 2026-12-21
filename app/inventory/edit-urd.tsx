@@ -692,7 +692,7 @@ export default function EditURDScreen() {
         visible={showCancelModal}
         transparent
         animationType="fade"
-        onRequestClose={() => !isCancelling && setShowCancelModal(false)}
+        onRequestClose={() => { if (!isCancelling) setShowCancelModal(false); }}
       >
         <TouchableOpacity
           style={s.modalOverlayCenter}

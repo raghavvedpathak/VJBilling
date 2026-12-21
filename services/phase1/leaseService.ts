@@ -1,9 +1,7 @@
-// services/phase1/leaseService.ts — Phase 1 v8.1 + Phase 2 v2.59 FIX-WRITELEASE-GUARD-1
+// services/phase1/leaseService.ts — Phase 1 v8.2 + Phase 2 v2.59 FIX-WRITELEASE-GUARD-1
 // Concurrency guard — session-scoped writer leases.
-// v5.1 S2 Gap: Heartbeat at half-TTL to extend lease during long operations.
-// v7.18 / v7.20 / v7.40 FIX-V740-3 & FIX-V740-8: Repository Sync Contract & safeTransaction().
-// v7.46 FIX-V746-3 / v7.47 FIX-V747-3: Optional ttlMinutes on acquireLease() and startLeaseHeartbeat().
-// Phase 2 v2.59 FIX-WRITELEASE-GUARD-1: LeaseType.WRITE guard removed to unblock closeFY() (STEP 5.5).
+// v8.2 FIX-V82-1: Bind ISO-8601 now() instead of SQLite datetime('now') in expires_at comparisons.
+// Phase 2 v2.59 FIX-WRITELEASE-GUARD-1: LeaseType.WRITE permitted for closeFY() (STEP 5.5).
 
 import * as Crypto from 'expo-crypto';
 import { eq, sql } from 'drizzle-orm';
@@ -40,16 +38,16 @@ let currentTtlMinutes: number = LEASE_TTL_MINUTES;
 
 export const leaseService = {
   /**
-   * Throws if any non-expired lease exists in the DB using SQLite engine clock.
-   * Always queries writer_leases directly (Step 8, v2.4 G01).
+   * Throws if any non-expired lease exists in the DB (FIX-V82-1: bound ISO-8601 now()).
    */
   async assertNoActiveLease(): Promise<void> {
     const targetDb = getDb();
+    const nowIso = now();
 
     const query = targetDb
       .select()
       .from(writerLeases)
-      .where(sql`${writerLeases.expiresAt} > datetime('now')`)
+      .where(sql`${writerLeases.expiresAt} > ${nowIso}`)
       .limit(1);
 
     const existing = typeof query.all === 'function' ? query.all() : await query;
@@ -61,8 +59,6 @@ export const leaseService = {
 
   /**
    * Acquires a named writer lease (including LeaseType.WRITE for Phase 2 closeFY()).
-   * Atomic insertion inside safeTransaction per Phase 1 Step 8 & FIX-V740-8.
-   * v7.47 FIX-V747-3: ttlMinutes support (15 min for background backup, 5 min default).
    */
   async acquire(
     type: string,
@@ -82,7 +78,6 @@ export const leaseService = {
     const currentTime = now();
     const expiresAt = addMinutes(new Date(), ttlMinutes).toISOString();
 
-    // Step 8, v7.20 FIX-V720-1 & v7.40 FIX-V740-8: Synchronous transaction execution
     safeTransaction((tx) => {
       leaseRepository.insert(tx, {
         id: leaseId,
@@ -94,7 +89,6 @@ export const leaseService = {
       });
     });
 
-    // SETSTATE-OUTSIDE-TX COROLLARY: Update Zustand store strictly AFTER transaction commits
     useLeaseStore.setState({
       activeLease: {
         id: leaseId,
@@ -108,9 +102,6 @@ export const leaseService = {
     return leaseId;
   },
 
-  /**
-   * Releases a lease by ID and clears store.
-   */
   async release(leaseId: string): Promise<void> {
     this.stopHeartbeat();
     const targetDb = getDb();
@@ -127,14 +118,12 @@ export const leaseService = {
     }
   },
 
-  /**
-   * Deletes all expired leases from DB.
-   */
   async purgeExpired(): Promise<void> {
     const targetDb = getDb();
+    const nowIso = now();
     const delQuery = targetDb
       .delete(writerLeases)
-      .where(sql`${writerLeases.expiresAt} <= datetime('now')`);
+      .where(sql`${writerLeases.expiresAt} <= ${nowIso}`);
     if (typeof delQuery.run === 'function') {
       delQuery.run();
     } else {
@@ -157,31 +146,25 @@ export const leaseService = {
     }
   },
 
-  /**
-   * Returns the current non-expired lease from DB, or null.
-   */
   async getActiveLease() {
     const targetDb = getDb();
+    const nowIso = now();
     const query = targetDb
       .select()
       .from(writerLeases)
-      .where(sql`${writerLeases.expiresAt} > datetime('now')`)
+      .where(sql`${writerLeases.expiresAt} > ${nowIso}`)
       .limit(1);
     const active = typeof query.all === 'function' ? query.all() : await query;
 
     return active && active.length > 0 ? active[0] : null;
   },
 
-  // ============================================================================
-  // HEARTBEAT MECHANISM (HARDENING 3 + v7.47 FIX-V747-3)
-  // ============================================================================
-
   startHeartbeat(leaseId: string, ttlMinutes: number = LEASE_TTL_MINUTES): void {
     currentLeaseId = leaseId;
     currentTtlMinutes = ttlMinutes;
     this.clearTimers();
 
-    const intervalMs = Math.floor((ttlMinutes * 60 * 1000) / 2); // fires at half-TTL
+    const intervalMs = Math.floor((ttlMinutes * 60 * 1000) / 2);
     heartbeatTimer = setInterval(() => {
       void this.pushHeartbeat();
     }, intervalMs);

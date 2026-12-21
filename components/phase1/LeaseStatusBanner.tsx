@@ -67,7 +67,7 @@ export function LeaseStatusBanner() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
-      if (appState.match(/inactive|background/) && nextAppState === 'active') {
+      if (appState?.match(/inactive|background/) && nextAppState === 'active') {
         setLeaseState((prev) => ({ ...prev, status: 'CHECKING' }));
         checkLease();
       }

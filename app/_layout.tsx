@@ -1,8 +1,10 @@
 /* eslint-disable no-restricted-imports */
 // ================================================================
-// app/_layout.tsx — Phase 1 v8.0 & Phase 2–4 Canonical Layout & Bootloader
-// Call Order (FIX-V741-3): 1. assertCryptoAvailable() -> 2. PIN Gate -> 3. Step 0 Snapshot -> 4. Bootstrap
-// Implements FIX-VSEC-3, FIX-VSEC-12, FIX-V729-1/2, FIX-V741-1..3, FIX-V7411-13, FIX-V745-4
+// app/_layout.tsx — Phase 1 v8.2 & Phase 2–4 Canonical Layout & Bootloader
+// Call Order (FIX-V741-3, FIX-V82-8):
+//   1. initEncryptedStorage() + assertCryptoAvailable()
+//   2. PIN Gate
+//   3. Step 0 Snapshot -> 4. Bootstrap
 // ================================================================
 
 import { useEffect, useState, useRef } from 'react';
@@ -14,6 +16,7 @@ import * as Notifications from 'expo-notifications';
 import { useDatabase } from '@/db/client';
 import { bootstrapService } from '@/services/phase1/bootstrapService';
 import { assertCryptoAvailable } from '@/utils/backupCrypto';
+import { initEncryptedStorage } from '@/utils/storage';
 import './global.css';
 import { ShieldOff } from 'lucide-react-native';
 
@@ -70,17 +73,18 @@ export default function RootLayout() {
 }
 
 function RootBootloader({ colors }: { colors: any }) {
-  // 0. FIX-V741-3: Crypto preflight runs BEFORE the PIN gate
-  const [cryptoState, setCryptoState] = useState<'CHECKING' | 'OK' | 'UNAVAILABLE'>('CHECKING');
+  // 0. FIX-V741-3 & FIX-V82-8: Unlock encrypted MMKV + verify crypto BEFORE reading PIN state
+  const [preflightState, setPreflightState] = useState<'CHECKING' | 'OK' | 'UNAVAILABLE'>(
+    'CHECKING'
+  );
   const [cryptoErrorMsg, setCryptoErrorMsg] = useState<string | null>(null);
 
-  // 1. Step 16 Flow: PIN Gate evaluated after crypto preflight, BEFORE Step 0 Snapshot
-  const [pinPassed, setPinPassed] = useState<boolean>(() => !isPinSet() && isPinSkipped());
+  // 1. Evaluated ONLY after preflightState === 'OK' (so isPinSet/isPinSkipped read encrypted MMKV)
+  const [pinPassed, setPinPassed] = useState<boolean>(false);
 
   const [snapshotDone, setSnapshotDone] = useState(false);
-  // Gated: database migrations strictly execute AFTER crypto + PIN + Step 0 snapshot complete
   const { isLoaded, error: dbError } = useDatabase(
-    cryptoState === 'OK' && pinPassed && snapshotDone
+    preflightState === 'OK' && pinPassed && snapshotDone
   );
   const [bootstrapResult, setBootstrapResult] = useState<BootstrapResult>(null);
   const pendingNotificationRouteRef = useRef<string | null>(null);
@@ -90,19 +94,24 @@ function RootBootloader({ colors }: { colors: any }) {
     setHasMounted(true);
   }, []);
 
-  // Step 0a (FIX-V741-3): Run assertCryptoAvailable() before touching PIN or data
+  // Step 0a: Initialize AES-256 encrypted MMKV and run crypto preflight before PIN Gate
   useEffect(() => {
     let cancelled = false;
-    assertCryptoAvailable()
-      .then(() => {
-        if (!cancelled) setCryptoState('OK');
-      })
-      .catch((err: any) => {
-        if (!cancelled) {
-          setCryptoErrorMsg(err?.message ?? String(err));
-          setCryptoState('UNAVAILABLE');
+    (async () => {
+      await assertCryptoAvailable();
+      await initEncryptedStorage();
+      if (!cancelled) {
+        if (!isPinSet() && isPinSkipped()) {
+          setPinPassed(true);
         }
-      });
+        setPreflightState('OK');
+      }
+    })().catch((err: any) => {
+      if (!cancelled) {
+        setCryptoErrorMsg(err?.message ?? String(err));
+        setPreflightState('UNAVAILABLE');
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -145,16 +154,9 @@ function RootBootloader({ colors }: { colors: any }) {
     };
   }, [bootstrapResult]);
 
-  // Re-verify PIN skip state on mount
+  // 1. STEP 0: PRE-MIGRATION SNAPSHOT (Executes ONLY after preflight + PIN pass)
   useEffect(() => {
-    if (cryptoState === 'OK' && !pinPassed && !isPinSet() && isPinSkipped()) {
-      setPinPassed(true);
-    }
-  }, [cryptoState, pinPassed]);
-
-  // 1. STEP 0: PRE-MIGRATION SNAPSHOT (Executes ONLY after crypto preflight + PIN pass)
-  useEffect(() => {
-    if (cryptoState !== 'OK' || !pinPassed) return;
+    if (preflightState !== 'OK' || !pinPassed) return;
 
     let isCancelled = false;
     const executeStep0Snapshot = async () => {
@@ -168,11 +170,11 @@ function RootBootloader({ colors }: { colors: any }) {
     return () => {
       isCancelled = true;
     };
-  }, [cryptoState, pinPassed]);
+  }, [preflightState, pinPassed]);
 
-  // 2. STEPS 1–12: APP BOOTSTRAP ENGINE (Executes after Snapshot & Migrations complete)
+  // 2. STEPS 1–12: APP BOOTSTRAP ENGINE
   useEffect(() => {
-    if (!hasMounted || cryptoState !== 'OK' || !pinPassed || !snapshotDone) return;
+    if (!hasMounted || preflightState !== 'OK' || !pinPassed || !snapshotDone) return;
 
     if (dbError) {
       setBootstrapResult('DATABASE_ERROR');
@@ -191,7 +193,7 @@ function RootBootloader({ colors }: { colors: any }) {
     };
 
     void runBootstrap();
-  }, [isLoaded, dbError, cryptoState, pinPassed, snapshotDone, hasMounted]);
+  }, [isLoaded, dbError, preflightState, pinPassed, snapshotDone, hasMounted]);
 
   // 3. TARGET ROUTING (Step 16 Formal Decision Tree)
   useEffect(() => {
@@ -217,12 +219,12 @@ function RootBootloader({ colors }: { colors: any }) {
     return () => clearTimeout(timer);
   }, [bootstrapResult, hasMounted]);
 
-  const showCryptoChecking = cryptoState === 'CHECKING';
-  const showCryptoUnavailable = cryptoState === 'UNAVAILABLE';
-  const showPinGate = cryptoState === 'OK' && !pinPassed;
-  const showSnapshotLoading = cryptoState === 'OK' && pinPassed && !snapshotDone;
+  const showCryptoChecking = preflightState === 'CHECKING';
+  const showCryptoUnavailable = preflightState === 'UNAVAILABLE';
+  const showPinGate = preflightState === 'OK' && !pinPassed;
+  const showSnapshotLoading = preflightState === 'OK' && pinPassed && !snapshotDone;
   const showBootstrapLoading =
-    cryptoState === 'OK' &&
+    preflightState === 'OK' &&
     pinPassed &&
     snapshotDone &&
     (!isLoaded || bootstrapResult === null);
@@ -241,9 +243,9 @@ function RootBootloader({ colors }: { colors: any }) {
 
   return (
     <>
-      <StatusBar barStyle="dark-content" backgroundColor={colors.vjBg} />
+      {/* Expo SDK 58 / RN 0.88 edge-to-edge: omit removed backgroundColor/translucent props */}
+      <StatusBar barStyle="dark-content" />
 
-      {/* 1. Stack is ALWAYS mounted to preserve React Fiber hooks */}
       <View style={{ flex: 1 }}>
         <Stack
           screenOptions={{
@@ -259,7 +261,6 @@ function RootBootloader({ colors }: { colors: any }) {
         </Stack>
       </View>
 
-      {/* 2. OVERLAY Container */}
       {showOverlay && (
         <View
           style={[

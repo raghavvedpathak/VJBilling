@@ -1,10 +1,12 @@
-// repositories/phase1/leaseRepository.ts
+// repositories/phase1/leaseRepository.ts — Phase 1 v8.2
 // Strict DB access layer for writer_leases table.
 // Synchronous JSI execution under Repository Sync Contract.
+// FIX-V82-1: Bind ISO-8601 now() instead of SQLite datetime('now').
 
 import { eq, sql } from 'drizzle-orm';
 import db, { db as dbNamed } from '@/db/client';
 import { writerLeases } from '@/db/schema';
+import { now } from '@/utils/now';
 
 type DbOrTx = any;
 
@@ -52,14 +54,15 @@ export const leaseRepository = {
   },
 
   /**
-   * Returns the first active (non-expired) lease from DB using SQLite's native datetime('now').
+   * Returns the first active (non-expired) lease from DB using bound ISO-8601 now() (FIX-V82-1).
    */
   getActiveLease(tx?: DbOrTx): any {
     const targetTx = getDb(tx);
+    const nowIso = now();
     const result = targetTx
       .select()
       .from(writerLeases)
-      .where(sql`${writerLeases.expiresAt} > datetime('now')`)
+      .where(sql`${writerLeases.expiresAt} > ${nowIso}`)
       .limit(1)
       .get();
 

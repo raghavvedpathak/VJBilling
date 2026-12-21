@@ -68,7 +68,7 @@ export function GlassInput({
   onBlur,
   onSubmitEditing,
 }: GlassInputProps) {
-  const inputRef = React.useRef<TextInput>(null);
+  const inputRef = React.useRef<React.ComponentRef<typeof TextInput>>(null);
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const colors = getThemeColors(activeTheme);
   const isDark = activeTheme === 'dark';

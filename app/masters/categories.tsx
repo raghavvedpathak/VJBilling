@@ -444,7 +444,7 @@ export default function CategoriesScreen() {
       </Modal>
 
       {/* Confirm Delete Modal */}
-      <Modal visible={!!confirmDelete} transparent animationType="fade" onRequestClose={() => !isDeleting && setConfirmDelete(null)}>
+      <Modal visible={!!confirmDelete} transparent animationType="fade" onRequestClose={() => { if (!isDeleting) setConfirmDelete(null); }}>
         <TouchableOpacity 
           style={s.modalOverlayCenter}
           activeOpacity={1}

@@ -47,7 +47,9 @@ export async function initBackupNotifications(): Promise<void> {
   if (Platform.OS === 'android') {
     await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
       name: 'Backup alerts',
+      // eslint-disable-next-line import/namespace
       importance: Notifications.AndroidImportance.HIGH,
+      // eslint-disable-next-line import/namespace
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
       lightColor: '#D4AF37',
       enableLights: true,

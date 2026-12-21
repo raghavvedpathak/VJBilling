@@ -18,7 +18,7 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
     if (!warnEnabled || !isDirty) return;
 
     // Intercept Expo Router back navigation
-    const sub = navigation.addListener('beforeRemove', (e: any) => {
+    const sub = (navigation as any).addListener('beforeRemove', (e: any) => {
       e.preventDefault();
       setPendingAction(e.data.action);
       setShowModal(true);

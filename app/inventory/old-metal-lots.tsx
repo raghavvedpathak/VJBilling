@@ -714,7 +714,7 @@ export default function OldMetalLotsScreen() {
         visible={!!selectedLot}
         transparent
         animationType="fade"
-        onRequestClose={() => !updating && setSelectedLot(null)}
+        onRequestClose={() => { if (!updating) setSelectedLot(null); }}
       >
         <TouchableOpacity
           style={s.modalOverlay}

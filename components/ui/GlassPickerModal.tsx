@@ -389,7 +389,7 @@ export function GlassPickerModal({
                         <Text style={styles.clearOptionText}>Clear Selection</Text>
                       </TouchableOpacity>
                     </View>
-                  ) : null
+                  ) : undefined
                 }
                 ListEmptyComponent={
                   options.length === 0 ? (

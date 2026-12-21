@@ -1,29 +1,32 @@
-# Add project specific ProGuard rules here.
-# By default, the flags in this file are appended to flags specified
-# in /usr/local/Cellar/android-sdk/24.3.3/tools/proguard/proguard-android.txt
-# You can edit the include path and order by changing the proguardFiles
-# directive in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# VJ Billing — ProGuard / R8 Keep Rules (Expo SDK 58 / RN 0.88 Release Minification)
 
-# react-native-reanimated
+# React Native & Reanimated
 -keep class com.swmansion.reanimated.** { *; }
+-keep class com.swmansion.worklets.** { *; }
 -keep class com.facebook.react.** { *; }
--keep class expo.modules.sqlite.** { *; }
 
-# react-native-mmkv (JSI native bindings)
+# SQLite & SQLCipher JNI bindings (FIX-V740-13)
+-keep class expo.modules.sqlite.** { *; }
+-keep class net.zetetic.** { *; }
+-keep class org.sqlite.** { *; }
+
+# react-native-mmkv v4 (AES-256 Nitro JSI — FIX-V82-8)
 -keep class com.tencent.mmkv.** { *; }
 -keep class com.reactnativemmkv.** { *; }
 
-# react-native-nitro-modules & react-native-quick-crypto (Nitro JSI)
+# react-native-nitro-modules & react-native-quick-crypto (Nitro JSI — FIX-V82-4)
 -keep class com.margelo.nitro.** { *; }
 -keep class com.quickcrypto.** { *; }
 
-# react-native-screens
--keep class com.swmansion.rnscreens.** { *; }
+# WorkManager & Expo Background Task / Notifications
+-keep class * extends androidx.work.Worker { *; }
+-keep class * extends androidx.work.CoroutineWorker { *; }
+-keep class expo.modules.backgroundtask.** { *; }
+-keep class expo.modules.taskmanager.** { *; }
+-keep class expo.modules.notifications.** { *; }
 
-# react-native-svg
+# Screens & SVG
+-keep class com.swmansion.rnscreens.** { *; }
 -keep class com.horcrux.svg.** { *; }
 
 # Expo Native Modules

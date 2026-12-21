@@ -7,11 +7,6 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
-    "notification": {
-      "icon": "./assets/notification-icon.png",
-      "color": "#D4AF37"
-    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.vjbilling.app",
@@ -62,7 +57,7 @@
         {
           "android": {
             "minSdkVersion": 24,
-            "compileSdkVersion": 36,
+            "compileSdkVersion": 37,
             "targetSdkVersion": 35,
             "enableProguardInReleaseBuilds": true,
             "packagingOptions": {
@@ -85,7 +80,9 @@
           "cameraPermission": "VJ Billing requires camera access to scan jewelry barcodes, HUID tags, and capture document photos."
         }
       ],
-      "expo-mail-composer"
+      "expo-mail-composer",
+      "expo-status-bar",
+      "react-native-quick-crypto"
     ],
     "extra": {
       "router": {},

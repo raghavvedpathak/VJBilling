@@ -1,4 +1,4 @@
-// components/TwoToneWrapper.tsx — Phase 2 v2.11 Canonical Component
+// components/common/TwoToneWrapper.tsx — Expo SDK 58 / RN 0.88 Canonical Component
 
 import React from 'react';
 import { View, Text, StatusBar, TouchableOpacity, useWindowDimensions } from 'react-native';
@@ -18,13 +18,19 @@ interface TwoToneWrapperProps {
   headerContent?: React.ReactNode;
 }
 
-export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction, headerContent }: TwoToneWrapperProps) {
+export function TwoToneWrapper({
+  title,
+  children,
+  showBack,
+  actionIcon,
+  onAction,
+  headerContent,
+}: TwoToneWrapperProps) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const isTablet = width >= 768 || Math.min(width, height) >= 600;
 
-  // Reactive subscription ensures component re-renders instantly on theme change from Settings
   const activeTheme = appSettingsStore((s) => s.theme);
   const colors = getThemeColors(activeTheme);
 
@@ -35,18 +41,17 @@ export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.vjBg }}>
-      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
+      <StatusBar barStyle="light-content" />
 
-      {/* UPPER ZONE: Header */}
-      <View 
-        style={{ 
-          backgroundColor: colors.vjHeaderBg || '#7A2200', 
+      <View
+        style={{
+          backgroundColor: colors.vjHeaderBg || '#7A2200',
           paddingTop: insets.top,
           borderBottomWidth: 1,
           borderBottomColor: colors.glassHeaderRim || 'rgba(255, 255, 255, 0.14)',
         }}
       >
-        <View 
+        <View
           className="w-full self-center px-4 pt-2 pb-6"
           style={{ maxWidth: isTablet ? 920 : undefined }}
         >
@@ -54,7 +59,7 @@ export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction
             <View className="flex-row items-center justify-between mb-4 mt-2">
               <View className="flex-row items-center gap-4 flex-1 mr-4">
                 {showBack && (
-                  <TouchableOpacity 
+                  <TouchableOpacity
                     onPress={handleBack}
                     className="h-10 w-10 rounded-full bg-white/15 border border-white/25 justify-center items-center"
                     activeOpacity={0.7}
@@ -63,14 +68,18 @@ export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction
                   </TouchableOpacity>
                 )}
                 {title && (
-                  <Text className="text-3xl font-bold tracking-tight flex-shrink" style={{ color: colors.vjBg }} numberOfLines={1}>
+                  <Text
+                    className="text-3xl font-bold tracking-tight flex-shrink"
+                    style={{ color: colors.vjBg }}
+                    numberOfLines={1}
+                  >
                     {title}
                   </Text>
                 )}
               </View>
               {actionIcon && (
-                <TouchableOpacity 
-                  onPress={onAction} 
+                <TouchableOpacity
+                  onPress={onAction}
                   className="h-10 w-10 rounded-full bg-white/15 border border-white/25 justify-center items-center"
                   activeOpacity={0.7}
                 >
@@ -84,10 +93,9 @@ export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction
         </View>
       </View>
 
-      {/* LOWER ZONE */}
-      <View 
-        className="flex-1 -mt-4 rounded-t-[32px] overflow-hidden" 
-        style={{ 
+      <View
+        className="flex-1 -mt-4 rounded-t-[32px] overflow-hidden"
+        style={{
           backgroundColor: colors.vjBg,
           borderTopWidth: 1.5,
           borderTopColor: colors.glassJunctionRim || 'rgba(255, 255, 255, 0.85)',
@@ -95,9 +103,9 @@ export function TwoToneWrapper({ title, children, showBack, actionIcon, onAction
       >
         <View
           className="flex-1 w-full self-center px-4 pt-4"
-          style={{ 
+          style={{
             maxWidth: isTablet ? 920 : undefined,
-            paddingBottom: Math.max(insets.bottom, 16) 
+            paddingBottom: Math.max(insets.bottom, 16),
           }}
         >
           {children}

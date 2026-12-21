@@ -1,11 +1,12 @@
-// utils/storage.ts — Phase 1 v8.0 (FIX-V733-10, FIX-V7411-4, FIX-V742-6)
-// Synchronous MMKV v4 Nitro storage wrapper + Zustand persist adapter.
-// Expo Go is not supported (FIX-V744-9); in-memory fallback is restricted to Jest tests only.
+// utils/storage.ts — Phase 1 v8.2 (FIX-V733-10, FIX-V7411-4, FIX-V742-6, FIX-V82-8)
+// Encrypted MMKV v4 Nitro storage wrapper (AES-256, Keystore-backed key) + Zustand persist adapter.
+// Existing plaintext MMKV installs are migrated in-place via mmkv.encrypt() on first boot.
+// In-memory fallback is restricted to Jest tests only.
 
 import { createJSONStorage, type StateStorage } from 'zustand/middleware';
+import { newMmkvKey, readMmkvKey, storeMmkvKey, deleteMmkvKey } from '@/utils/mmkvKey';
 
 export interface StorageService extends StateStorage {
-  // Synchronous Core API (MMKV-Compliant)
   getString: (key: string) => string | undefined;
   set: (key: string, value: boolean | string | number) => void;
   delete: (key: string) => void;
@@ -15,7 +16,6 @@ export interface StorageService extends StateStorage {
   clearAll: () => void;
   getAllKeys: () => string[];
 
-  // Zustand StateStorage Contract
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
   removeItem: (key: string) => void;
@@ -25,81 +25,186 @@ const isTestEnv =
   typeof process !== 'undefined' &&
   (process.env?.NODE_ENV === 'test' || process.env?.JEST_WORKER_ID !== undefined);
 
-function createNativeStorage(): StorageService {
-  // FIX-V733-10 & FIX-V7411-4: MMKV v4 default instance via createMMKV() with no arguments
-  const mmkvModule = require('react-native-mmkv');
-  const mmkv =
-    typeof mmkvModule.createMMKV === 'function'
-      ? mmkvModule.createMMKV()
-      : new mmkvModule.MMKV();
+const DEFAULT_MMKV_ID = 'mmkv.default';
 
-  // v4 renamed MMKV.delete() to MMKV.remove() (delete is reserved in C++)
-  const removeKey = (key: string): void => {
-    if (typeof mmkv.remove === 'function') {
-      mmkv.remove(key);
-    } else if (typeof mmkv.delete === 'function') {
-      mmkv.delete(key);
-    }
-  };
+let _mmkv: any = null;
+let _ready = false;
+let _initPromise: Promise<void> | null = null;
+const _testStore: Record<string, string> = { vjbilling_device_id: 'test-device-123' };
 
-  return {
-    getString: (key) => mmkv.getString(key),
-    set: (key, value) => mmkv.set(key, value),
-    delete: removeKey,
-    getBoolean: (key) => mmkv.getBoolean(key) ?? false,
-    getNumber: (key) => mmkv.getNumber(key),
-    contains: (key) =>
-      typeof mmkv.contains === 'function' ? mmkv.contains(key) : mmkv.getString(key) !== undefined,
-    clearAll: () => {
-      if (typeof mmkv.clearAll === 'function') mmkv.clearAll();
-    },
-    getAllKeys: () => (typeof mmkv.getAllKeys === 'function' ? mmkv.getAllKeys() : []),
-
-    getItem: (key) => mmkv.getString(key) ?? null,
-    setItem: (key, value) => mmkv.set(key, value),
-    removeItem: removeKey,
-  };
-}
-
-function createTestMemoryStorage(): StorageService {
-  const memoryStore: Record<string, string> = {};
-
-  return {
-    getString: (key) => memoryStore[key],
-    set: (key, value) => {
-      memoryStore[key] = String(value);
-    },
-    delete: (key) => {
-      delete memoryStore[key];
-    },
-    getBoolean: (key) => memoryStore[key] === 'true',
-    getNumber: (key) => (memoryStore[key] !== undefined ? Number(memoryStore[key]) : undefined),
-    contains: (key) => key in memoryStore,
-    clearAll: () => {
-      Object.keys(memoryStore).forEach((k) => delete memoryStore[k]);
-    },
-    getAllKeys: () => Object.keys(memoryStore),
-
-    getItem: (key) => memoryStore[key] ?? null,
-    setItem: (key, value) => {
-      memoryStore[key] = value;
-    },
-    removeItem: (key) => {
-      delete memoryStore[key];
-    },
-  };
-}
-
-let storageInstance: StorageService;
-
-try {
-  storageInstance = createNativeStorage();
-} catch (error) {
-  if (!isTestEnv) {
-    throw error;
+function removeNativeKey(mmkv: any, key: string): void {
+  if (typeof mmkv.remove === 'function') {
+    mmkv.remove(key);
+  } else if (typeof mmkv.delete === 'function') {
+    mmkv.delete(key);
   }
-  storageInstance = createTestMemoryStorage();
 }
+
+async function rehydratePersistedStores(): Promise<void> {
+  const loaders = [
+    () => require('@/store/phase1/appSettingsStore').appSettingsStore,
+    () => require('@/store/phase1/useFirmStore').useFirmStore,
+    () => require('@/store/phase1/safeModeStore').safeModeStore,
+    () => require('@/store/phase1/leaseStore').leaseStore,
+  ];
+  for (const load of loaders) {
+    try {
+      const store = load();
+      await store?.persist?.rehydrate?.();
+    } catch {}
+  }
+}
+
+/**
+ * FIX-V82-8: Opens or upgrades the default MMKV instance with AES-256 encryption.
+ * Must be awaited in app/_layout.tsx (before PIN Gate) and in tasks/autoBackupTask.ts.
+ */
+export async function initEncryptedStorage(): Promise<void> {
+  if (_ready) return;
+  if (_initPromise) return _initPromise;
+
+  _initPromise = (async () => {
+    if (isTestEnv) {
+      _ready = true;
+      return;
+    }
+
+    const mmkvModule = require('react-native-mmkv');
+    const createInstance = (config?: Record<string, unknown>) =>
+      typeof mmkvModule.createMMKV === 'function'
+        ? mmkvModule.createMMKV(config)
+        : new mmkvModule.MMKV(config);
+
+    const existingKey = await readMmkvKey();
+
+    if (existingKey) {
+      // Encrypted install: open default MMKV instance with Keystore AES-256 key
+      _mmkv = createInstance({
+        id: DEFAULT_MMKV_ID,
+        encryptionKey: existingKey,
+        encryptionType: 'AES-256',
+      });
+    } else {
+      // First-time install OR upgrade from plaintext v8.1: open default instance and encrypt in place
+      const instance = createInstance({ id: DEFAULT_MMKV_ID });
+      const freshKey = newMmkvKey();
+
+      await storeMmkvKey(freshKey);
+      try {
+        if (typeof instance.encrypt === 'function') {
+          instance.encrypt(freshKey, 'AES-256');
+        } else if (typeof instance.recrypt === 'function') {
+          instance.recrypt(freshKey);
+        }
+      } catch (err) {
+        await deleteMmkvKey().catch(() => {});
+        throw err;
+      }
+      _mmkv = instance;
+    }
+
+    _ready = true;
+    await rehydratePersistedStores();
+  })().finally(() => {
+    _initPromise = null;
+  });
+
+  return _initPromise;
+}
+
+export function isEncryptedStorageReady(): boolean {
+  return _ready || isTestEnv;
+}
+
+export function resetStorageRuntimeState(): void {
+  _mmkv = null;
+  _ready = false;
+  _initPromise = null;
+}
+
+function getActiveBackend(): any | null {
+  if (isTestEnv) return null;
+  return _mmkv;
+}
+
+const storageInstance: StorageService = {
+  getString: (key) => {
+    if (isTestEnv) return _testStore[key];
+    const m = getActiveBackend();
+    return m ? m.getString(key) : undefined;
+  },
+  set: (key, value) => {
+    if (isTestEnv) {
+      _testStore[key] = String(value);
+      return;
+    }
+    const m = getActiveBackend();
+    if (!m) {
+      throw new Error('STORAGE_NOT_INITIALIZED: initEncryptedStorage() must complete before writing');
+    }
+    m.set(key, value);
+  },
+  delete: (key) => {
+    if (isTestEnv) {
+      delete _testStore[key];
+      return;
+    }
+    const m = getActiveBackend();
+    if (m) removeNativeKey(m, key);
+  },
+  getBoolean: (key) => {
+    if (isTestEnv) return _testStore[key] === 'true';
+    const m = getActiveBackend();
+    return m ? (m.getBoolean(key) ?? false) : false;
+  },
+  getNumber: (key) => {
+    if (isTestEnv) return _testStore[key] !== undefined ? Number(_testStore[key]) : undefined;
+    const m = getActiveBackend();
+    return m ? m.getNumber(key) : undefined;
+  },
+  contains: (key) => {
+    if (isTestEnv) return key in _testStore;
+    const m = getActiveBackend();
+    if (!m) return false;
+    return typeof m.contains === 'function' ? m.contains(key) : m.getString(key) !== undefined;
+  },
+  clearAll: () => {
+    if (isTestEnv) {
+      Object.keys(_testStore).forEach((k) => delete _testStore[k]);
+      return;
+    }
+    const m = getActiveBackend();
+    if (m && typeof m.clearAll === 'function') m.clearAll();
+  },
+  getAllKeys: () => {
+    if (isTestEnv) return Object.keys(_testStore);
+    const m = getActiveBackend();
+    return m && typeof m.getAllKeys === 'function' ? m.getAllKeys() : [];
+  },
+
+  // Zustand StateStorage Contract
+  getItem: (name) => {
+    if (isTestEnv) return _testStore[name] ?? null;
+    const m = getActiveBackend();
+    return m ? (m.getString(name) ?? null) : null;
+  },
+  setItem: (name, value) => {
+    if (isTestEnv) {
+      _testStore[name] = value;
+      return;
+    }
+    const m = getActiveBackend();
+    if (m) m.set(name, value);
+  },
+  removeItem: (name) => {
+    if (isTestEnv) {
+      delete _testStore[name];
+      return;
+    }
+    const m = getActiveBackend();
+    if (m) removeNativeKey(m, name);
+  },
+};
 
 export const storage = storageInstance;
 export { storageInstance };

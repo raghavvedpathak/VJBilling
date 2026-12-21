@@ -1,7 +1,15 @@
-// components/ScreenWrapper.tsx — Phase 2 v2.11 Canonical Component
+// components/common/ScreenWrapper.tsx — Expo SDK 58 / RN 0.88 Canonical Component
 
 import React from 'react';
-import { View, Text, StatusBar, TouchableOpacity, KeyboardAvoidingView, Platform, useWindowDimensions } from 'react-native';
+import {
+  View,
+  Text,
+  StatusBar,
+  TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
+  useWindowDimensions,
+} from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { ChevronLeft } from 'lucide-react-native';
@@ -31,7 +39,6 @@ export function ScreenWrapper({
   const { width, height } = useWindowDimensions();
   const isTablet = width >= 768 || Math.min(width, height) >= 600;
 
-  // Reactive subscription ensures component re-renders instantly on theme change from Settings
   const activeTheme = appSettingsStore((s) => s.theme);
   const colors = getThemeColors(activeTheme);
 
@@ -42,15 +49,13 @@ export function ScreenWrapper({
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.vjBg }}>
-      <StatusBar barStyle="dark-content" backgroundColor="transparent" translucent />
+      <StatusBar barStyle="dark-content" />
 
-      {/* SAFE AREA */}
       <SafeAreaView className="flex-1" edges={['top', 'left', 'right']}>
-        <View 
+        <View
           className="flex-1 w-full self-center px-4 pt-2"
           style={{ maxWidth: isTablet ? 920 : undefined, paddingBottom: Math.max(insets.bottom, 16) }}
         >
-          {/* HEADER */}
           {(title || showBack || actionIcon) && (
             <View className="flex-row items-center justify-between mb-6 mt-2">
               <View className="flex-row items-center gap-4">
@@ -63,7 +68,10 @@ export function ScreenWrapper({
                   </TouchableOpacity>
                 )}
                 {title && (
-                  <Text className="text-2xl font-bold tracking-tight" style={{ color: colors.vjText }}>
+                  <Text
+                    className="text-2xl font-bold tracking-tight"
+                    style={{ color: colors.vjText }}
+                  >
                     {title}
                   </Text>
                 )}
@@ -79,17 +87,13 @@ export function ScreenWrapper({
             </View>
           )}
 
-          {/* Custom Header Content */}
           {headerContent && <View className="mb-4">{headerContent}</View>}
 
-          {/* BODY CONTENT */}
           <KeyboardAvoidingView
             style={{ flex: 1 }}
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           >
-            <View className="flex-1 w-full">
-              {children}
-            </View>
+            <View className="flex-1 w-full">{children}</View>
           </KeyboardAvoidingView>
         </View>
       </SafeAreaView>

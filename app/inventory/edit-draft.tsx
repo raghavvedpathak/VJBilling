@@ -796,7 +796,7 @@ export default function EditDraftScreen() {
         visible={showDeleteModal}
         transparent
         animationType="fade"
-        onRequestClose={() => !isDeleting && setShowDeleteModal(false)}
+        onRequestClose={() => { if (!isDeleting) setShowDeleteModal(false); }}
       >
         <TouchableOpacity
           style={s.modalOverlayCenter}

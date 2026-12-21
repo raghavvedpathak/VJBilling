@@ -1,4 +1,3 @@
-System.setProperty("EXPO_ROUTER_DISABLE_RN_NAVIGATION_CHECK", "1")
 apply plugin: "com.android.application"
 apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
@@ -117,7 +116,7 @@ android {
             def enableShrinkResources = findProperty('android.enableShrinkResourcesInReleaseBuilds') ?: 'false'
             shrinkResources enableShrinkResources.toBoolean()
             minifyEnabled enableMinifyInReleaseBuilds
-            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             def enablePngCrunchInRelease = findProperty('android.enablePngCrunchInReleaseBuilds') ?: 'true'
             crunchPngs enablePngCrunchInRelease.toBoolean()
         }
@@ -130,14 +129,6 @@ android {
     }
     androidResources {
         ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
-    }
-    splits {
-        abi {
-            reset()
-            enable false
-            universalApk false
-            include "arm64-v8a"
-        }
     }
 }
 
@@ -188,13 +179,4 @@ dependencies {
     } else {
         implementation jscFlavor
     }
-}
-
-tasks.matching { it.name.contains("AarMetadata") }.configureEach {
-    enabled = false
-}
-
-// Ensure all Node/Metro child processes inherit the navigation check override
-tasks.withType(Exec).configureEach {
-    environment "EXPO_ROUTER_DISABLE_RN_NAVIGATION_CHECK", "1"
 }
