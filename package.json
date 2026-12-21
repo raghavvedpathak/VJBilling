@@ -143,7 +143,8 @@
     "decode-uri-component": "^0.5.1",
     "stream-json": "^3.9.0",
     "esbuild": "^0.25.0",
-    "minimatch": "^11.0.5"
+    "minimatch": "^11.0.5",
+    "glob@^13.0.6": "^14.0.9"
   },
   "private": true
 }
