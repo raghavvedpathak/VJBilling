@@ -57,9 +57,11 @@ const MOVEMENT_LABELS: Record<FineStockMovementType, string> = {
   KARIGAR_ISSUE_REVERSAL: 'Karigar Issue Reversed',
   OPENING: 'Opening Fine Stock',
   PURCHASE_RECEIPT: 'Bullion Purchase Receipt',
+  KARIGAR_PAYMENT_REVERSAL: 'Karigar Payment Reversed',
   ISSUED_TO_KARIGAR: 'Issued to Karigar',
   GIVEN_TO_SUPPLIER: 'Given to Supplier',
   OPENING_REVERSAL: 'Opening Entry Reversed',
+  PAID_TO_KARIGAR: 'Paid to Karigar',
 };
 
 type MovementRowProps = {

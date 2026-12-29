@@ -1,9 +1,10 @@
-// services/phase2/oldMetalLotService.ts — Phase 2 v2.62 Canonical Service
+// services/phase2/oldMetalLotService.ts — Phase 2 v2.66 Canonical Service
 // Implements STEP 12.6, 12.6A, 12.6B, P2-7 updateOldMetalLotStatusTx (v2.37), P2-12 metal filters (v2.39),
 // P2-14 createOldMetalLotTx (v2.39), P2-16 totalAmountPaise cost basis (FIX-P2-LOTCOST-1 v2.60),
 // FIX-OLDLOT-LINKGUARD-1 (v2.40), FIX-OLDMETAL-INVENTORY-1 (v2.38),
 // FIX-OLDMETAL-STAGES-1 / FINEISSUE-1 / SUPPLIER-1 (v2.55), FIX-OLDMETAL-SUPPLIER-REV-1 (v2.56),
-// FIX-URD-CANCEL-1 (v2.57), and FIX-P2-STATE-1 (v2.60).
+// FIX-URD-CANCEL-1 (v2.57), FIX-P2-STATE-1 (v2.60), FIX-P2-LINKEDVOID-1, FIX-P2-VOIDSEAM-1,
+// and FIX-P2-WEIGHTGUARD-2 (v2.66).
 
 import * as Crypto from 'expo-crypto';
 import { safeTransaction } from '@/db/safeTransaction';
@@ -185,14 +186,17 @@ export async function findBySaleInvoiceId(
   return oldMetalLotRepository.findBySaleInvoiceId(firmId, saleInvoiceId);
 }
 
-// --- createOldMetalLotTx (Seams P2-14 & P2-16 — v2.39 + v2.40 + FIX-P2-LOTCOST-1 v2.60) ---
+// --- createOldMetalLotTx (Seams P2-14 & P2-16 — v2.39 + v2.40 + v2.60 + FIX-P2-WEIGHTGUARD-2 v2.66) ---
 // Synchronous transaction-scoped core. Caller holds Dual Guard and safeTransaction().
 export function createOldMetalLotTx(
   tx: DrizzleTransaction,
   input: CreateOldMetalLotInput,
   firmId: string
 ): OldMetalLot {
-  if (input.grossWeightMg <= 0) throw new Error(ERR.OLD_METAL_GROSS_WEIGHT_INVALID);
+  // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): reject fractional or non-positive grossWeightMg
+  if (!Number.isInteger(input.grossWeightMg) || input.grossWeightMg <= 0) {
+    throw new Error(ERR.OLD_METAL_GROSS_WEIGHT_INVALID);
+  }
   if (input.purityPercent <= 0 || input.purityPercent > 100) {
     throw new Error(ERR.OLD_METAL_PURITY_PERCENT_INVALID);
   }
@@ -296,8 +300,9 @@ export async function createOldMetalLot(
   return safeTransaction((tx) => createOldMetalLotTx(tx, input, firmId));
 }
 
-// --- updateOldMetalLotStatusTx (Seam P2-7 — FIX-OLDMETAL-TXSTATUS-1 v2.37 + v2.55 + v2.56) ---
+// --- updateOldMetalLotStatusTx (Seam P2-7 — v2.37 + v2.55 + v2.56 + FIX-P2-VOIDSEAM-1 v2.66) ---
 // Synchronous transaction-scoped core. Caller holds Dual Guard and safeTransaction().
+// Authorized path for voiding linked URD (cancelURDPurchaseTx) and sale-exchange (Phase 3 credit note) lots.
 export function updateOldMetalLotStatusTx(
   tx: DrizzleTransaction,
   lotId: string,
@@ -344,7 +349,7 @@ export function updateOldMetalLotStatusTx(
   });
 }
 
-// --- updateOldMetalLotStatus (Guarded Wrapper — Step 12.6) ---
+// --- updateOldMetalLotStatus (Guarded Wrapper — Step 12.6 + FIX-P2-LINKEDVOID-1 v2.66) ---
 export async function updateOldMetalLotStatus(
   lotId: string,
   firmId: string,
@@ -361,7 +366,23 @@ export async function updateOldMetalLotStatus(
   await leaseService.assertNoActiveLease(); // GUARD 1
   safeModeService.assertNotInSafeMode();     // GUARD 2
 
-  safeTransaction((tx) => updateOldMetalLotStatusTx(tx, lotId, firmId, newStatus, reason));
+  safeTransaction((tx) => {
+    // FIX-P2-LINKEDVOID-1 (v2.66): Public wrapper refuses to void a URD or in-sale linked lot directly.
+    // Linked lots must be voided atomically via cancelURDPurchaseTx() or Phase 3 createCreditNote() -> updateOldMetalLotStatusTx().
+    if (newStatus === 'VOIDED') {
+      const lot = oldMetalLotRepository.getById(tx, lotId, firmId);
+      if (!lot || lot.firmId !== firmId) {
+        throw new Error(ERR.OLD_METAL_LOT_NOT_FOUND_OR_WRONG_FIRM);
+      }
+      if (lot.urdPurchaseId || lot.saleInvoiceId) {
+        throw new Error(
+          `${ERR.INVALID_LOT_TRANSITION}: linked URD or sale-exchange lots cannot be voided directly`
+        );
+      }
+    }
+
+    updateOldMetalLotStatusTx(tx, lotId, firmId, newStatus, reason);
+  });
 }
 
 export async function getOldMetalLotById(

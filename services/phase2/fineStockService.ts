@@ -1,5 +1,6 @@
-// services/phase2/fineStockService.ts — Phase 2 v2.62 Canonical Service (STEP 12.16)
-// Implements FIX-P2-FINESTOCK-1 (v2.60, seam P2-17) & FIX-P2-PURCHFINE-1 (v2.61).
+// services/phase2/fineStockService.ts — Phase 2 v2.66 Canonical Service (STEP 12.16)
+// Implements FIX-P2-FINESTOCK-1 (v2.60, seam P2-17), FIX-P2-PURCHFINE-1 (v2.61),
+// FIX-P2-KPAY-1 (v2.63), FIX-P2-KPAYREV-1 (v2.64), and FIX-P2-FINELEASE-1 (v2.66).
 // Every *Tx method is SYNCHRONOUS and runs inside the caller's safeTransaction().
 
 import * as Crypto from 'expo-crypto';
@@ -30,13 +31,15 @@ export const FINE_STOCK_IN_TYPES: readonly FineStockInMovementType[] = [
   'KARIGAR_RETURN',
   'KARIGAR_ISSUE_REVERSAL',
   'OPENING',
-  'PURCHASE_RECEIPT', // FIX-P2-PURCHFINE-1 (v2.61)
+  'PURCHASE_RECEIPT',         // FIX-P2-PURCHFINE-1 (v2.61)
+  'KARIGAR_PAYMENT_REVERSAL', // FIX-P2-KPAYREV-1 (v2.64)
 ];
 
 export const FINE_STOCK_OUT_TYPES: readonly FineStockOutMovementType[] = [
   'ISSUED_TO_KARIGAR',
   'GIVEN_TO_SUPPLIER',
   'OPENING_REVERSAL',
+  'PAID_TO_KARIGAR',          // FIX-P2-KPAY-1 (v2.63)
 ];
 
 function todayISODate(): string {
@@ -135,7 +138,7 @@ export async function listMovements(
   return fineStockRepository.list(firmId, metal, range);
 }
 
-// Owner's opening fine-stock entry (FIX-P4-OPENSTOCK-1, Phase 4 D26)
+// Owner's opening fine-stock entry (FIX-P4-OPENSTOCK-1, Phase 4 D26; FIX-P2-FINELEASE-1 v2.66)
 export async function recordOpeningFineStock(
   input: RecordOpeningFineStockInput,
   firmId: string

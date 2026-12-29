@@ -1,7 +1,8 @@
-// services/phase2/urdPurchaseService.ts — Phase 2 v2.59 Canonical Service
+// services/phase2/urdPurchaseService.ts — Phase 2 v2.66 Canonical Service
 // Implements STEP 12.11–12.11A, P2-1 countByCustomerId (v2.37), P2-10 confirmURDPurchaseTx (v2.39),
 // FIX-URD-AMOUNTCAP-SYNC-1 (v2.53: 99999999999 paise), P2-15 cancelURDPurchaseTx / cancelURDPurchase (v2.57),
-// FIX-URD-CONFIRM-FYGUARD-1 + FIX-URD-CANCEL-TXCHECK-1 (v2.58).
+// FIX-URD-CONFIRM-FYGUARD-1 + FIX-URD-CANCEL-TXCHECK-1 (v2.58),
+// FIX-P2-LINKEDVOID-1 & FIX-P2-WEIGHTGUARD-2 (v2.66).
 
 import * as Crypto from 'expo-crypto';
 import { ERR } from '@/constants/errorCodes';
@@ -40,7 +41,7 @@ export async function countByCustomerId(firmId: string, customerId: string): Pro
   return urdPurchaseRepository.countByCustomerId(firmId, customerId);
 }
 
-// --- createURDPurchase (Step 12.11 / v2.26 / v2.31 / v2.50 FK-ON / v2.53 cap) ---
+// --- createURDPurchase (Step 12.11 / v2.26 / v2.31 / v2.50 / v2.53 / FIX-P2-WEIGHTGUARD-2 v2.66) ---
 export async function createURDPurchase(
   input: CreateURDPurchaseInput,
   firmId: string
@@ -49,7 +50,10 @@ export async function createURDPurchase(
   safeModeService.assertNotInSafeMode();     // GUARD 2
 
   if (!input.customerName?.trim()) throw new Error(ERR.URD_CUSTOMER_NAME_REQUIRED);
-  if (input.grossWeightMg <= 0) throw new Error(ERR.URD_GROSS_WEIGHT_INVALID);
+  // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): reject fractional or non-positive weight
+  if (!Number.isInteger(input.grossWeightMg) || input.grossWeightMg <= 0) {
+    throw new Error(ERR.URD_GROSS_WEIGHT_INVALID);
+  }
   if (input.purityPercent <= 0 || input.purityPercent > 100) {
     throw new Error(ERR.URD_PURITY_PERCENT_INVALID);
   }
@@ -180,7 +184,7 @@ export async function createURDPurchase(
   });
 }
 
-// --- confirmURDPurchaseTx (Seam P2-10 — FIX-P2-URDTX-1 v2.39 + v2.53 + v2.57 + FIX-URD-CONFIRM-FYGUARD-1 v2.58) ---
+// --- confirmURDPurchaseTx (Seam P2-10 — v2.39 + v2.53 + v2.57 + v2.58 + FIX-P2-LINKEDVOID-1 v2.66) ---
 // Synchronous transaction-scoped core. Caller holds Dual Guard & safeTransaction().
 // Consumed by Phase 3 recordURDPayment() (STEP 12A) so confirm + MONEY_OUT commit atomically.
 export function confirmURDPurchaseTx(
@@ -197,6 +201,13 @@ export function confirmURDPurchaseTx(
   const fy = fyRepository.getById(tx, urd.fyId);
   if (!fy || fy.firmId !== firmId) throw new Error(ERR.FY_OWNERSHIP_MISMATCH);
   if (fy.status === 'CLOSED') throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
+
+  // FIX-P2-LINKEDVOID-1 (v2.66): refuse confirming if the linked lot is missing or VOIDED
+  const lot = oldMetalLotRepository.getById(tx, urd.oldMetalLotId, firmId);
+  if (!lot) throw new Error(ERR.OLD_METAL_LOT_NOT_FOUND_OR_WRONG_FIRM);
+  if (lot.status === 'VOIDED') {
+    throw new Error(`${ERR.INVALID_LOT_TRANSITION}: cannot confirm URD with a VOIDED lot`);
+  }
 
   // Defence-in-depth cap check (FIX-URD-AMOUNTCAP-SYNC-1 v2.53)
   if (urd.totalValuePaise > URD_MAX_TOTAL_PAISE) {
@@ -322,7 +333,7 @@ export async function cancelURDPurchase(
   });
 }
 
-// --- updateURDPurchase (Preserved for edit-urd.tsx; aligned with v2.58 closed-FY & cap guards) ---
+// --- updateURDPurchase (Preserved for edit-urd.tsx; aligned with v2.58 + FIX-P2-WEIGHTGUARD-2 v2.66) ---
 export async function updateURDPurchase(
   urdId: string,
   firmId: string,
@@ -379,7 +390,10 @@ export async function updateURDPurchase(
       input.notes !== undefined ? (input.notes ? sanitizeText(input.notes) : null) : urd.notes;
 
     if (!customerName?.trim()) throw new Error(ERR.URD_CUSTOMER_NAME_REQUIRED);
-    if (grossWeightMg <= 0) throw new Error(ERR.URD_GROSS_WEIGHT_INVALID);
+    // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): reject fractional or non-positive weight
+    if (!Number.isInteger(grossWeightMg) || grossWeightMg <= 0) {
+      throw new Error(ERR.URD_GROSS_WEIGHT_INVALID);
+    }
     if (purityPercent <= 0 || purityPercent > 100) throw new Error(ERR.URD_PURITY_PERCENT_INVALID);
     if (ratePerGramPaise <= 0) throw new Error(ERR.URD_RATE_INVALID);
     if ((paymentMode === 'BANK' || paymentMode === 'UPI') && !bankAccountId) {

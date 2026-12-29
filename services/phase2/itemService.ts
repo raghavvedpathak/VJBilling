@@ -1,8 +1,8 @@
-// services/phase2/itemService.ts — Phase 2 v2.59 Canonical Service
+// services/phase2/itemService.ts — Phase 2 v2.66 Canonical Service
 // Aligned with STEP 5.2, STEP 5.7, STEP 6, STEP 6.5–6.7, STEP 10,
 // P2-9 createItemTx (v2.39), FIX-P2-BULK-CREATEITEMTX-1 (v2.40),
 // FIX-LOOSE-GUARD-1 + FIX-UPDATEITEM-PURITY-1 + FIX-FGC-ROUND-1 (v2.41),
-// FIX-DELETEITEM-AUDIT-ITEMID-1 (v2.44).
+// FIX-DELETEITEM-AUDIT-ITEMID-1 (v2.44), FIX-P2-WEIGHTGUARD-1 & FIX-P2-STATUSGUARD-1 (v2.66).
 
 import * as Crypto from 'expo-crypto';
 import { format, parseISO } from 'date-fns';
@@ -52,7 +52,7 @@ function todayISODate(): string {
   return format(new Date(), 'yyyy-MM-dd');
 }
 
-// --- createItemTx (Seam P2-9 — FIX-P2-CREATEITEMTX-1 v2.39 / v2.40 / v2.41) ---
+// --- createItemTx (Seam P2-9 — FIX-P2-CREATEITEMTX-1 v2.39 / v2.40 / v2.41 / FIX-P2-WEIGHTGUARD-1 v2.66) ---
 // Synchronous transaction-scoped core. Caller MUST already hold Dual Guard, safeTransaction(),
 // and have validated entryDate (not future + resolveTransactionFyId) BEFORE opening tx.
 export function createItemTx(
@@ -77,13 +77,25 @@ export function createItemTx(
   const hsnCode = input.hsnCode.trim();
   hsnMasterRepository.findByCode(tx, firmId, hsnCode); // sync, throws ITEM_HSN_MISSING
 
-  if (input.grossWeightMg <= 0) throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+  // FIX-P2-WEIGHTGUARD-1 (v2.66): whole milligrams only; stone/beads cannot be fractional or negative
+  if (!Number.isInteger(input.grossWeightMg) || input.grossWeightMg <= 0) {
+    throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+  }
+  const stoneWeightMg = input.stoneWeightMg ?? 0;
+  const beadsWeightMg = input.beadsWeightMg ?? 0;
+  if (
+    !Number.isInteger(stoneWeightMg) ||
+    stoneWeightMg < 0 ||
+    !Number.isInteger(beadsWeightMg) ||
+    beadsWeightMg < 0
+  ) {
+    throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
+  }
   if (input.purityPercent <= 0 || input.purityPercent > 100) {
     throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
   }
 
-  const netWeightMg =
-    input.grossWeightMg - (input.stoneWeightMg ?? 0) - (input.beadsWeightMg ?? 0);
+  const netWeightMg = input.grossWeightMg - stoneWeightMg - beadsWeightMg;
   if (netWeightMg <= 0) throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
 
   if ((input.sizeValue == null) !== (input.sizeUnit == null)) {
@@ -125,8 +137,8 @@ export function createItemTx(
     categoryId: input.categoryId,
     primaryStoneId: input.primaryStoneId ?? null,
     grossWeightMg: input.grossWeightMg,
-    stoneWeightMg: input.stoneWeightMg ?? 0,
-    beadsWeightMg: input.beadsWeightMg ?? 0,
+    stoneWeightMg,
+    beadsWeightMg,
     netWeightMg,
     fineWeightMg,
     purityRoundingDeltaMg,
@@ -258,7 +270,7 @@ export async function createItemsBulk(
   });
 }
 
-// --- createPhantomItem (FEAT-PHANTOM-INVENTORY-1 v1.67 / FIX-PHANTOM-PURITY-1 v1.95 / v2.40) ---
+// --- createPhantomItem (FEAT-PHANTOM-INVENTORY-1 v1.67 / v1.95 / v2.40 / FIX-P2-WEIGHTGUARD-1 v2.66) ---
 export async function createPhantomItem(
   input: CreatePhantomItemInput,
   firmId: string
@@ -282,13 +294,25 @@ export async function createPhantomItem(
     if (!input.hsnCode || input.hsnCode.trim().length === 0) throw new Error(ERR.ITEM_HSN_MISSING);
     hsnMasterRepository.findByCode(tx, firmId, input.hsnCode.trim());
 
-    if (input.grossWeightMg <= 0) throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+    // FIX-P2-WEIGHTGUARD-1 (v2.66): whole milligrams only; stone/beads cannot be fractional or negative
+    if (!Number.isInteger(input.grossWeightMg) || input.grossWeightMg <= 0) {
+      throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+    }
+    const stoneWeightMg = input.stoneWeightMg ?? 0;
+    const beadsWeightMg = input.beadsWeightMg ?? 0;
+    if (
+      !Number.isInteger(stoneWeightMg) ||
+      stoneWeightMg < 0 ||
+      !Number.isInteger(beadsWeightMg) ||
+      beadsWeightMg < 0
+    ) {
+      throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
+    }
     if (input.purityPercent <= 0 || input.purityPercent > 100) {
       throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
     }
 
-    const netWeightMg =
-      input.grossWeightMg - (input.stoneWeightMg ?? 0) - (input.beadsWeightMg ?? 0);
+    const netWeightMg = input.grossWeightMg - stoneWeightMg - beadsWeightMg;
     if (netWeightMg <= 0) throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
 
     const sku = skuEngine.generateSKU(tx, design, firmId, today);
@@ -314,8 +338,8 @@ export async function createPhantomItem(
       categoryId: input.categoryId,
       primaryStoneId: input.primaryStoneId ?? null,
       grossWeightMg: input.grossWeightMg,
-      stoneWeightMg: input.stoneWeightMg ?? 0,
-      beadsWeightMg: input.beadsWeightMg ?? 0,
+      stoneWeightMg,
+      beadsWeightMg,
       netWeightMg,
       fineWeightMg,
       purityPercent: input.purityPercent,
@@ -470,7 +494,7 @@ export async function reconcilePhantomItem(
   });
 }
 
-// --- adjustWeight (Step 6 / FIX-WA-1 v1.24 / v1.77 / v1.88 / FIX-FGC-ROUND-1 v2.41) ---
+// --- adjustWeight (Step 6 / FIX-WA-1 / v1.77 / v1.88 / FIX-FGC-ROUND-1 v2.41 / FIX-P2-WEIGHTGUARD-1 v2.66) ---
 export async function adjustWeight(
   itemId: string,
   firmId: string,
@@ -484,7 +508,18 @@ export async function adjustWeight(
   safeModeService.assertNotInSafeMode();     // GUARD 2
 
   if (!reason || reason.trim().length === 0) throw new Error(ERR.ITEM_ACTION_REASON_REQUIRED);
-  if (newGrossWeightMg <= 0) throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+  // FIX-P2-WEIGHTGUARD-1 (v2.66): whole milligrams only; stone/beads cannot be fractional or negative
+  if (!Number.isInteger(newGrossWeightMg) || newGrossWeightMg <= 0) {
+    throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+  }
+  if (
+    !Number.isInteger(newStoneWeightMg) ||
+    newStoneWeightMg < 0 ||
+    !Number.isInteger(newBeadsWeightMg) ||
+    newBeadsWeightMg < 0
+  ) {
+    throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
+  }
   const newNetWeightMg = newGrossWeightMg - newStoneWeightMg - newBeadsWeightMg;
   if (newNetWeightMg <= 0) throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
 
@@ -707,7 +742,7 @@ export async function deleteItem(itemId: string, firmId: string, reason: string)
   });
 }
 
-// --- updateItemStatus (Step 10.6) ---
+// --- updateItemStatus (Step 10.6 / FIX-P2-STATUSGUARD-1 v2.66) ---
 export async function updateItemStatus(
   itemId: string,
   firmId: string,
@@ -723,8 +758,16 @@ export async function updateItemStatus(
     const item = itemRepository.getById(tx, firmId, itemId);
     if (!item || item.firmId !== firmId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
 
-    if (item.status.startsWith('PHANTOM_') || newStatus.startsWith('PHANTOM_')) {
-      throw new Error(ERR.INVALID_TRANSITION);
+    // FIX-P2-STATUSGUARD-1 (v2.66): SOLD is set only by Phase 3 postInvoice()/reconcilePhantomItem();
+    // SENT_TO_KARIGAR moves are handled exclusively by sendToKarigar() and returnFromKarigar().
+    if (
+      item.status.startsWith('PHANTOM_') ||
+      newStatus.startsWith('PHANTOM_') ||
+      newStatus === 'SOLD' ||
+      newStatus === 'SENT_TO_KARIGAR' ||
+      item.status === 'SENT_TO_KARIGAR'
+    ) {
+      throw new Error(`${ERR.INVALID_TRANSITION}: ${item.status} -> ${newStatus}`);
     }
 
     const allowed = ALLOWED_TRANSITIONS[item.status as StockStatus];

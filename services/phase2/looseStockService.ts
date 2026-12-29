@@ -1,6 +1,7 @@
-// services/phase2/looseStockService.ts — Phase 2 v2.59 Canonical Service
+// services/phase2/looseStockService.ts — Phase 2 v2.66 Canonical Service
 // STEP 6.9 (FEAT-LOOSE-STOCK-1 v2.23) + P2-4 restoreToLooseLot (v2.37) +
 // FIX-LOOSE-CATEGORY-1 (v2.38) + FIX-LOOSE-INVARIANT-1 (v2.41) + FIX-LOOSE-HSN-1 (v2.42)
+// + FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1).
 
 import * as Crypto from 'expo-crypto';
 import { safeTransaction } from '@/db/safeTransaction';
@@ -25,7 +26,7 @@ import type {
   LooseStockLotWithDesign,
 } from '@/types/phase2/phase2.types';
 
-// --- addLooseStock (STEP 6.9 + FIX-LOOSE-CATEGORY-1 v2.38 + FIX-LOOSE-HSN-1 v2.42) ---
+// --- addLooseStock (STEP 6.9 + v2.38 + v2.42 + FIX-P2-WEIGHTGUARD-2 v2.66) ---
 export async function addLooseStock(
   input: AddLooseStockInput,
   firmId: string
@@ -39,8 +40,13 @@ export async function addLooseStock(
     const design = designRepository.getById(tx, input.designId, firmId);
     if (!design || design.firmId !== firmId) throw new Error(ERR.DESIGN_NOT_FOUND_OR_WRONG_FIRM);
     if (design.stockType !== 'LOOSE') throw new Error(ERR.LOOSE_STOCK_DESIGN_TYPE_MISMATCH);
-    if (input.pieceCount <= 0) throw new Error(ERR.LOOSE_STOCK_QUANTITY_INVALID);
-    if (input.totalWeightMg <= 0) throw new Error(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+    // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): whole piece counts and whole milligrams only
+    if (!Number.isInteger(input.pieceCount) || input.pieceCount <= 0) {
+      throw new Error(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+    }
+    if (!Number.isInteger(input.totalWeightMg) || input.totalWeightMg <= 0) {
+      throw new Error(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+    }
     if (input.purityPercent <= 0 || input.purityPercent > 100) {
       throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
     }
@@ -150,7 +156,7 @@ export async function addLooseStock(
   });
 }
 
-// --- sellFromLooseLot (STEP 6.9 + FIX-LOOSE-INVARIANT-1 v2.41) ---
+// --- sellFromLooseLot (STEP 6.9 + FIX-LOOSE-INVARIANT-1 v2.41 + FIX-P2-WEIGHTGUARD-2 v2.66) ---
 // Synchronous caller-transaction seam called by Phase 3 postInvoice().
 export function sellFromLooseLot(
   tx: DrizzleTransaction,
@@ -161,6 +167,14 @@ export function sellFromLooseLot(
   saleInvoiceId: string,
   deviceId: string = getDeviceId()
 ): void {
+  // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): reject fractional counts and weights
+  if (!Number.isInteger(qtySold)) {
+    throw new Error(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+  }
+  if (!Number.isInteger(weightSoldMg)) {
+    throw new Error(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+  }
+
   const lot = looseStockLotRepository.getById(tx, lotId, firmId);
   if (!lot || lot.status !== 'ACTIVE') {
     throw new Error(ERR.LOOSE_LOT_NOT_FOUND_OR_WRONG_FIRM);
@@ -213,7 +227,7 @@ export function sellFromLooseLot(
   });
 }
 
-// --- restoreToLooseLot (Seam P2-4 — FIX-LOOSE-RESTORE-1 v2.37) ---
+// --- restoreToLooseLot (Seam P2-4 — FIX-LOOSE-RESTORE-1 v2.37 + FIX-P2-WEIGHTGUARD-2 v2.66) ---
 // Synchronous caller-transaction seam called by Phase 3 createCreditNote() Step 8.
 export function restoreToLooseLot(
   tx: DrizzleTransaction,
@@ -226,8 +240,13 @@ export function restoreToLooseLot(
 ): void {
   const lot = looseStockLotRepository.getById(tx, lotId, firmId);
   if (!lot) throw new Error(ERR.LOOSE_LOT_NOT_FOUND_OR_WRONG_FIRM);
-  if (qtyReturned <= 0) throw new Error(ERR.LOOSE_STOCK_QUANTITY_INVALID);
-  if (weightReturnedMg <= 0) throw new Error(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+  // FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1): whole counts and whole milligrams only
+  if (!Number.isInteger(qtyReturned) || qtyReturned <= 0) {
+    throw new Error(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+  }
+  if (!Number.isInteger(weightReturnedMg) || weightReturnedMg <= 0) {
+    throw new Error(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+  }
 
   // Re-activates DEPLETED lots automatically
   looseStockLotRepository.updateCounts(

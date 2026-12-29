@@ -1,5 +1,5 @@
-// tests/phase2_inventory.test.ts — Phase 2 v2.59 Full Verification Test Suite
-// Preserves all Tests 1–20 and adds Tests 21–28 covering v2.37–v2.59 contracts & seams P2-1..P2-15.
+// tests/phase2_inventory.test.ts — Phase 2 v2.66 Full Verification Test Suite
+// Preserves all Tests 1–20 and adds Tests 21–36 covering v2.37–v2.66 contracts & seams P2-1..P2-19.
 
 // ─── MOCK db/client FIRST ──────────────────────────
 jest.mock('@/db/client', () => {
@@ -192,7 +192,22 @@ beforeAll(async () => {
     id TEXT PRIMARY KEY, lot_id TEXT NOT NULL, firm_id TEXT NOT NULL, event_type TEXT NOT NULL, piece_count_delta INTEGER NOT NULL, weight_mg_delta INTEGER NOT NULL, purchase_rate_paise INTEGER, wastage_percent REAL, sale_invoice_id TEXT, credit_note_id TEXT, performed_by TEXT NOT NULL, timestamp TEXT NOT NULL
   )`);
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS fine_stock_movements (
-    id TEXT PRIMARY KEY, firm_id TEXT NOT NULL, metal TEXT NOT NULL, direction TEXT NOT NULL, fine_weight_mg INTEGER NOT NULL, movement_type TEXT NOT NULL, movement_date TEXT NOT NULL, ref_type TEXT, ref_id TEXT, notes TEXT, created_at TEXT NOT NULL
+    id TEXT PRIMARY KEY NOT NULL,
+    firm_id TEXT NOT NULL,
+    metal TEXT NOT NULL CHECK (metal IN ('GOLD', 'SILVER')),
+    direction TEXT NOT NULL CHECK (direction IN ('IN', 'OUT')),
+    fine_weight_mg INTEGER NOT NULL CHECK (fine_weight_mg > 0),
+    movement_type TEXT NOT NULL CHECK (movement_type IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT', 'KARIGAR_PAYMENT_REVERSAL', 'ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL', 'PAID_TO_KARIGAR')),
+    movement_date TEXT NOT NULL,
+    ref_type TEXT,
+    ref_id TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    CHECK (
+      (direction = 'IN' AND movement_type IN ('REFINERY_RECEIPT', 'SUPPLIER_PAYMENT_REVERSAL', 'KARIGAR_RETURN', 'KARIGAR_ISSUE_REVERSAL', 'OPENING', 'PURCHASE_RECEIPT', 'KARIGAR_PAYMENT_REVERSAL'))
+      OR
+      (direction = 'OUT' AND movement_type IN ('ISSUED_TO_KARIGAR', 'GIVEN_TO_SUPPLIER', 'OPENING_REVERSAL', 'PAID_TO_KARIGAR'))
+    )
   )`);
   await _rawClient.execute(`CREATE TABLE IF NOT EXISTS hsn_codes (
     id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, description TEXT NOT NULL, chapter TEXT NOT NULL DEFAULT '71', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
@@ -598,7 +613,8 @@ describe('Design Soft-Delete', () => {
       FIRM_ID
     );
     await itemService.updateItemStatus(item.id, FIRM_ID, 'AVAILABLE');
-    await itemService.updateItemStatus(item.id, FIRM_ID, 'SOLD');
+    // FIX-P2-STATUSGUARD-1: SOLD is owned by Phase 3 postInvoice(); seed SOLD state directly for soft-delete test
+    db.update(items).set({ status: 'SOLD' }).where(eq(items.id, item.id)).run();
 
     await expect(designService.softDeleteDesign(d.id, FIRM_ID)).resolves.not.toThrow();
   });
@@ -1766,5 +1782,432 @@ describe('TEST 31 & 32: Karigar Return Search (P2-18), Item Fine Sums (P2-19) & 
       );
       expect(row?.fine).toBe(resolveFineWeightMg(c.weight, c.purity, c.metal).fineWeightMg);
     }
+  });
+});
+
+// ============================================================================
+// TEST 33: FIX-P2-KPAY-1 (v2.63) + FIX-P2-KPAYREV-1 (v2.64) + FIX-P2-BATCHCANCEL-1 (v2.63)
+// ============================================================================
+describe('TEST 33: Karigar Fine Payment/Reversal & Batch-Cancel Lot Transitions (v2.63–v2.64)', () => {
+  it('supports PAID_TO_KARIGAR (OUT only) and KARIGAR_PAYMENT_REVERSAL (IN only) in fine stock', async () => {
+    await fineStockService.recordOpeningFineStock(
+      { metal: 'GOLD', fineWeightMg: 20000, entryDate: '2026-07-01' },
+      FIRM_ID
+    );
+
+    // PAID_TO_KARIGAR is OUT only
+    expect(() =>
+      safeTransaction((tx) =>
+        fineStockService.recordInTx(tx, {
+          firmId: FIRM_ID,
+          metal: 'GOLD',
+          fineWeightMg: 5000,
+          movementType: 'PAID_TO_KARIGAR',
+          movementDate: '2026-07-05',
+        })
+      )
+    ).toThrow(ERR.FINE_STOCK_MOVEMENT_INVALID);
+
+    safeTransaction((tx) => {
+      fineStockService.recordOutTx(tx, {
+        firmId: FIRM_ID,
+        metal: 'GOLD',
+        fineWeightMg: 8000,
+        movementType: 'PAID_TO_KARIGAR',
+        movementDate: '2026-07-05',
+        refType: 'KARIGAR_PAYMENT',
+        refId: 'KPAY-1',
+      });
+    });
+
+    expect(safeTransaction((tx) => fineStockService.getBalanceTx(tx, FIRM_ID, 'GOLD'))).toBe(12000);
+
+    // KARIGAR_PAYMENT_REVERSAL is IN only
+    expect(() =>
+      safeTransaction((tx) =>
+        fineStockService.recordOutTx(tx, {
+          firmId: FIRM_ID,
+          metal: 'GOLD',
+          fineWeightMg: 8000,
+          movementType: 'KARIGAR_PAYMENT_REVERSAL',
+          movementDate: '2026-07-06',
+        })
+      )
+    ).toThrow(ERR.FINE_STOCK_MOVEMENT_INVALID);
+
+    safeTransaction((tx) => {
+      fineStockService.recordInTx(tx, {
+        firmId: FIRM_ID,
+        metal: 'GOLD',
+        fineWeightMg: 8000,
+        movementType: 'KARIGAR_PAYMENT_REVERSAL',
+        movementDate: '2026-07-06',
+        refType: 'KARIGAR_PAYMENT',
+        refId: 'KPAY-1',
+      });
+    });
+
+    expect(safeTransaction((tx) => fineStockService.getBalanceTx(tx, FIRM_ID, 'GOLD'))).toBe(20000);
+  });
+
+  it('allows SENT_TO_MELT -> RECEIVED and SENT_TO_REFINERY -> RECEIVED on unfinished batch cancel', async () => {
+    const meltLot = await oldMetalLotService.createOldMetalLot(
+      {
+        receivedFrom: 'Melt Cancel Lot',
+        receivedDate: '2026-07-10',
+        metal: 'GOLD',
+        grossWeightMg: 10000,
+        purityPercent: 91.6,
+      },
+      FIRM_ID
+    );
+    await oldMetalLotService.updateOldMetalLotStatus(meltLot.id, FIRM_ID, 'SENT_TO_MELT');
+    await oldMetalLotService.updateOldMetalLotStatus(
+      meltLot.id,
+      FIRM_ID,
+      'RECEIVED',
+      'Melt batch cancelled'
+    );
+    expect((await oldMetalLotRepository.getById(meltLot.id, FIRM_ID))?.status).toBe('RECEIVED');
+
+    const refLot = await oldMetalLotService.createOldMetalLot(
+      {
+        receivedFrom: 'Refinery Cancel Lot',
+        receivedDate: '2026-07-10',
+        metal: 'GOLD',
+        grossWeightMg: 10000,
+        purityPercent: 91.6,
+      },
+      FIRM_ID
+    );
+    await oldMetalLotService.updateOldMetalLotStatus(refLot.id, FIRM_ID, 'PENDING');
+    await oldMetalLotService.updateOldMetalLotStatus(refLot.id, FIRM_ID, 'SENT_TO_REFINERY');
+    await oldMetalLotService.updateOldMetalLotStatus(
+      refLot.id,
+      FIRM_ID,
+      'RECEIVED',
+      'Refinery batch cancelled'
+    );
+    expect((await oldMetalLotRepository.getById(refLot.id, FIRM_ID))?.status).toBe('RECEIVED');
+  });
+});
+
+// ============================================================================
+// TEST 34: FIX-P2-WEIGHTGUARD-1 & FIX-P2-STATUSGUARD-1 (v2.66)
+// ============================================================================
+describe('TEST 34: Item Weight Guards & Status Guards (v2.66)', () => {
+  it('rejects fractional weights and negative stone/beads in createItem, createPhantomItem & adjustWeight', async () => {
+    const d = await createTestDesign();
+
+    await expect(
+      itemService.createItem(
+        {
+          designId: d.id,
+          categoryId: 'CAT_1',
+          hsnCode: '7113',
+          purityPercent: 91.6,
+          purityKarat: 22,
+          grossWeightMg: 1000.5,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.ITEM_GROSS_WEIGHT_INVALID);
+
+    await expect(
+      itemService.createItem(
+        {
+          designId: d.id,
+          categoryId: 'CAT_1',
+          hsnCode: '7113',
+          purityPercent: 91.6,
+          purityKarat: 22,
+          grossWeightMg: 5000,
+          stoneWeightMg: -10,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.ITEM_NET_WEIGHT_INVALID);
+
+    await expect(
+      itemService.createItem(
+        {
+          designId: d.id,
+          categoryId: 'CAT_1',
+          hsnCode: '7113',
+          purityPercent: 91.6,
+          purityKarat: 22,
+          grossWeightMg: 5000,
+          beadsWeightMg: 12.5,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.ITEM_NET_WEIGHT_INVALID);
+
+    await expect(
+      itemService.createPhantomItem(
+        {
+          designId: d.id,
+          categoryId: 'CAT_1',
+          hsnCode: '7113',
+          purityPercent: 91.6,
+          grossWeightMg: 5000.25,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.ITEM_GROSS_WEIGHT_INVALID);
+
+    await expect(
+      itemService.createPhantomItem(
+        {
+          designId: d.id,
+          categoryId: 'CAT_1',
+          hsnCode: '7113',
+          purityPercent: 91.6,
+          grossWeightMg: 5000,
+          stoneWeightMg: -5,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.ITEM_NET_WEIGHT_INVALID);
+
+    const item = await itemService.createItem(
+      {
+        designId: d.id,
+        categoryId: 'CAT_1',
+        hsnCode: '7113',
+        purityPercent: 91.6,
+        purityKarat: 22,
+        grossWeightMg: 5000,
+      },
+      FIRM_ID
+    );
+
+    await expect(
+      itemService.adjustWeight(item.id, FIRM_ID, 6000.5, 0, 0, 'Fractional')
+    ).rejects.toThrow(ERR.ITEM_GROSS_WEIGHT_INVALID);
+
+    await expect(
+      itemService.adjustWeight(item.id, FIRM_ID, 6000, 0, -1, 'Negative beads')
+    ).rejects.toThrow(ERR.ITEM_NET_WEIGHT_INVALID);
+  });
+
+  it('refuses SOLD and karigar transitions via updateItemStatus()', async () => {
+    const d = await createTestDesign();
+    const item = await itemService.createItem(
+      {
+        designId: d.id,
+        categoryId: 'CAT_1',
+        hsnCode: '7113',
+        purityPercent: 91.6,
+        purityKarat: 22,
+        grossWeightMg: 5000,
+      },
+      FIRM_ID
+    );
+
+    await itemService.updateItemStatus(item.id, FIRM_ID, 'AVAILABLE');
+    await expect(itemService.updateItemStatus(item.id, FIRM_ID, 'SOLD')).rejects.toThrow(
+      ERR.INVALID_TRANSITION
+    );
+
+    await itemService.updateItemStatus(item.id, FIRM_ID, 'DAMAGED');
+    await expect(
+      itemService.updateItemStatus(item.id, FIRM_ID, 'SENT_TO_KARIGAR')
+    ).rejects.toThrow(ERR.INVALID_TRANSITION);
+
+    await itemService.sendToKarigar(item.id, FIRM_ID, 'Ramesh Karigar', 'Polish');
+    await expect(itemService.updateItemStatus(item.id, FIRM_ID, 'AVAILABLE')).rejects.toThrow(
+      ERR.INVALID_TRANSITION
+    );
+  });
+});
+
+// ============================================================================
+// TEST 35: FIX-P2-LINKEDVOID-1 & FIX-P2-VOIDSEAM-1 (v2.66)
+// ============================================================================
+describe('TEST 35: Linked Old-Metal Lot Void Guard & Voided-Lot URD Confirm Guard (v2.66)', () => {
+  it('refuses direct public void of URD/sale lots, allows tx seam void, and blocks confirming VOIDED-lot URD', async () => {
+    const saleLot = await oldMetalLotService.createOldMetalLot(
+      {
+        receivedFrom: 'Sale Exchange',
+        receivedDate: '2026-07-15',
+        metal: 'GOLD',
+        grossWeightMg: 6000,
+        purityPercent: 91.6,
+        saleInvoiceId: 'INV-VOID-TEST',
+      },
+      FIRM_ID
+    );
+
+    await expect(
+      oldMetalLotService.updateOldMetalLotStatus(saleLot.id, FIRM_ID, 'VOIDED', 'Direct void')
+    ).rejects.toThrow(ERR.INVALID_LOT_TRANSITION);
+
+    // Tx seam (P2-7) used by Phase 3 credit notes still voids the linked lot atomically
+    safeTransaction((tx) => {
+      oldMetalLotService.updateOldMetalLotStatusTx(
+        tx,
+        saleLot.id,
+        FIRM_ID,
+        'VOIDED',
+        'Credit note reversal'
+      );
+    });
+    expect((await oldMetalLotRepository.getById(saleLot.id, FIRM_ID))?.status).toBe('VOIDED');
+
+    const urd = await urdPurchaseService.createURDPurchase(
+      {
+        customerName: 'Linked URD Seller',
+        purchaseDate: '2026-07-15',
+        metalType: 'GOLD',
+        grossWeightMg: 10000,
+        purityPercent: 91.6,
+        ratePerGramPaise: 600000,
+        paymentMode: 'CASH',
+      },
+      FIRM_ID
+    );
+
+    await expect(
+      oldMetalLotService.updateOldMetalLotStatus(
+        urd.oldMetalLotId,
+        FIRM_ID,
+        'VOIDED',
+        'Direct void'
+      )
+    ).rejects.toThrow(ERR.INVALID_LOT_TRANSITION);
+
+    // Simulate a VOIDED lot on a still-DRAFT URD -> confirmURDPurchaseTx must refuse before consuming sequence
+    safeTransaction((tx) => {
+      oldMetalLotService.updateOldMetalLotStatusTx(tx, urd.oldMetalLotId, FIRM_ID, 'VOIDED');
+    });
+
+    await expect(urdPurchaseService.confirmURDPurchase(urd.id, FIRM_ID)).rejects.toThrow(
+      ERR.INVALID_LOT_TRANSITION
+    );
+    const urdCounters = await db
+      .select()
+      .from(sequenceCounters)
+      .where(eq(sequenceCounters.id, `${FIRM_ID}_URD_2020-2030`));
+    expect(urdCounters.length).toBe(0);
+  });
+});
+
+// ============================================================================
+// TEST 36: FIX-P2-WEIGHTGUARD-2 (v2.66 Addendum 1) — URD, Old-Metal & Loose Stock
+// ============================================================================
+describe('TEST 36: Fractional Weight & Count Rejection in Old-Metal, URD & Loose Stock (v2.66)', () => {
+  it('rejects fractional weights and piece counts across oldMetalLot, URD & looseStock services', async () => {
+    await expect(
+      oldMetalLotService.createOldMetalLot(
+        {
+          receivedFrom: 'Fractional Lot',
+          receivedDate: '2026-07-15',
+          metal: 'GOLD',
+          grossWeightMg: 5000.5,
+          purityPercent: 91.6,
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.OLD_METAL_GROSS_WEIGHT_INVALID);
+
+    await expect(
+      urdPurchaseService.createURDPurchase(
+        {
+          customerName: 'Fractional URD',
+          purchaseDate: '2026-07-15',
+          metalType: 'GOLD',
+          grossWeightMg: 10000.25,
+          purityPercent: 91.6,
+          ratePerGramPaise: 600000,
+          paymentMode: 'CASH',
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.URD_GROSS_WEIGHT_INVALID);
+
+    const urd = await urdPurchaseService.createURDPurchase(
+      {
+        customerName: 'Valid URD',
+        purchaseDate: '2026-07-15',
+        metalType: 'GOLD',
+        grossWeightMg: 10000,
+        purityPercent: 91.6,
+        ratePerGramPaise: 600000,
+        paymentMode: 'CASH',
+      },
+      FIRM_ID
+    );
+    await expect(
+      urdPurchaseService.updateURDPurchase(urd.id, FIRM_ID, { grossWeightMg: 10000.5 })
+    ).rejects.toThrow(ERR.URD_GROSS_WEIGHT_INVALID);
+
+    const looseDesign = await createTestDesign('GOLD', 'LOOSE');
+    await expect(
+      looseStockService.addLooseStock(
+        {
+          designId: looseDesign.id,
+          categoryId: 'CAT_1',
+          purityPercent: 91.6,
+          purityKarat: 22,
+          pieceCount: 2.5,
+          totalWeightMg: 10000,
+          hsnCode: '7113',
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+
+    await expect(
+      looseStockService.addLooseStock(
+        {
+          designId: looseDesign.id,
+          categoryId: 'CAT_1',
+          purityPercent: 91.6,
+          purityKarat: 22,
+          pieceCount: 2,
+          totalWeightMg: 10000.5,
+          hsnCode: '7113',
+        },
+        FIRM_ID
+      )
+    ).rejects.toThrow(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+
+    const lot = await looseStockService.addLooseStock(
+      {
+        designId: looseDesign.id,
+        categoryId: 'CAT_1',
+        purityPercent: 91.6,
+        purityKarat: 22,
+        pieceCount: 4,
+        totalWeightMg: 20000,
+        hsnCode: '7113',
+      },
+      FIRM_ID
+    );
+
+    expect(() =>
+      safeTransaction((tx) =>
+        looseStockService.sellFromLooseLot(tx, lot.id, FIRM_ID, 1.5, 5000, 'INV-F1')
+      )
+    ).toThrow(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+
+    expect(() =>
+      safeTransaction((tx) =>
+        looseStockService.sellFromLooseLot(tx, lot.id, FIRM_ID, 1, 5000.5, 'INV-F1')
+      )
+    ).toThrow(ERR.LOOSE_STOCK_WEIGHT_INVALID);
+
+    expect(() =>
+      safeTransaction((tx) =>
+        looseStockService.restoreToLooseLot(tx, lot.id, FIRM_ID, 1.5, 5000, 'CN-F1')
+      )
+    ).toThrow(ERR.LOOSE_STOCK_QUANTITY_INVALID);
+
+    expect(() =>
+      safeTransaction((tx) =>
+        looseStockService.restoreToLooseLot(tx, lot.id, FIRM_ID, 1, 5000.5, 'CN-F1')
+      )
+    ).toThrow(ERR.LOOSE_STOCK_WEIGHT_INVALID);
   });
 });

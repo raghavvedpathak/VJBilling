@@ -1,7 +1,7 @@
 // tests/phase4/phase4_migration_stepM.test.ts
 // STEP M — MIGRATION & DEPLOYMENT ORDER TEST SUITE
 // Tests P4-M1 through P4-M6, 0006_phase4_gold_intelligence.sql, indexes, and idempotency.
-// Aligned with Phase 2 v2.59 (FIX-OLDMETAL-SUPPLIER-1 v2.55 + FIX-OLDMETAL-SUPPLIER-REV-1 v2.56).
+// Aligned with Phase 2 v2.66 (FIX-OLDMETAL-SUPPLIER-1 v2.55 + FIX-OLDMETAL-SUPPLIER-REV-1 v2.56 + FIX-P2-BATCHCANCEL-1 v2.63).
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -178,9 +178,9 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Test 5: P4-M3: VALID_LOT_TRANSITIONS adherence (aligned with Phase 2 v2.55/v2.56)
+  // Test 5: P4-M3: VALID_LOT_TRANSITIONS adherence (aligned with Phase 2 v2.66)
   // ---------------------------------------------------------------------------
-  test('P4-M3: VALID_LOT_TRANSITIONS matches Phase 2 v2.59 / Phase 4 specification exactly', () => {
+  test('P4-M3: VALID_LOT_TRANSITIONS matches Phase 2 v2.66 / Phase 4 specification exactly', () => {
     expect(VALID_LOT_TRANSITIONS.RECEIVED).toEqual([
       'PENDING',
       'SENT_TO_MELT',
@@ -189,8 +189,8 @@ describe('STEP M — MIGRATION & DEPLOYMENT ORDER', () => {
       'GIVEN_TO_SUPPLIER',
     ]);
     expect(VALID_LOT_TRANSITIONS.PENDING).toEqual(['SENT_TO_REFINERY', 'RECEIVED', 'VOIDED']);
-    expect(VALID_LOT_TRANSITIONS.SENT_TO_REFINERY).toEqual(['SETTLED']);
-    expect(VALID_LOT_TRANSITIONS.SENT_TO_MELT).toEqual([]);
+    expect(VALID_LOT_TRANSITIONS.SENT_TO_REFINERY).toEqual(['SETTLED', 'RECEIVED']);
+    expect(VALID_LOT_TRANSITIONS.SENT_TO_MELT).toEqual(['RECEIVED']);
     expect(VALID_LOT_TRANSITIONS.ISSUED_TO_KARIGAR).toEqual(['RECEIVED']);
     expect(VALID_LOT_TRANSITIONS.SETTLED).toEqual([]);
     expect(VALID_LOT_TRANSITIONS.VOIDED).toEqual([]);

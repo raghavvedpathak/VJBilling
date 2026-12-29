@@ -1,5 +1,5 @@
 // types/phase2/phase2.types.ts
-// Phase 2 canonical type definitions — strictly aligned with VJ BILLING Phase 2 v2.62
+// Phase 2 canonical type definitions — strictly aligned with VJ BILLING Phase 2 v2.66
 // Preserves Phase 3/4 cross-phase seams (P2-1 through P2-19) and Phase 4 ItemEventType extensions.
 
 import {
@@ -79,11 +79,12 @@ export type OldMetalLotStatus =
 export type OldMetalStage = 'OLD' | 'MELTED' | 'FINE';
 
 // FIX-OLDMETAL-VOID-1 (v2.33) + FIX-OLDMETAL-SUPPLIER-1 (v2.55) + FIX-OLDMETAL-SUPPLIER-REV-1 (v2.56)
+// + FIX-P2-BATCHCANCEL-1 (v2.63: SENT_TO_MELT -> RECEIVED and SENT_TO_REFINERY -> RECEIVED on unfinished batch cancel)
 export const VALID_LOT_TRANSITIONS: Record<OldMetalLotStatus, OldMetalLotStatus[]> = {
   RECEIVED:          ['PENDING', 'SENT_TO_MELT', 'ISSUED_TO_KARIGAR', 'VOIDED', 'GIVEN_TO_SUPPLIER'],
   PENDING:           ['SENT_TO_REFINERY', 'RECEIVED', 'VOIDED'],
-  SENT_TO_REFINERY:  ['SETTLED'],
-  SENT_TO_MELT:      [],
+  SENT_TO_REFINERY:  ['SETTLED', 'RECEIVED'], // FIX-P2-BATCHCANCEL-1 (v2.63)
+  SENT_TO_MELT:      ['RECEIVED'],            // FIX-P2-BATCHCANCEL-1 (v2.63)
   ISSUED_TO_KARIGAR: ['RECEIVED'],
   SETTLED:           [],
   VOIDED:            [],
@@ -98,7 +99,7 @@ export type Metal = 'GOLD' | 'SILVER';
 export type URDPurchaseStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELLED'; // FIX-URD-CANCEL-1 (v2.57)
 export type URDMetalType = 'GOLD' | 'SILVER';
 
-// Fine Stock Types — STEP 12.16 (FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61)
+// Fine Stock Types — STEP 12.16 (v2.60 FIX-P2-FINESTOCK-1, v2.61 FIX-P2-PURCHFINE-1, v2.63 FIX-P2-KPAY-1, v2.64 FIX-P2-KPAYREV-1)
 export type FineStockDirection = 'IN' | 'OUT';
 
 export type FineStockInMovementType =
@@ -107,12 +108,14 @@ export type FineStockInMovementType =
   | 'KARIGAR_RETURN'
   | 'KARIGAR_ISSUE_REVERSAL'
   | 'OPENING'
-  | 'PURCHASE_RECEIPT';
+  | 'PURCHASE_RECEIPT'
+  | 'KARIGAR_PAYMENT_REVERSAL';
 
 export type FineStockOutMovementType =
   | 'ISSUED_TO_KARIGAR'
   | 'GIVEN_TO_SUPPLIER'
-  | 'OPENING_REVERSAL';
+  | 'OPENING_REVERSAL'
+  | 'PAID_TO_KARIGAR';
 
 export type FineStockMovementType = FineStockInMovementType | FineStockOutMovementType;
 
@@ -120,6 +123,7 @@ export type FineStockRefType =
   | 'REFINERY_BATCH'
   | 'KARIGAR_ISSUE'
   | 'KARIGAR_RETURN'
+  | 'KARIGAR_PAYMENT'
   | 'SUPPLIER_PAYMENT'
   | 'FINE_STOCK_MOVEMENT'
   | 'PURCHASE_INVOICE';
@@ -546,7 +550,7 @@ export interface LowStockDesignPurityVariant {
 
 export type LowStockDesign = LowStockDesignPurityVariant;
 
-// Canonical Phase 2 Audit Payload union (aligned with Phase 2 v2.62 STEP R — 39 canonical members + legacy compat)
+// Canonical Phase 2 Audit Payload union (aligned with Phase 2 v2.66 STEP R — 39 canonical members + legacy compat)
 export type Phase2AuditPayload =
   | { eventType: 'CATEGORY_CREATED'; payload: { categoryId: string; name: string; code: string; restored?: boolean } }
   | { eventType: 'CATEGORY_UPDATED'; payload: { categoryId: string; oldName: string; newName: string } }

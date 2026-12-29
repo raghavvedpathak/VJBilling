@@ -14,8 +14,9 @@ import { isNotNull, sql } from 'drizzle-orm';
 import { firms, financialYears } from './phase1_core';
 
 // =============================================================================
-// PHASE 2 — INVENTORY TRUTH LAYER (v2.62 SPECIFICATION)
-// Aligned with FIX-P2-FINESTOCK-1 (v2.60), FIX-P2-STATE-1 (v2.60), and FIX-P2-PURCHFINE-1 (v2.61).
+// PHASE 2 — INVENTORY TRUTH LAYER (v2.66 SPECIFICATION)
+// Aligned with FIX-P2-FINESTOCK-1 (v2.60), FIX-P2-PURCHFINE-1 (v2.61),
+// FIX-P2-KPAY-1 (v2.63), and FIX-P2-KPAYREV-1 (v2.64).
 // Preserves Phase 4 item_events enum extensions and legacy oldGoldLots alias.
 // =============================================================================
 
@@ -323,9 +324,9 @@ export const looseStockEvents = sqliteTable(
   })
 );
 
-// Fine Stock Movements (STEP 12.16 — FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61)
+// Fine Stock Movements (STEP 12.16 — FIX-P2-FINESTOCK-1 v2.60 + FIX-P2-PURCHFINE-1 v2.61 + FIX-P2-KPAY-1 v2.63 + FIX-P2-KPAYREV-1 v2.64)
 // Append-only perpetual fine-metal stock per firm & metal (counted in fine weight at 100%).
-// Consumed by Phase 3 (supplier metal payments & bullion purchase receipts) and Phase 4 (refinery & karigar).
+// Consumed by Phase 3 (supplier/karigar metal payments & bullion purchase receipts) and Phase 4 (refinery & karigar).
 export const fineStockMovements = sqliteTable(
   'fine_stock_movements',
   {
@@ -342,13 +343,15 @@ export const fineStockMovements = sqliteTable(
         'KARIGAR_ISSUE_REVERSAL',
         'OPENING',
         'PURCHASE_RECEIPT',
+        'KARIGAR_PAYMENT_REVERSAL',
         'ISSUED_TO_KARIGAR',
         'GIVEN_TO_SUPPLIER',
         'OPENING_REVERSAL',
+        'PAID_TO_KARIGAR',
       ],
     }).notNull(),
     movementDate: text('movement_date').notNull(), // ISO date YYYY-MM-DD
-    refType: text('ref_type'), // REFINERY_BATCH | KARIGAR_ISSUE | KARIGAR_RETURN | SUPPLIER_PAYMENT | FINE_STOCK_MOVEMENT | PURCHASE_INVOICE
+    refType: text('ref_type'), // REFINERY_BATCH | KARIGAR_ISSUE | KARIGAR_RETURN | KARIGAR_PAYMENT | SUPPLIER_PAYMENT | FINE_STOCK_MOVEMENT | PURCHASE_INVOICE
     refId: text('ref_id'),
     notes: text('notes'),
     createdAt: text('created_at').notNull(),
@@ -360,11 +363,11 @@ export const fineStockMovements = sqliteTable(
     weightCheck: check('chk_fine_stock_weight', sql`${table.fineWeightMg} > 0`),
     movementTypeCheck: check(
       'chk_fine_stock_movement_type',
-      sql`${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT','ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL')`
+      sql`${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT','KARIGAR_PAYMENT_REVERSAL','ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL','PAID_TO_KARIGAR')`
     ),
     directionMovementCheck: check(
       'chk_fine_stock_dir_movement',
-      sql`(${table.direction} = 'IN' AND ${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT')) OR (${table.direction} = 'OUT' AND ${table.movementType} IN ('ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL'))`
+      sql`(${table.direction} = 'IN' AND ${table.movementType} IN ('REFINERY_RECEIPT','SUPPLIER_PAYMENT_REVERSAL','KARIGAR_RETURN','KARIGAR_ISSUE_REVERSAL','OPENING','PURCHASE_RECEIPT','KARIGAR_PAYMENT_REVERSAL')) OR (${table.direction} = 'OUT' AND ${table.movementType} IN ('ISSUED_TO_KARIGAR','GIVEN_TO_SUPPLIER','OPENING_REVERSAL','PAID_TO_KARIGAR'))`
     ),
     idxFineStockFirmMetalDate: index('idx_fine_stock_firm_metal_date').on(
       table.firmId,
