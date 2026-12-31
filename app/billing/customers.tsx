@@ -23,12 +23,11 @@ import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { GlassCard, GlassButton, HeaderPill } from '@/components/ui/Glass';
+import { GlassCard, HeaderPill } from '@/components/ui/Glass';
 import { FixedGlassBar, fixedBarStyles } from '@/components/ui/FixedGlassBar';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { customerService } from '@/services/phase3/customerService';
-import { customerRepository } from '@/repositories/phase3/customerRepository';
 import { Customer } from '@/types/phase3/phase3.types';
 import { getThemeColors } from '@/constants/theme';
 import { formatRupees } from '@/utils/currency';
@@ -46,7 +45,6 @@ import {
   CreditCard,
   FileText,
   AlertCircle,
-  User,
   Wallet,
 } from 'lucide-react-native';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
@@ -147,17 +145,14 @@ export default function CustomersMasterScreen() {
 
   const handleMobileChange = (val: string) => {
     setMobile(val);
-    if (val.trim().length === 10 && activeFirmId) {
-      try {
-        const existing = customerRepository.findByMobile(activeFirmId, val.trim());
-        if (existing && (!editingCustomer || existing.id !== editingCustomer.id)) {
-          setDuplicateWarning(`Customer "${existing.name}" already uses this mobile number.`);
-        } else {
-          setDuplicateWarning(null);
-        }
-      } catch {
-        setDuplicateWarning(null);
-      }
+    const trimmed = val.trim();
+    if (trimmed.length === 10) {
+      const existing = customersList.find(
+        (c) => c.mobile === trimmed && (!editingCustomer || c.id !== editingCustomer.id)
+      );
+      setDuplicateWarning(
+        existing ? `Customer "${existing.name}" already uses this mobile number.` : null
+      );
     } else {
       setDuplicateWarning(null);
     }
@@ -176,20 +171,20 @@ export default function CustomersMasterScreen() {
         await customerService.updateCustomer(activeFirmId, editingCustomer.id, {
           name: name.trim(),
           mobile: mobile.trim() || null,
-          gstin: gstin.trim() || null,
+          gstin: gstin.trim().toUpperCase() || null,
           address: address.trim() || null,
           aadhaarNumber: aadhaarNumber.trim() || null,
-          panNumber: panNumber.trim() || null,
+          panNumber: panNumber.trim().toUpperCase() || null,
         });
       } else {
         await customerService.createCustomer({
           firmId: activeFirmId,
           name: name.trim(),
           mobile: mobile.trim() || null,
-          gstin: gstin.trim() || null,
+          gstin: gstin.trim().toUpperCase() || null,
           address: address.trim() || null,
           aadhaarNumber: aadhaarNumber.trim() || null,
-          panNumber: panNumber.trim() || null,
+          panNumber: panNumber.trim().toUpperCase() || null,
         });
       }
 
@@ -217,7 +212,7 @@ export default function CustomersMasterScreen() {
           onPress: async () => {
             if (!activeFirmId) return;
             try {
-              await customerService.softDeleteCustomer(activeFirmId, customer.id);
+              await customerService.deactivateCustomer(activeFirmId, customer.id);
               try {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               } catch {}
@@ -289,7 +284,7 @@ export default function CustomersMasterScreen() {
           </View>
         ) : filteredCustomers.length === 0 ? (
           <View style={s.centerContainer}>
-            <Text style={s.emptyTitle}>
+            <Text style={[s.emptyTitle, { color: colors.text }]}>
               {searchQuery ? 'No Matching Customers' : 'No Customers Registered Yet'}
             </Text>
             <Text style={s.emptySubtitle}>

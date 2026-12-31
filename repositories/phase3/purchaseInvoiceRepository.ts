@@ -1,6 +1,7 @@
-// repositories/phase3/purchaseInvoiceRepository.ts — Phase 3 Purchase Invoice Data Access Layer
-// Implements STEP 15 — PURCHASE INVOICE DOMAIN MODEL (v5.1, v5.21 FIX-V521-8 Option A, v5.26 FEAT-PURCHASE-AUTOSTOCK-1)
-// Manages purchase_invoices and purchase_invoice_items tables.
+// repositories/phase3/purchaseInvoiceRepository.ts — Phase 3 Purchase Invoice Repository (v5.80)
+// STEP 15 / STEP 36.5–36.7: Strictly SYNCHRONOUS & APPEND-ONLY (FIX-P3-SYNCTX-1).
+// Supports taxGroupId (FIX-PURCHASE-GST-1), createdItemId (FEAT-PURCHASE-AUTOSTOCK-1),
+// and bookingId / toFineStock / fineStockMovementId (FEAT-RATEBOOK-1 v5.70).
 
 import { eq, and, desc } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
@@ -14,9 +15,7 @@ import {
 } from '@/types/phase3/phase3.types';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -26,32 +25,29 @@ function getDb(customTx?: any): DbOrTx {
 
 export const purchaseInvoiceRepository = {
   /**
-   * Inserts a new purchase invoice record inside transaction.
-   * Single-operation POSTED-only.
+   * Inserts a new POSTED purchase invoice header inside safeTransaction().
    */
   insert(tx: any, data: NewPurchaseInvoice): PurchaseInvoice {
     const conn = getDb(tx);
-    const id = data.id ?? Crypto.randomUUID();
-    const createdAt = data.createdAt ?? now();
-    const postedAt = data.postedAt ?? now();
-    const status = data.status ?? 'POSTED';
+    const timestamp = now();
 
     const record: PurchaseInvoice = {
-      id,
+      id: data.id ?? Crypto.randomUUID(),
       firmId: data.firmId,
       fyId: data.fyId,
       supplierId: data.supplierId,
       supplierInvoiceNumber: data.supplierInvoiceNumber ?? null,
       supplierInvoiceDate: data.supplierInvoiceDate,
       invoiceNumber: data.invoiceNumber,
-      status,
+      status: data.status ?? 'POSTED',
       taxableAmountPaise: Math.round(data.taxableAmountPaise),
       cgstPaise: Math.round(data.cgstPaise ?? 0),
       sgstPaise: Math.round(data.sgstPaise ?? 0),
       totalAmountPaise: Math.round(data.totalAmountPaise),
+      taxGroupId: data.taxGroupId ?? null,
       notes: data.notes ?? null,
-      createdAt,
-      postedAt,
+      createdAt: data.createdAt ?? timestamp,
+      postedAt: data.postedAt ?? timestamp,
     };
 
     conn.insert(purchaseInvoices).values(record).run();
@@ -59,15 +55,12 @@ export const purchaseInvoiceRepository = {
   },
 
   /**
-   * Inserts a single purchase invoice line item.
-   * APPEND-ONLY: No update or delete methods exist.
+   * Inserts a purchase invoice line item inside safeTransaction() (APPEND-ONLY).
    */
   insertItem(tx: any, data: NewPurchaseInvoiceItem): PurchaseInvoiceItem {
     const conn = getDb(tx);
-    const id = data.id ?? Crypto.randomUUID();
-
     const record: PurchaseInvoiceItem = {
-      id,
+      id: data.id ?? Crypto.randomUUID(),
       invoiceId: data.invoiceId,
       itemDescription: data.itemDescription,
       metalType: data.metalType ?? null,
@@ -81,6 +74,9 @@ export const purchaseInvoiceRepository = {
       lineTotalPaise: Math.round(data.lineTotalPaise),
       hsnCode: data.hsnCode ?? null,
       createdItemId: data.createdItemId ?? null,
+      bookingId: data.bookingId ?? null,
+      toFineStock: data.toFineStock ?? 0,
+      fineStockMovementId: data.fineStockMovementId ?? null,
     };
 
     conn.insert(purchaseInvoiceItems).values(record).run();
@@ -88,7 +84,7 @@ export const purchaseInvoiceRepository = {
   },
 
   /**
-   * Updates createdItemId on a purchase invoice line item (STEP 36.6 back-link).
+   * STEP 36.6(k): Back-links createdItemId onto a purchase_invoice_items row within the same POST tx.
    */
   updateItemCreatedItemId(tx: any, itemId: string, createdItemId: string): void {
     const conn = getDb(tx);
@@ -100,43 +96,59 @@ export const purchaseInvoiceRepository = {
   },
 
   /**
-   * Finds a purchase invoice by UUID.
+   * STEP 36.7(b): Back-links fineStockMovementId onto a purchase_invoice_items row within the same POST tx.
    */
-  async getById(id: string, customTx?: any): Promise<PurchaseInvoice | null> {
-    const conn = getDb(customTx);
-    const rows = conn
-      .select()
-      .from(purchaseInvoices)
-      .where(eq(purchaseInvoices.id, id))
-      .limit(1)
-      .all();
-    return (rows[0] as PurchaseInvoice) || null;
-  },
-
-  /**
-   * Synchronous getById for transaction contexts.
-   */
-  getByIdSync(tx: any, id: string): PurchaseInvoice | null {
+  updateItemFineStockMovementId(tx: any, itemId: string, fineStockMovementId: string): void {
     const conn = getDb(tx);
-    const rows = conn
-      .select()
-      .from(purchaseInvoices)
-      .where(eq(purchaseInvoices.id, id))
-      .limit(1)
-      .all();
-    return (rows[0] as PurchaseInvoice) || null;
+    conn
+      .update(purchaseInvoiceItems)
+      .set({ fineStockMovementId })
+      .where(eq(purchaseInvoiceItems.id, itemId))
+      .run();
   },
 
   /**
-   * Finds a purchase invoice by its formatted invoice number within a firm.
+   * Firm-scoped lookup by (firmId, id).
    */
-  async findByInvoiceNumber(
+  findById(tx: any, firmId: string, id: string): PurchaseInvoice | null {
+    if (!firmId || !id) return null;
+    const conn = getDb(tx);
+    const row = conn
+      .select()
+      .from(purchaseInvoices)
+      .where(and(eq(purchaseInvoices.firmId, firmId), eq(purchaseInvoices.id, id)))
+      .get();
+    return (row as PurchaseInvoice) || null;
+  },
+
+  /**
+   * Finds a purchase invoice by UUID (optionally firm-scoped).
+   */
+  getById(id: string, firmIdOrTx?: string | any, customTx?: any): PurchaseInvoice | null {
+    if (!id) return null;
+    if (typeof firmIdOrTx === 'string') {
+      return this.findById(customTx, firmIdOrTx, id);
+    }
+    const conn = getDb(firmIdOrTx);
+    const row = conn
+      .select()
+      .from(purchaseInvoices)
+      .where(eq(purchaseInvoices.id, id))
+      .get();
+    return (row as PurchaseInvoice) || null;
+  },
+
+  /**
+   * Finds a purchase invoice by its formatted PUR number within a firm.
+   */
+  findByInvoiceNumber(
     firmId: string,
     invoiceNumber: string,
     customTx?: any
-  ): Promise<PurchaseInvoice | null> {
+  ): PurchaseInvoice | null {
+    if (!firmId || !invoiceNumber) return null;
     const conn = getDb(customTx);
-    const rows = conn
+    const row = conn
       .select()
       .from(purchaseInvoices)
       .where(
@@ -145,15 +157,15 @@ export const purchaseInvoiceRepository = {
           eq(purchaseInvoices.invoiceNumber, invoiceNumber)
         )
       )
-      .limit(1)
-      .all();
-    return (rows[0] as PurchaseInvoice) || null;
+      .get();
+    return (row as PurchaseInvoice) || null;
   },
 
   /**
-   * Lists all purchase invoices for a firm, ordered newest first.
+   * Lists all purchase invoices for a firm ordered newest first.
    */
-  async listByFirm(firmId: string, customTx?: any): Promise<PurchaseInvoice[]> {
+  listByFirm(firmId: string, customTx?: any): PurchaseInvoice[] {
+    if (!firmId) return [];
     const conn = getDb(customTx);
     return conn
       .select()
@@ -166,11 +178,8 @@ export const purchaseInvoiceRepository = {
   /**
    * Lists all purchase invoices for a supplier within a firm.
    */
-  async listBySupplier(
-    firmId: string,
-    supplierId: string,
-    customTx?: any
-  ): Promise<PurchaseInvoice[]> {
+  listBySupplier(firmId: string, supplierId: string, customTx?: any): PurchaseInvoice[] {
+    if (!firmId || !supplierId) return [];
     const conn = getDb(customTx);
     return conn
       .select()
@@ -186,25 +195,11 @@ export const purchaseInvoiceRepository = {
   },
 
   /**
-   * Fetches line items for a specific purchase invoice.
+   * Fetches all line items for a specific purchase invoice.
    */
-  async getItemsByInvoiceId(
-    invoiceId: string,
-    customTx?: any
-  ): Promise<PurchaseInvoiceItem[]> {
+  getItemsByInvoiceId(invoiceId: string, customTx?: any): PurchaseInvoiceItem[] {
+    if (!invoiceId) return [];
     const conn = getDb(customTx);
-    return conn
-      .select()
-      .from(purchaseInvoiceItems)
-      .where(eq(purchaseInvoiceItems.invoiceId, invoiceId))
-      .all() as PurchaseInvoiceItem[];
-  },
-
-  /**
-   * Synchronous getItemsByInvoiceId for transaction contexts.
-   */
-  getItemsByInvoiceIdSync(tx: any, invoiceId: string): PurchaseInvoiceItem[] {
-    const conn = getDb(tx);
     return conn
       .select()
       .from(purchaseInvoiceItems)

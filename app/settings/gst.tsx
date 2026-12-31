@@ -15,7 +15,6 @@ import {
   KeyboardAvoidingView,
   StyleSheet,
 } from 'react-native';
-import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { useSession } from '@/hooks/useSession';
@@ -25,9 +24,6 @@ import { GlassCard, GlassButton, HeaderPill, FixedGlassBar, fixedBarStyles } fro
 import {
   Percent,
   Plus,
-  ArrowLeft,
-  CheckCircle2,
-  XCircle,
   Pencil,
   Ban,
   Layers,
@@ -44,10 +40,9 @@ import {
 } from 'lucide-react-native';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { getThemeColors } from '@/constants/theme';
-import { ERR } from '@/constants/errorCodes';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 
 export default function GSTSettingsScreen() {
-  const router = useRouter();
   const { firm } = useSession();
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const rawColors = getThemeColors(activeTheme);
@@ -109,9 +104,12 @@ export default function GSTSettingsScreen() {
       Alert.alert('Validation Error', 'Please enter a name for the tax rate.');
       return;
     }
-    const parsedPercent = parseFloat(ratePercent);
-    if (isNaN(parsedPercent) || parsedPercent <= 0) {
-      Alert.alert('Validation Error', 'Rate percentage must be a positive number.');
+    const parsedPercent = parseFloat(ratePercent.trim());
+    if (!Number.isFinite(parsedPercent) || parsedPercent <= 0 || parsedPercent > 50) {
+      Alert.alert(
+        'Validation Error',
+        'Rate percentage must be greater than 0% and at most 50% per component.'
+      );
       return;
     }
 
@@ -131,12 +129,8 @@ export default function GSTSettingsScreen() {
       setRateName('');
       setRatePercent('');
       await loadData();
-    } catch (e: any) {
-      if (e.message === ERR.DUPLICATE_TAX_RATE_NAME) {
-        Alert.alert('Duplicate Name', 'A tax rate with this name already exists for your firm.');
-      } else {
-        Alert.alert('Error', e.message || 'Failed to save tax rate.');
-      }
+    } catch (e) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     }
   };
 
@@ -153,12 +147,8 @@ export default function GSTSettingsScreen() {
       try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
       setEditingRate(null);
       await loadData();
-    } catch (e: any) {
-      if (e.message === ERR.DUPLICATE_TAX_RATE_NAME) {
-        Alert.alert('Duplicate Name', 'A tax rate with this name already exists.');
-      } else {
-        Alert.alert('Error', e.message || 'Failed to update rate name.');
-      }
+    } catch (e) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     }
   };
 
@@ -178,15 +168,8 @@ export default function GSTSettingsScreen() {
               await taxMasterService.deactivateTaxRate(rate.id, firm.id);
               try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
               await loadData();
-            } catch (e: any) {
-              if (e.message === ERR.TAX_RATE_IN_USE) {
-                Alert.alert(
-                  'Rate In Use',
-                  'This tax rate is currently used by an active Tax Group and cannot be deactivated.'
-                );
-              } else {
-                Alert.alert('Error', e.message || 'Failed to deactivate tax rate.');
-              }
+            } catch (e) {
+              Alert.alert('Error', getUserFriendlyErrorMessage(e));
             }
           },
         },
@@ -222,20 +205,8 @@ export default function GSTSettingsScreen() {
       setSelectedCgstRateId('');
       setSelectedSgstRateId('');
       await loadData();
-    } catch (e: any) {
-      if (e.message === ERR.TAX_GROUP_ASYMMETRIC_RATES) {
-        Alert.alert(
-          'Rate Mismatch',
-          'Intra-state GST requires CGST rate to match SGST rate exactly. Please select symmetric rates.'
-        );
-      } else if (e.message === ERR.TAX_GROUP_INVALID_COMPONENTS) {
-        Alert.alert(
-          'Invalid Components',
-          'A Tax Group must contain exactly one CGST and one SGST component.'
-        );
-      } else {
-        Alert.alert('Error', e.message || 'Failed to create tax group.');
-      }
+    } catch (e) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     }
   };
 
@@ -255,15 +226,8 @@ export default function GSTSettingsScreen() {
               await taxMasterService.deactivateTaxGroup(group.id, firm.id);
               try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
               await loadData();
-            } catch (e: any) {
-              if (e.message === ERR.TAX_GROUP_IN_USE) {
-                Alert.alert(
-                  'Group In Use',
-                  'This tax group is referenced by past invoices and cannot be modified.'
-                );
-              } else {
-                Alert.alert('Error', e.message || 'Failed to deactivate tax group.');
-              }
+            } catch (e) {
+              Alert.alert('Error', getUserFriendlyErrorMessage(e));
             }
           },
         },
@@ -278,8 +242,8 @@ export default function GSTSettingsScreen() {
       await taxMasterService.activateTaxRate(rate.id, firm.id);
       try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
       await loadData();
-    } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to activate tax rate.');
+    } catch (e) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     }
   };
 
@@ -290,8 +254,8 @@ export default function GSTSettingsScreen() {
       await taxMasterService.activateTaxGroup(group.id, firm.id);
       try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
       await loadData();
-    } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to activate tax group.');
+    } catch (e) {
+      Alert.alert('Error', getUserFriendlyErrorMessage(e));
     }
   };
 
@@ -1426,7 +1390,9 @@ export default function GSTSettingsScreen() {
                           setSelectedSgstRateId(matchingSgst.id);
                         }
                         if (!groupName || groupName.startsWith('GST')) {
-                          const total = ((r.rateBps * 2) / 100).toFixed(0);
+                          const total = ((r.rateBps * 2) / 100)
+                            .toFixed(2)
+                            .replace(/\.?0+$/, '');
                           setGroupName(`GST ${total}%`);
                         }
                       }}

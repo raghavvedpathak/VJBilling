@@ -1,9 +1,10 @@
-// services/phase3/debitNoteService.ts — Phase 3 Debit Note Service
-// Implements STEP 14 Specification (v5.22 FIX-V522-11 / v5.23 FIX-V523-1 / v5.25 FIX-SANITIZE-1 & FIX-AUDITSHAPE-1)
-// Underbilling correction. Increases customer receivable. Single-operation POSTED-only.
+// services/phase3/debitNoteService.ts — Phase 3 Debit Note Service (v5.80)
+// STEP 14: FIX-V522-11, FIX-DN-GUARD-1, FIX-DN-COLUMNS-1, FIX-P3-FIRMREAD-1,
+// FIX-P3-NOTEGST-1 (pre-GST additionalTaxablePaise + original invoice tax group CGST/SGST).
+// Single-operation POSTED-only. Synchronous safeTransaction + post-commit cache invalidation.
 
 import * as Crypto from 'expo-crypto';
-import db, { db as dbNamed } from '@/db/client';
+import { safeTransaction } from '@/db/safeTransaction';
 import { debitNoteRepository } from '@/repositories/phase3/debitNoteRepository';
 import { invoiceRepository } from '@/repositories/phase3/invoiceRepository';
 import { ledgerRepository } from '@/repositories/phase3/ledgerRepository';
@@ -11,128 +12,105 @@ import { firmRepository } from '@/repositories/phase1/firmRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
-import { resolveTransactionFyId } from '@/services/phase1/fyService';
+import { fyService } from '@/services/phase1/fyService';
 import { generateInvoiceNumber } from '@/services/phase3/invoiceNumberService';
-import { accountingTruthService } from '@/services/phase3/accountingTruthService';
+import {
+  accountingTruthService,
+  computeGstOnTaxable,
+} from '@/services/phase3/accountingTruthService';
 import { sanitizeText } from '@/utils/sanitize';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
 import { ERR } from '@/constants/errorCodes';
-import {
+import type {
   DebitNote,
   CreateDebitNoteInput,
   CreateDebitNoteResult,
 } from '@/types/phase3/phase3.types';
 
-function getSafeDeviceId(): string {
-  try {
-    return getDeviceId();
-  } catch {
-    return 'DEV-DEVICE-ID';
-  }
-}
-
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
-  if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
-    return customTx;
-  }
-  const fallback = dbNamed || db;
-  return (fallback as any)?.db ? (fallback as any).db : fallback;
-}
-
 /**
- * Creates and posts a Debit Note for underbilling correction.
- * Increases customer receivable.
- * Executes all 10 steps inside a single atomic db.transaction().
+ * STEP 14 — createDebitNote():
+ * Wrapper: Dual guard -> validate additionalTaxablePaise & reason -> resolveTransactionFyId ->
+ * ONE synchronous safeTransaction() -> post-commit MMKV cache invalidation.
  */
-export async function createDebitNote(input: CreateDebitNoteInput): Promise<CreateDebitNoteResult> {
-  // Dual Fortress Guards
+export async function createDebitNote(
+  input: CreateDebitNoteInput
+): Promise<CreateDebitNoteResult> {
+  // Step 1 (wrapper): Dual guard
   await leaseService.assertNoActiveLease();
   safeModeService.assertNotInSafeMode();
 
-  if (!input.firmId) {
-    throw new Error(ERR.FIRM_NOT_FOUND);
-  }
-  if (!input.entryDate) {
-    throw new Error('ENTRY_DATE_REQUIRED');
-  }
+  if (!input.firmId) throw new Error(ERR.FIRM_NOT_FOUND);
 
-  // Step 4 Validations:
-  // Validate input.additionalAmountPaise > 0 — throw DEBIT_NOTE_AMOUNT_ZERO if not
-  if (!input.additionalAmountPaise || input.additionalAmountPaise <= 0) {
+  // Step 4: Validate additionalTaxablePaise > 0 and non-empty sanitized reason
+  if (
+    !Number.isInteger(input.additionalTaxablePaise) ||
+    input.additionalTaxablePaise <= 0
+  ) {
     throw new Error(ERR.DEBIT_NOTE_AMOUNT_ZERO);
   }
-
-  // Validate input.reason is non-empty string — throw DEBIT_NOTE_REASON_EMPTY if not
-  if (!input.reason || typeof input.reason !== 'string' || input.reason.trim().length === 0) {
+  if (!input.reason || typeof input.reason !== 'string' || !input.reason.trim()) {
     throw new Error(ERR.DEBIT_NOTE_REASON_EMPTY);
   }
-
-  // reason = sanitizeText(input.reason) — throw INVALID_TEXT_CONTENT if sanitizeText() rejects it
   const sanitizedReason = sanitizeText(input.reason);
-  if (!sanitizedReason) {
+  if (!sanitizedReason || !sanitizedReason.trim()) {
     throw new Error(ERR.INVALID_TEXT_CONTENT);
   }
 
-  const conn = getDb();
-  const deviceId = getSafeDeviceId();
+  // Step 2 (wrapper): Resolve fyId from entryDate BEFORE opening safeTransaction
+  const fyId = await fyService.resolveTransactionFyId(input.firmId, input.entryDate);
+  const deviceId = getDeviceId();
 
-  return conn.transaction(async (tx: any) => {
-    // Step 1: DUAL GUARD — await firmRepository.getById(tx, input.firmId) ?? throw FIRM_NOT_FOUND
-    const firm = firmRepository.getById(input.firmId, tx);
-    if (!firm) {
-      throw new Error(ERR.FIRM_NOT_FOUND);
+  const result = safeTransaction((tx) => {
+    // Step 1 (tx): Verify firm exists via firmRepository.findById (FIX-P3-FIRMREAD-1)
+    const firm = firmRepository.findById(tx, input.firmId);
+    if (!firm) throw new Error(ERR.FIRM_NOT_FOUND);
+
+    // Step 3: Validate originalInvoice exists, matches firm, and is POSTED
+    const originalInvoice = invoiceRepository.getById(input.originalInvoiceId, undefined, tx);
+    if (!originalInvoice) throw new Error(ERR.INVOICE_NOT_FOUND);
+    if (originalInvoice.firmId !== input.firmId) throw new Error(ERR.FIRM_INVOICE_MISMATCH);
+    if (originalInvoice.status !== 'POSTED') throw new Error(ERR.INVOICE_NOT_POSTED);
+    if (!originalInvoice.customerId) throw new Error(ERR.CUSTOMER_REQUIRED);
+
+    // FIX-P3-NOTEGST-1 (v5.73): Compute CGST/SGST on additionalTaxablePaise using original invoice's tax group
+    const taxContext = accountingTruthService.buildHistoricalTaxContext(
+      originalInvoice.invoiceType,
+      originalInvoice.taxGroupId,
+      input.firmId,
+      tx
+    );
+    if (!taxContext) {
+      throw new Error(ERR.RATE_NOT_CONFIGURED);
     }
 
-    // Step 2: fyId = await resolveTransactionFyId(input.firmId, input.entryDate)
-    // Throws ENTRY_DATE_IN_CLOSED_FY if no ACTIVE FY covers entryDate.
-    const fyId = resolveTransactionFyId(input.firmId, input.entryDate, tx);
-    if (!fyId) {
-      throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
-    }
+    const taxableValuePaise = input.additionalTaxablePaise;
+    const { cgstPaise, sgstPaise } = computeGstOnTaxable(taxableValuePaise, taxContext);
+    const additionalAmountPaise = taxableValuePaise + cgstPaise + sgstPaise;
 
-    // Step 3: Validate originalInvoice — await saleInvoiceRepository.getById(tx, input.originalInvoiceId) ?? throw INVOICE_NOT_FOUND
-    const originalInvoice = await invoiceRepository.getById(input.originalInvoiceId, tx);
-    if (!originalInvoice) {
-      throw new Error(ERR.INVOICE_NOT_FOUND);
-    }
-
-    // Confirm invoice.firmId === input.firmId — throw FIRM_INVOICE_MISMATCH if not
-    if (originalInvoice.firmId !== input.firmId) {
-      throw new Error(ERR.FIRM_INVOICE_MISMATCH);
-    }
-
-    // Confirm invoice.status === 'POSTED' — throw INVOICE_NOT_POSTED if not
-    if (originalInvoice.status !== 'POSTED') {
-      throw new Error(ERR.INVOICE_NOT_POSTED);
-    }
-
-    // Step 5: dnNumber = await generateInvoiceNumber(tx, input.firmId, fyId, 'DN')
-    const dnNumber = await generateInvoiceNumber(tx, input.firmId, fyId, 'DN');
-
+    // Step 5: Allocate DN number inside transaction
+    const dnNumber = generateInvoiceNumber(tx, input.firmId, fyId, 'DN');
     const debitNoteId = Crypto.randomUUID();
-    const nowIso = now();
-    const additionalAmountPaise = Math.round(input.additionalAmountPaise);
+    const timestamp = now();
 
-    // Step 6: INSERT into debit_notes
-    // No DRAFT state — debit notes are single-operation POSTED-only (Rule 3)
+    // Step 6: Insert into debit_notes (NO customerId column — FIX-DN-COLUMNS-1)
     const debitNote = debitNoteRepository.insert(tx, {
       id: debitNoteId,
       firmId: input.firmId,
       fyId,
-      customerId: originalInvoice.customerId,
       originalInvoiceId: originalInvoice.id,
       dnNumber,
       entryDate: input.entryDate,
-      reason: sanitizedReason,
+      reason: sanitizedReason.trim(),
       additionalAmountPaise,
+      taxableValuePaise,
+      cgstPaise,
+      sgstPaise,
       status: 'POSTED',
-      createdAt: nowIso,
+      createdAt: timestamp,
     });
 
-    // Step 7: INSERT into ledger_entries — DEBIT entry increases customer receivable
+    // Step 7: Insert DEBIT ledger entry for customer receivable (canonical columns only)
     const ledgerEntry = ledgerRepository.insert(tx, {
       id: Crypto.randomUUID(),
       firmId: input.firmId,
@@ -143,12 +121,11 @@ export async function createDebitNote(input: CreateDebitNoteInput): Promise<Crea
       amountPaise: additionalAmountPaise,
       linkedEntityType: 'DEBIT_NOTE',
       linkedEntityId: debitNote.id,
-      notes: sanitizedReason,
-      description: `Debit Note ${dnNumber} (Adjustment on ${originalInvoice.invoiceNumber || originalInvoice.id})`,
-      createdAt: nowIso,
+      description: sanitizedReason.trim(),
+      createdAt: timestamp,
     });
 
-    // Step 8: auditRepo.log(tx, { eventType: 'DEBIT_NOTE_CREATED', firmId, entityId: debitNote.id, deviceId, payload })
+    // Step 8: Canonical audit log (keeps customerId in payload, NOT as DB column)
     auditRepository.log(tx, {
       eventType: 'DEBIT_NOTE_CREATED',
       firmId: input.firmId,
@@ -158,67 +135,50 @@ export async function createDebitNote(input: CreateDebitNoteInput): Promise<Crea
         dnNumber,
         originalInvoiceId: originalInvoice.id,
         customerId: originalInvoice.customerId,
+        taxableValuePaise,
+        cgstPaise,
+        sgstPaise,
         additionalAmountPaise,
-        reason: sanitizedReason,
+        reason: sanitizedReason.trim(),
       },
     });
 
-    // Step 9: Invalidate MMKV balance cache for this customer
-    accountingTruthService.invalidateCache(input.firmId, 'CUSTOMER', originalInvoice.customerId);
-
-    // Step 10: COMMIT transaction. Return: { debitNote, ledgerEntry, dnNumber }
     return {
       debitNote,
       ledgerEntry,
       dnNumber,
+      customerId: originalInvoice.customerId,
     };
   });
+
+  // Step 9: Post-commit MMKV balance cache invalidation
+  accountingTruthService.invalidateCache(input.firmId, 'CUSTOMER', result.customerId);
+
+  // Step 10: Return { debitNote, ledgerEntry, dnNumber }
+  return {
+    debitNote: result.debitNote,
+    ledgerEntry: result.ledgerEntry,
+    dnNumber: result.dnNumber,
+  };
 }
 
-/**
- * Gets a debit note by ID.
- */
-export async function getDebitNoteById(
-  id: string,
-  firmId?: string,
-  customTx?: any
-): Promise<DebitNote | null> {
-  const note = await debitNoteRepository.getById(id, customTx);
-  if (!note) return null;
-  if (firmId && note.firmId !== firmId) return null;
-  return note;
+export function getDebitNoteById(id: string, firmId?: string): DebitNote | null {
+  return debitNoteRepository.getById(id, firmId);
 }
 
-/**
- * Gets all debit notes linked to a specific original invoice.
- */
-export async function getDebitNotesByInvoice(
+export function getDebitNotesByInvoice(
   originalInvoiceId: string,
-  firmId: string,
-  customTx?: any
-): Promise<DebitNote[]> {
-  return debitNoteRepository.findByOriginalInvoiceId(firmId, originalInvoiceId, customTx);
+  firmId: string
+): DebitNote[] {
+  return debitNoteRepository.findByOriginalInvoiceId(firmId, originalInvoiceId);
 }
 
-/**
- * Lists all debit notes for a firm.
- */
-export async function listDebitNotes(
-  firmId: string,
-  customTx?: any
-): Promise<DebitNote[]> {
-  return debitNoteRepository.listByFirm(firmId, customTx);
+export function listDebitNotes(firmId: string): DebitNote[] {
+  return debitNoteRepository.listByFirm(firmId);
 }
 
-/**
- * Lists all debit notes for a customer.
- */
-export async function listDebitNotesByCustomer(
-  firmId: string,
-  customerId: string,
-  customTx?: any
-): Promise<DebitNote[]> {
-  return debitNoteRepository.listByCustomer(firmId, customerId, customTx);
+export function listDebitNotesByCustomer(firmId: string, customerId: string): DebitNote[] {
+  return debitNoteRepository.listByCustomer(firmId, customerId);
 }
 
 export const debitNoteService = {

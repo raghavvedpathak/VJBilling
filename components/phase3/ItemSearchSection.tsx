@@ -1,6 +1,7 @@
-// components/ItemSearchSection.tsx — Phase 3 Item Search UI
-// LOCKED UI CONTRACT: FIX-ITEM-SEARCH-UI-1 (v5.15)
-// Triggers: Item Name, SKU, Barcode Scan | Max 5 results | Debounce 300ms | No direct DB queries | No raw item.status
+// components/phase3/ItemSearchSection.tsx — Phase 3 Item Search UI (v5.80)
+// LOCKED UI CONTRACT (STEP 7A, FIX-ITEM-SEARCH-UI-1, P3-5):
+// Triggers: Item Name, SKU, HUID, Barcode Scan | Max 5 results | Debounce 300ms |
+// No direct DB queries (inventorySearchService.searchItems only) | [PHANTOM] amber badge | No raw item.status.
 
 import React, { useState, useEffect, useCallback, memo, useRef } from 'react';
 import {
@@ -18,10 +19,10 @@ import { inventorySearchService } from '@/services/phase2/inventorySearchService
 import type { ItemSearchResult } from '@/types/phase2/phase2.types';
 import { COLORS } from '@/constants/theme';
 
-interface ItemSearchSectionProps {
+export interface ItemSearchSectionProps {
   firmId: string;
   onSelectItem: (item: ItemSearchResult) => void;
-  disabled?: boolean;
+  disabled?: boolean | undefined;
 }
 
 function getHighlightedSegments(text: string, query: string): { part: string; isMatch: boolean }[] {
@@ -44,27 +45,29 @@ function getHighlightedSegments(text: string, query: string): { part: string; is
   }
 }
 
-// Matched text highlighter component
-const HighlightedText = memo(({ text, query, style }: { text: string | null | undefined; query: string; style: any }) => {
-  if (!text) return null;
-  const segments = getHighlightedSegments(text, query);
+const HighlightedText = memo(
+  ({ text, query, style }: { text: string | null | undefined; query: string; style: any }) => {
+    if (!text) return null;
+    const segments = getHighlightedSegments(text, query);
 
-  return (
-    <Text style={style}>
-      {segments.map((seg, i) =>
-        seg.isMatch ? (
-          <Text key={`${seg.part}-${i}`} style={[style, styles.highlight]}>
-            {seg.part}
-          </Text>
-        ) : (
-          <Text key={`${seg.part}-${i}`} style={style}>
-            {seg.part}
-          </Text>
-        )
-      )}
-    </Text>
-  );
-});
+    return (
+      <Text style={style}>
+        {segments.map((seg, i) =>
+          seg.isMatch ? (
+            <Text key={`${seg.part}-${i}`} style={[style, styles.highlight]}>
+              {seg.part}
+            </Text>
+          ) : (
+            <Text key={`${seg.part}-${i}`} style={style}>
+              {seg.part}
+            </Text>
+          )
+        )}
+      </Text>
+    );
+  }
+);
+HighlightedText.displayName = 'HighlightedText';
 
 export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
   firmId,
@@ -79,13 +82,15 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
   const [barcodeNotFoundMessage, setBarcodeNotFoundMessage] = useState<string | null>(null);
   const [permission, requestPermission] = useCameraPermissions();
 
-  const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextDebounceRef = useRef(false);
+  const scanLockRef = useRef(false);
 
-  // Perform search via inventorySearchService.searchItems ONLY (no direct items table queries)
+  // Strictly routes through Phase 2 inventorySearchService.searchItems()
   const performSearch = useCallback(
     async (searchQuery: string, isBarcode = false) => {
       const trimmed = searchQuery.trim();
-      if (trimmed.length < 2) {
+      if (!isBarcode && trimmed.length < 2) {
         setResults([]);
         setTotalCount(0);
         setBarcodeNotFoundMessage(null);
@@ -98,16 +103,18 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
       try {
         const found = await inventorySearchService.searchItems(firmId, trimmed);
         setTotalCount(found.length);
-
-        // LOCKED CONTRACT: Maximum 5 results shown. Do not paginate.
+        // LOCKED CONTRACT: Maximum 5 results shown. No pagination.
         setResults(found.slice(0, 5));
 
         if (isBarcode && found.length === 0) {
           setBarcodeNotFoundMessage('Item not found. Check barcode or search by name.');
         }
-      } catch (err) {
+      } catch {
         setResults([]);
         setTotalCount(0);
+        if (isBarcode) {
+          setBarcodeNotFoundMessage('Item not found. Check barcode or search by name.');
+        }
       } finally {
         setIsSearching(false);
       }
@@ -115,15 +122,20 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
     [firmId]
   );
 
-  // Debounced typeahead: 300ms debounce, minimum 2 characters
+  // 300ms debounced typeahead (skipped once when triggered directly by barcode scan)
   useEffect(() => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
 
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
+    }
+
     if (query.trim().length >= 2) {
       debounceTimerRef.current = setTimeout(() => {
-        performSearch(query);
+        void performSearch(query, false);
       }, 300);
     } else {
       setResults([]);
@@ -139,7 +151,10 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
   }, [query, performSearch]);
 
   const handleBarcodeScanned = async ({ data }: { data: string }) => {
+    if (scanLockRef.current) return;
+    scanLockRef.current = true;
     setScannerVisible(false);
+    skipNextDebounceRef.current = true;
     setQuery(data);
     await performSearch(data, true);
   };
@@ -164,6 +179,7 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
       const res = await requestPermission();
       if (!res.granted) return;
     }
+    scanLockRef.current = false;
     setScannerVisible(true);
   };
 
@@ -204,16 +220,16 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
         </TouchableOpacity>
       </View>
 
-      {/* Barcode not found inline warning */}
       {barcodeNotFoundMessage && (
         <Text style={styles.inlineWarning}>{barcodeNotFoundMessage}</Text>
       )}
 
-      {/* Search Results List (Maximum 5 items) */}
       {results.length > 0 && (
         <View style={styles.resultsCard}>
           {results.map((item) => {
-            const availableWeightGrams = ((item.netWeightMg ?? item.grossWeightMg ?? 0) / 1000).toFixed(3);
+            const availableWeightGrams = (
+              (item.netWeightMg ?? item.grossWeightMg ?? 0) / 1000
+            ).toFixed(3);
             const isPhantom = item.status === 'PHANTOM_AVAILABLE';
             const displayIdentifier = item.huid || item.sku;
 
@@ -239,7 +255,6 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
                     )}
                   </View>
 
-
                   <View style={styles.subRow}>
                     <Text style={styles.subTextLabel}>ID: </Text>
                     <HighlightedText
@@ -250,7 +265,6 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
                   </View>
                 </View>
 
-                {/* Available weight in grams (3 decimal places) */}
                 <View style={styles.weightContainer}>
                   <Text style={styles.weightValue}>{availableWeightGrams} g</Text>
                   <Text style={styles.weightSub}>available</Text>
@@ -259,7 +273,6 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
             );
           })}
 
-          {/* Prompt if more than 5 results matched */}
           {totalCount > 5 && (
             <View style={styles.refinePrompt}>
               <Text style={styles.refineText}>
@@ -270,7 +283,6 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
         </View>
       )}
 
-      {/* Barcode Camera Modal */}
       <Modal
         visible={scannerVisible}
         animationType="slide"
@@ -292,7 +304,7 @@ export const ItemSearchSection: React.FC<ItemSearchSectionProps> = ({
             barcodeScannerSettings={{
               barcodeTypes: ['qr', 'code128', 'code39', 'ean13', 'upc_a'],
             }}
-            onBarcodeScanned={handleBarcodeScanned}
+            onBarcodeScanned={scannerVisible ? handleBarcodeScanned : undefined}
           />
           <View style={styles.overlayCenter}>
             <View style={styles.scanTargetBox} />
@@ -419,7 +431,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     letterSpacing: 0.5,
   },
-
   subRow: {
     flexDirection: 'row',
     alignItems: 'center',

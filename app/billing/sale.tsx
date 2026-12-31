@@ -1,8 +1,8 @@
-// app/billing/sale.tsx — Phase 3 Canonical Sale Screen (v4.0, v5.15, v5.21, v5.35)
+// app/billing/sale.tsx — Phase 3 Canonical Sale Screen (v5.80)
 // Section Order (LOCKED): Customer → Items → Old Metal → Summary → Payments
-// Scroll-friendly, inline warnings only, manual rate explicit opt-in, preview gate before save
+// Scroll-friendly, inline warnings only, manual rate explicit opt-in, preview gate before save.
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -23,9 +23,7 @@ import {
   Receipt,
   CreditCard,
   Trash2,
-  Edit3,
   Check,
-  X,
   AlertCircle,
   Eye,
   ArrowLeft,
@@ -43,24 +41,33 @@ import { useSession } from '@/hooks/useSession';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { CustomerSearchPickerModal } from '@/components/phase3/CustomerSearchPickerModal';
 import { ItemSearchSection } from '@/components/phase3/ItemSearchSection';
-import { LooseStockEntrySection, LooseStockEntryPayload } from '@/components/phase3/LooseStockEntrySection';
+import {
+  LooseStockEntrySection,
+  LooseStockEntryPayload,
+} from '@/components/phase3/LooseStockEntrySection';
 import { InvoiceGstSection } from '@/components/phase3/InvoiceGstSection';
 import { InvoicePreviewModal } from '@/components/phase3/InvoicePreviewModal';
 
 import { draftInvoiceService } from '@/services/phase3/draftInvoiceService';
+import {
+  invoicePreviewService,
+  parseDraftOldMetalLines,
+} from '@/services/phase3/invoicePreviewService';
 import { invoicePostService } from '@/services/phase3/invoicePostService';
 import { rateEngineService } from '@/services/phase3/rateEngineService';
-import { accountingTruthService } from '@/services/phase3/accountingTruthService';
-import { customerService } from '@/services/phase3/customerService';
-import { taxMasterService } from '@/services/phase3/taxMasterService';
+import { paymentService } from '@/services/phase3/paymentService';
+import { bankAccountService } from '@/services/phase3/bankAccountService';
 import { formatPaiseToRupees, rupeesToPaise, getCurrencySymbol } from '@/utils/currency';
 import { resolveFineWeightMg } from '@/utils/purity.constants';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 
 import type {
+  BankAccount,
   Customer,
-  SaleInvoiceWithItems,
-  SaleInvoiceItem,
+  ExcessSettlementInput,
   InvoiceCalculation,
+  PaymentMode,
+  SaleInvoiceWithItems,
 } from '@/types/phase3/phase3.types';
 import type { ItemSearchResult } from '@/types/phase2/phase2.types';
 import { COLORS } from '@/constants/theme';
@@ -79,35 +86,41 @@ export default function SaleScreen() {
   const [customerPickerVisible, setCustomerPickerVisible] = useState(false);
   const [customerError, setCustomerError] = useState<string | null>(null);
 
-  // Section 2: Items & Rates
+  // Section 2: Items & Rates (FIX-RATE-PERLINE-1 + STEP 7A Manual Rate Opt-In)
   const [dailyRatePaise, setDailyRatePaise] = useState<number>(720000);
+  const [dailySilverRatePaise, setDailySilverRatePaise] = useState<number | null>(null);
   const [activeRatePaise, setActiveRatePaise] = useState<number>(720000);
   const [isManualRate, setIsManualRate] = useState<number>(0);
+  const [manualOverrideUnlocked, setManualOverrideUnlocked] = useState<boolean>(false);
   const [manualRateInputRupees, setManualRateInputRupees] = useState<string>('');
   const [rateError, setRateError] = useState<string | null>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
 
-  // GST Groups
-  const [metalTaxGroupId, setMetalTaxGroupId] = useState<string>('');
-  const [makingTaxGroupId, setMakingTaxGroupId] = useState<string>('');
+  // Single Whole-Value GST Group (FIX-GST-WHOLEVALUE-1)
+  const [taxGroupId, setTaxGroupId] = useState<string | null>(null);
+  const [gstError, setGstError] = useState<string | null>(null);
 
-  // Section 3: Old Metal (v5.1, v5.46)
+  // Section 3: Old Metal Line Builder (persisted via draftInvoiceService.addOldMetalToDraft)
   const [oldMetalMetal, setOldMetalMetal] = useState<'GOLD' | 'SILVER'>('GOLD');
   const [oldMetalGramsText, setOldMetalGramsText] = useState<string>('');
   const [oldMetalPurityText, setOldMetalPurityText] = useState<string>('91.6');
   const [oldMetalFineGrams, setOldMetalFineGrams] = useState<number>(0);
   const [oldMetalBhavText, setOldMetalBhavText] = useState<string>('');
   const [oldMetalNotes, setOldMetalNotes] = useState<string>('');
-  const [oldMetalDeductionPaise, setOldMetalDeductionPaise] = useState<number>(0);
+  const [oldMetalPreviewValuePaise, setOldMetalPreviewValuePaise] = useState<number>(0);
+  const [oldMetalError, setOldMetalError] = useState<string | null>(null);
 
-  // Section 4: Summary / Discount
+  // Section 4: Summary / Discount (Before GST — FIX-DISCOUNT-BEFORE-GST-1)
   const [discountRupeesText, setDiscountRupeesText] = useState<string>('');
+  const [liveCalc, setLiveCalc] = useState<InvoiceCalculation | null>(null);
 
-  // Section 5: Payments & Excess Settlement (Step 12 — FIX-OLD-GOLD-UI-1 v5.15)
-  const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER' | 'MIXED'>('CASH');
+  // Section 5: Payments & Excess Settlement (STEP 11 / STEP 12)
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [paymentMode, setPaymentMode] = useState<PaymentMode>('CASH');
+  const [paymentBankAccountId, setPaymentBankAccountId] = useState<string | null>(null);
   const [amountPaidRupeesText, setAmountPaidRupeesText] = useState<string>('');
   const [excessChoice, setExcessChoice] = useState<'PAY_NOW' | 'PAY_LATER'>('PAY_LATER');
-  const [excessPaymentMode, setExcessPaymentMode] = useState<'CASH' | 'BANK' | 'UPI'>('CASH');
+  const [excessPaymentMode, setExcessPaymentMode] = useState<PaymentMode>('CASH');
   const [excessBankAccountId, setExcessBankAccountId] = useState<string>('');
 
   // Preview Gate state
@@ -116,110 +129,199 @@ export default function SaleScreen() {
   const [isPosting, setIsPosting] = useState(false);
   const [postSuccessMessage, setPostSuccessMessage] = useState<string | null>(null);
 
-  // 1. Initial Draft Creation
+  const firmHasGstin = Boolean(firm?.gstin && firm.gstin.trim().length > 0);
+
+  const refreshDraftAndCalc = useCallback(
+    async (draftId: string, firmId: string) => {
+      const fresh = await draftInvoiceService.getDraft(draftId, firmId);
+      setDraft(fresh);
+      if (fresh && fresh.items.length > 0 && (!firmHasGstin || fresh.taxGroupId)) {
+        try {
+          const calc = await invoicePreviewService.previewInvoice(draftId, firmId);
+          setLiveCalc(calc);
+          setItemsError(null);
+        } catch (err) {
+          setLiveCalc(null);
+          setItemsError(getUserFriendlyErrorMessage(err));
+        }
+      } else {
+        setLiveCalc(null);
+      }
+      return fresh;
+    },
+    [firmHasGstin]
+  );
+
+  // 1. Initial Draft Creation (customerId starts null; CUSTOMER_REQUIRED enforced at POST)
   useEffect(() => {
     async function initDraft() {
       if (!firm?.id || !activeFY?.id) return;
       setIsInitializing(true);
       try {
-        const rates = await rateEngineService.getCurrentRates(firm.id);
-        const defaultRate = rates?.gold24BasePerGramPaise || rates?.gold22BasePerGramPaise || 720000;
-        setDailyRatePaise(defaultRate);
-        setActiveRatePaise(defaultRate);
-        setManualRateInputRupees((defaultRate / 100).toFixed(0));
+        const [rates, banks] = await Promise.all([
+          rateEngineService.getCurrentRates(firm.id),
+          bankAccountService.listBankAccounts(firm.id),
+        ]);
+        const defaultGoldRate =
+          rates?.gold24BasePerGramPaise || rates?.gold22BasePerGramPaise || 720000;
+        const defaultSilverRate = rates?.silverCashPerGramPaise ?? null;
 
-        // Create initial draft
-        const newDraft = await draftInvoiceService.createDraft({
+        setDailyRatePaise(defaultGoldRate);
+        setDailySilverRatePaise(defaultSilverRate);
+        setActiveRatePaise(defaultGoldRate);
+        setManualRateInputRupees((defaultGoldRate / 100).toFixed(0));
+
+        setBankAccounts(banks);
+        const defaultBank = banks.find((b) => b.isDefault === 1) ?? banks[0] ?? null;
+        if (defaultBank) {
+          setPaymentBankAccountId(defaultBank.id);
+          setExcessBankAccountId(defaultBank.id);
+        }
+
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const newDraft = await draftInvoiceService.createDraftInvoice({
           firmId: firm.id,
-          fyId: activeFY.id,
-          customerId: 'temp-walkin', // updated when customer chosen
-          metalRatePaisePerGram: defaultRate,
+          customerId: null,
+          invoiceDate: todayIso,
+          metalRatePaisePerGram: defaultGoldRate,
+          silverRatePaisePerGram: defaultSilverRate,
           isManualRate: 0,
         });
 
-        const fullDraft = await draftInvoiceService.getDraft(newDraft.id);
-        setDraft(fullDraft);
-      } catch (err: any) {
+        await refreshDraftAndCalc(newDraft.id, firm.id);
+      } catch (err) {
         console.error('Failed to init draft:', err);
+        setItemsError(getUserFriendlyErrorMessage(err));
       } finally {
         setIsInitializing(false);
       }
     }
 
     if (firm?.id && activeFY?.id) {
-      initDraft();
+      void initDraft();
     }
-  }, [firm?.id, activeFY?.id]);
+  }, [firm?.id, activeFY?.id, refreshDraftAndCalc]);
 
-  // Recalculate Old Metal Deduction & Fine Weight (v5.1 / v5.46)
+  // Preview Old Metal Line Fine Weight & Value before adding to draft
   useEffect(() => {
     const grams = parseFloat(oldMetalGramsText.trim()) || 0;
     const purity = parseFloat(oldMetalPurityText.trim()) || 0;
     const bhavRupees = parseFloat(oldMetalBhavText.trim()) || 0;
-    if (grams > 0 && purity > 0) {
+    if (grams > 0 && purity > 0 && purity <= 100) {
       const grossWeightMg = Math.round(grams * 1000);
       const { fineWeightMg } = resolveFineWeightMg(grossWeightMg, purity, oldMetalMetal);
       setOldMetalFineGrams(fineWeightMg / 1000);
       if (bhavRupees > 0) {
         const bhavPaise = Math.round(bhavRupees * 100);
-        const deduction = Math.round((fineWeightMg / 1000) * bhavPaise);
-        setOldMetalDeductionPaise(deduction);
+        setOldMetalPreviewValuePaise(Math.round((fineWeightMg / 1000) * bhavPaise));
       } else {
-        setOldMetalDeductionPaise(0);
+        setOldMetalPreviewValuePaise(0);
       }
     } else {
       setOldMetalFineGrams(0);
-      setOldMetalDeductionPaise(0);
+      setOldMetalPreviewValuePaise(0);
     }
   }, [oldMetalGramsText, oldMetalPurityText, oldMetalMetal, oldMetalBhavText]);
 
-  // Sync details into draft whenever discount or old metal changes
-  useEffect(() => {
-    if (!draft?.id) return;
-    const discountPaise = discountRupeesText ? (rupeesToPaise(parseFloat(discountRupeesText)) ?? 0) : 0;
-    draftInvoiceService.updateDraftDetails(draft.id, {
-      discountPaise,
-      oldMetalDeductionPaise,
-      oldMetalNotes: oldMetalNotes || undefined,
-      customerId: selectedCustomer?.id || undefined,
-    }).then(() => {
-      draftInvoiceService.getDraft(draft.id).then(setDraft);
-    });
-  }, [discountRupeesText, oldMetalDeductionPaise, oldMetalNotes, selectedCustomer?.id, draft?.id]);
+  // Persist customer selection onto draft header
+  const handleSelectCustomer = async (cust: Customer) => {
+    setSelectedCustomer(cust);
+    setCustomerPickerVisible(false);
+    setCustomerError(null);
+    if (draft?.id && firm?.id) {
+      try {
+        await draftInvoiceService.updateDraftHeader(draft.id, firm.id, {
+          customerId: cust.id,
+        });
+        await refreshDraftAndCalc(draft.id, firm.id);
+      } catch (err) {
+        setCustomerError(getUserFriendlyErrorMessage(err));
+      }
+    }
+  };
 
-  const rateDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  // Persist single Tax Group onto draft header (FIX-GST-WHOLEVALUE-1)
+  const handleSelectTaxGroup = async (id: string) => {
+    setTaxGroupId(id);
+    setGstError(null);
+    if (draft?.id && firm?.id) {
+      try {
+        await draftInvoiceService.updateDraftHeader(draft.id, firm.id, {
+          taxGroupId: id,
+        });
+        await refreshDraftAndCalc(draft.id, firm.id);
+      } catch (err) {
+        setGstError(getUserFriendlyErrorMessage(err));
+      }
+    }
+  };
+
+  // Sync discount (Before GST) onto draft header
+  const discountDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleDiscountChange = (text: string) => {
+    setDiscountRupeesText(text);
+    if (discountDebounceRef.current) clearTimeout(discountDebounceRef.current);
+    if (!draft?.id || !firm?.id) return;
+
+    discountDebounceRef.current = setTimeout(async () => {
+      const parsed = parseFloat(text.trim());
+      const discountPaise =
+        text.trim() === '' || Number.isNaN(parsed) || parsed < 0
+          ? 0
+          : (rupeesToPaise(parsed) ?? 0);
+      try {
+        await draftInvoiceService.updateDraftHeader(draft.id, firm.id, {
+          discountPaise,
+        });
+        await refreshDraftAndCalc(draft.id, firm.id);
+      } catch (err) {
+        setItemsError(getUserFriendlyErrorMessage(err));
+      }
+    }, 250);
+  };
+
+  const rateDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushRateUpdate = async (targetRatePaise: number) => {
     if (rateDebounceTimerRef.current) {
       clearTimeout(rateDebounceTimerRef.current);
       rateDebounceTimerRef.current = null;
     }
-    if (!draft?.id || targetRatePaise <= 0) return;
+    if (!draft?.id || !firm?.id || targetRatePaise <= 0) return;
     try {
       const isManual = targetRatePaise !== dailyRatePaise;
-      await draftInvoiceService.updateDraftDetails(draft.id, {
+      await draftInvoiceService.updateDraftHeader(draft.id, firm.id, {
         metalRatePaisePerGram: targetRatePaise,
         isManualRate: isManual ? 1 : 0,
       });
-      const updated = await draftInvoiceService.getDraft(draft.id);
-      if (updated) {
-        setDraft(updated);
-      }
-    } catch (err: any) {
-      console.error('Failed to sync rate update:', err);
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setRateError(getUserFriendlyErrorMessage(err));
     }
   };
 
-  // Clean up rate debounce timer on unmount
   useEffect(() => {
     return () => {
-      if (rateDebounceTimerRef.current) {
-        clearTimeout(rateDebounceTimerRef.current);
-      }
+      if (rateDebounceTimerRef.current) clearTimeout(rateDebounceTimerRef.current);
+      if (discountDebounceRef.current) clearTimeout(discountDebounceRef.current);
     };
   }, []);
 
-  // Handle continuous rate input update (ALWAYS OPEN & DIRECTLY EDITABLE)
+  // STEP 7A LOCKED: Manual rate requires explicit opt-in confirmation
+  const handleRequestManualOverride = () => {
+    Alert.alert(
+      'Override Daily Rate',
+      'You are entering a custom rate. This will override the daily rate. Are you sure?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Yes, Override Rate',
+          onPress: () => setManualOverrideUnlocked(true),
+        },
+      ]
+    );
+  };
+
   const handleRateInputChange = (text: string) => {
     setManualRateInputRupees(text);
     if (rateDebounceTimerRef.current) {
@@ -228,16 +330,15 @@ export default function SaleScreen() {
     }
 
     const rateRs = parseFloat(text.trim());
-    if (!isNaN(rateRs) && rateRs > 0) {
+    if (!Number.isNaN(rateRs) && rateRs > 0) {
       const newRatePaise = Math.round(rateRs * 100);
       setActiveRatePaise(newRatePaise);
-      const isManual = newRatePaise !== dailyRatePaise;
-      setIsManualRate(isManual ? 1 : 0);
+      setIsManualRate(newRatePaise !== dailyRatePaise ? 1 : 0);
       setRateError(null);
 
       if (draft?.id) {
         rateDebounceTimerRef.current = setTimeout(() => {
-          flushRateUpdate(newRatePaise);
+          void flushRateUpdate(newRatePaise);
         }, 200);
       }
     } else if (text.trim() === '') {
@@ -252,72 +353,109 @@ export default function SaleScreen() {
     setActiveRatePaise(dailyRatePaise);
     setManualRateInputRupees((dailyRatePaise / 100).toFixed(0));
     setIsManualRate(0);
+    setManualOverrideUnlocked(false);
     setRateError(null);
-
     await flushRateUpdate(dailyRatePaise);
   };
 
-  // Add Serialized Item to Draft
+  // Add Serialized Item to Draft (FIX-DRAFT-ENGINE-1)
   const handleAddSerializedItem = async (item: ItemSearchResult) => {
-    if (!draft?.id) return;
+    if (!draft?.id || !firm?.id) return;
     setItemsError(null);
     try {
-      await draftInvoiceService.addSerializedItem({
-        invoiceId: draft.id,
-        item,
-        metalTaxGroupId: metalTaxGroupId || undefined,
-        makingTaxGroupId: makingTaxGroupId || undefined,
-      });
-      const updated = await draftInvoiceService.getDraft(draft.id);
-      setDraft(updated);
-    } catch (err: any) {
-      setItemsError(err.message || 'Failed to add serialized item');
+      await draftInvoiceService.addItemToDraft(draft.id, item.itemId, firm.id);
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setItemsError(getUserFriendlyErrorMessage(err));
     }
   };
 
-  // Add Loose Stock to Draft (FEAT-LOOSE-STOCK-SALE-1 v5.35)
+  // Add Loose Stock to Draft (FIX-LOOSE-SALE-COMPLETE-1)
   const handleAddLooseStockItem = async (payload: LooseStockEntryPayload) => {
-    if (!draft?.id) return;
+    if (!draft?.id || !firm?.id) return;
     setItemsError(null);
     try {
-      await draftInvoiceService.addLooseStockItem({
-        invoiceId: draft.id,
-        designId: payload.designId,
-        purityPercent: payload.purityPercent,
-        qtySold: payload.qtySold,
-        weightSoldMg: payload.weightSoldMg,
-        itemName: payload.designName,
-        metal: payload.metal,
-        hsnCode: payload.hsnCode,
-        metalTaxGroupId: metalTaxGroupId || undefined,
-        makingTaxGroupId: makingTaxGroupId || undefined,
-      });
-      const updated = await draftInvoiceService.getDraft(draft.id);
-      setDraft(updated);
-    } catch (err: any) {
-      setItemsError(err.message || 'Failed to add loose stock item');
+      await draftInvoiceService.addLooseLotToDraft(
+        draft.id,
+        payload.looseLotId,
+        firm.id,
+        payload.qtySold,
+        payload.weightSoldMg
+      );
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setItemsError(getUserFriendlyErrorMessage(err));
     }
   };
 
-  // Remove Item Line
-  const handleRemoveItem = async (itemId: string) => {
-    if (!draft?.id) return;
+  // Remove Item Line from Draft
+  const handleRemoveItem = async (lineId: string) => {
+    if (!draft?.id || !firm?.id) return;
+    setItemsError(null);
     try {
-      await draftInvoiceService.removeItem(draft.id, itemId);
-      const updated = await draftInvoiceService.getDraft(draft.id);
-      setDraft(updated);
-    } catch (err: any) {
-      setItemsError(err.message || 'Failed to remove item');
+      await draftInvoiceService.removeItemFromDraft(draft.id, lineId, firm.id);
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setItemsError(getUserFriendlyErrorMessage(err));
     }
   };
 
-  // Preview Gate Validation & Trigger
+  // Persist Old Metal Exchange Line onto Draft (FIX-DRAFT-ENGINE-1 + FIX-P3-MGINPUT-1)
+  const handleAddOldMetalLine = async () => {
+    if (!draft?.id || !firm?.id) return;
+    setOldMetalError(null);
+
+    const grams = parseFloat(oldMetalGramsText.trim());
+    const purity = parseFloat(oldMetalPurityText.trim());
+    const bhavRupees = parseFloat(oldMetalBhavText.trim());
+    const grossWeightMg = Number.isFinite(grams) ? Math.round(grams * 1000) : 0;
+    const ratePaisePerGram = Number.isFinite(bhavRupees) ? Math.round(bhavRupees * 100) : 0;
+
+    if (grossWeightMg <= 0 || !Number.isFinite(purity) || purity <= 0 || purity > 100 || ratePaisePerGram <= 0) {
+      setOldMetalError('Enter valid gross weight (> 0), purity (0–100%), and bhav rate (> 0).');
+      return;
+    }
+
+    try {
+      await draftInvoiceService.addOldMetalToDraft(draft.id, firm.id, {
+        metal: oldMetalMetal,
+        description: oldMetalNotes.trim() || `Old ${oldMetalMetal} Exchange`,
+        grossWeightMg,
+        purityPct: purity,
+        ratePaisePerGram,
+      });
+      setOldMetalGramsText('');
+      setOldMetalBhavText('');
+      setOldMetalNotes('');
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setOldMetalError(getUserFriendlyErrorMessage(err));
+    }
+  };
+
+  const handleRemoveOldMetalLine = async (index: number) => {
+    if (!draft?.id || !firm?.id) return;
+    try {
+      await draftInvoiceService.removeOldMetalFromDraft(draft.id, firm.id, index);
+      await refreshDraftAndCalc(draft.id, firm.id);
+    } catch (err) {
+      setOldMetalError(getUserFriendlyErrorMessage(err));
+    }
+  };
+
+  // Preview Gate Validation & Trigger (STEP 17 — identical calculateInvoice as POST)
   const handleOpenPreview = async () => {
     setCustomerError(null);
     setItemsError(null);
+    setGstError(null);
 
     if (!selectedCustomer) {
       setCustomerError('Please select a customer before previewing invoice.');
+      return;
+    }
+
+    if (firmHasGstin && !taxGroupId) {
+      setGstError('Select a GST group to proceed.');
       return;
     }
 
@@ -327,63 +465,83 @@ export default function SaleScreen() {
     }
 
     try {
-      // Ensure any pending rate changes are flushed before previewing
       if (rateDebounceTimerRef.current) {
         await flushRateUpdate(activeRatePaise);
       }
-      const freshDraft = (await draftInvoiceService.getDraft(draft.id)) || draft;
-
-      const calc = await accountingTruthService.previewInvoice({
-        firmId: firm!.id,
-        metalValuePaise: freshDraft.taxableMetalAmtPaise,
-        makingChargesPaise: freshDraft.taxableMakingAmtPaise,
-        stoneAmtPaise: freshDraft.stoneAmtPaise,
-        metalTaxGroupId: metalTaxGroupId || undefined,
-        makingTaxGroupId: makingTaxGroupId || undefined,
-        oldMetalDeductionPaise: freshDraft.oldMetalDeductionPaise || 0,
-      });
-
+      const calc = await invoicePreviewService.previewInvoice(draft.id, firm!.id);
       setPreviewCalc(calc);
+      setLiveCalc(calc);
       setPreviewVisible(true);
-    } catch (err: any) {
-      setItemsError(err.message || 'Failed to compute invoice preview.');
+    } catch (err) {
+      setItemsError(getUserFriendlyErrorMessage(err));
     }
   };
 
-  // Confirm and Post Invoice
+  // Confirm & Post Invoice (STEP 9) + Optional Linked Receipt (STEP 11)
   const handleConfirmPost = async () => {
     if (!draft || !firm) return;
+    const effectiveNet = previewCalc?.netPayablePaise ?? liveCalc?.netPayablePaise ?? 0;
+    const isNegative = effectiveNet < 0;
+
+    const paidRupees = parseFloat(amountPaidRupeesText.trim());
+    const paidPaise =
+      !isNegative && !Number.isNaN(paidRupees) && paidRupees > 0
+        ? (rupeesToPaise(paidRupees) ?? 0)
+        : 0;
+
+    if (paidPaise > 0 && paymentMode !== 'CASH' && !paymentBankAccountId) {
+      Alert.alert(
+        'Bank Account Required',
+        'Select a bank account for BANK / UPI receipt before posting.'
+      );
+      return;
+    }
+
     setIsPosting(true);
     try {
-      const isNegative = (previewCalc?.netPayablePaise ?? draft.netPayablePaise ?? 0) < 0;
-
-      const oldMetalPayload = oldMetalDeductionPaise > 0 ? {
-        grossWeightMg: Math.round((parseFloat(oldMetalGramsText) || 0) * 1000),
-        purityPct: parseFloat(oldMetalPurityText) || 91.6,
-        metal: oldMetalMetal,
-        valuePaise: oldMetalDeductionPaise,
-        notes: oldMetalNotes || undefined,
-      } : undefined;
-
-      const excessSettlementPayload = isNegative ? {
-        choice: excessChoice,
-        mode: excessChoice === 'PAY_NOW' ? excessPaymentMode : undefined,
-        bankAccountId: (excessChoice === 'PAY_NOW' && (excessPaymentMode === 'BANK' || excessPaymentMode === 'UPI')) ? excessBankAccountId : undefined,
-      } : undefined;
+      let excessSettlement: ExcessSettlementInput | undefined;
+      if (isNegative) {
+        excessSettlement = {
+          choice: excessChoice,
+          ...(excessChoice === 'PAY_NOW'
+            ? {
+                mode: excessPaymentMode,
+                bankAccountId:
+                  excessPaymentMode === 'CASH' ? null : excessBankAccountId.trim() || null,
+              }
+            : {}),
+        };
+      }
 
       const posted = await invoicePostService.postInvoice({
-        draftInvoiceId: draft.id,
+        invoiceId: draft.id,
         firmId: firm.id,
-        oldMetal: oldMetalPayload,
-        excessSettlement: excessSettlementPayload,
+        ...(excessSettlement ? { excessSettlement } : {}),
       });
-      setPostSuccessMessage(`Invoice ${posted.invoiceNumber || 'POSTED'} successfully! Stock items marked SOLD.`);
+
+      if (paidPaise > 0 && posted.customerId) {
+        await paymentService.recordPayment({
+          firmId: firm.id,
+          partyId: posted.customerId,
+          partyType: 'CUSTOMER',
+          amountPaise: paidPaise,
+          mode: paymentMode,
+          bankAccountId: paymentMode === 'CASH' ? null : paymentBankAccountId,
+          paymentDate: posted.invoiceDate,
+          linkedInvoiceId: posted.id,
+          notes: `Receipt at billing for ${posted.invoiceNumber}`,
+        });
+      }
+
+      setPostSuccessMessage(
+        `Invoice ${posted.invoiceNumber || 'POSTED'} posted successfully! Stock updated.`
+      );
       setPreviewVisible(false);
       setTimeout(() => {
         router.replace('/dashboard');
       }, 1500);
-    } catch (err: any) {
-      Alert.alert('Post Error', err.message || 'Could not post invoice');
+    } catch (err) {
+      Alert.alert('Post Error', getUserFriendlyErrorMessage(err));
     } finally {
       setIsPosting(false);
     }
@@ -582,7 +740,7 @@ export default function SaleScreen() {
               </View>
 
               <View style={styles.rateCardStatusBox}>
-                {isManualRate === 1 ? (
+                {manualOverrideUnlocked ? (
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                     <View style={styles.manualRatePill}>
                       <View style={styles.manualDot} />
@@ -597,15 +755,23 @@ export default function SaleScreen() {
                     </TouchableOpacity>
                   </View>
                 ) : (
-                  <View style={styles.syncedRatePill}>
-                    <Check size={12} color="#059669" />
-                    <Text style={styles.syncedRatePillText}>DAILY BHAV</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <View style={styles.syncedRatePill}>
+                      <Check size={12} color="#059669" />
+                      <Text style={styles.syncedRatePillText}>DAILY BHAV</Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.resetRateChip}
+                      onPress={handleRequestManualOverride}
+                    >
+                      <Text style={styles.resetRateChipText}>Override Rate</Text>
+                    </TouchableOpacity>
                   </View>
                 )}
               </View>
             </View>
 
-            {/* Direct Open Editable Rate Input */}
+            {/* Direct Editable Rate Input (STEP 7A Opt-In Lock) */}
             <View style={styles.rateInputRowWrapper}>
               <View
                 style={[
@@ -619,10 +785,11 @@ export default function SaleScreen() {
                 <TextInput
                   style={styles.rateOpenTextInput}
                   value={manualRateInputRupees}
+                  editable={manualOverrideUnlocked}
                   onChangeText={handleRateInputChange}
                   onBlur={() => {
                     if (rateDebounceTimerRef.current && activeRatePaise > 0) {
-                      flushRateUpdate(activeRatePaise);
+                      void flushRateUpdate(activeRatePaise);
                     }
                   }}
                   keyboardType="numeric"
@@ -635,18 +802,25 @@ export default function SaleScreen() {
                 </View>
               </View>
             </View>
+
+            {dailySilverRatePaise !== null &&
+              (draft?.items ?? []).some((it) => it.metal === 'SILVER') && (
+                <Text style={styles.silverRateCaption}>
+                  Silver Daily Rate: {currencySymbol}
+                  {(dailySilverRatePaise / 100).toFixed(2)}/g
+                </Text>
+              )}
           </View>
 
           {rateError && <Text style={styles.inlineWarning}>{rateError}</Text>}
 
-          {/* Tax Group Selector */}
+          {/* Tax Group Selector (FIX-GST-WHOLEVALUE-1) */}
           <InvoiceGstSection
             firmId={firm?.id || ''}
-            hasGstin={!!firm?.gstin}
-            metalTaxGroupId={metalTaxGroupId || null}
-            makingTaxGroupId={makingTaxGroupId || null}
-            onSelectMetalTaxGroup={setMetalTaxGroupId}
-            onSelectMakingTaxGroup={setMakingTaxGroupId}
+            hasGstin={firmHasGstin}
+            taxGroupId={taxGroupId}
+            onSelectTaxGroup={handleSelectTaxGroup}
+            error={gstError}
           />
 
           {/* Serialized Item Search (FIX-ITEM-SEARCH-UI-1 v5.15) */}
@@ -675,17 +849,22 @@ export default function SaleScreen() {
                 const weightLabel = isLoose
                   ? `${it.qtySold} pcs (${((it.weightSoldMg || 0) / 1000).toFixed(3)} g)`
                   : `${((it.netWeightMg || it.grossWeightMg || 0) / 1000).toFixed(3)} g`;
+                const lineCalc = liveCalc?.lines?.[idx];
+                const displayMetal = lineCalc?.metalValuePaise ?? it.metalValuePaise;
+                const displayMaking = lineCalc?.makingChargesPaise ?? it.makingChargesPaise;
+                const displayTotal = lineCalc?.lineTotalPaise ?? it.lineTotalPaise;
 
                 return (
                   <View key={it.id || idx} style={styles.tableRow}>
                     <View style={styles.rowDesc}>
                       <Text style={styles.rowItemName}>{it.itemName}</Text>
                       <Text style={styles.rowMeta}>
-                        {weightLabel} | Metal: {formatPaiseToRupees(it.metalValuePaise)} | Making: {formatPaiseToRupees(it.makingChargesPaise)}
+                        {weightLabel} | Metal: {formatPaiseToRupees(displayMetal)} | Making:{' '}
+                        {formatPaiseToRupees(displayMaking)}
                       </Text>
                     </View>
                     <View style={styles.rowTotalCol}>
-                      <Text style={styles.rowTotalText}>{formatPaiseToRupees(it.lineTotalPaise)}</Text>
+                      <Text style={styles.rowTotalText}>{formatPaiseToRupees(displayTotal)}</Text>
                       <TouchableOpacity
                         onPress={() => handleRemoveItem(it.id)}
                         style={styles.deleteLineBtn}
@@ -773,10 +952,10 @@ export default function SaleScreen() {
             </View>
           )}
 
-          {oldMetalDeductionPaise > 0 && (
+          {oldMetalPreviewValuePaise > 0 && (
             <View style={styles.deductionResultRow}>
               <Text style={styles.deductionText}>
-                Old Metal Trade-in Value: - {formatPaiseToRupees(oldMetalDeductionPaise)}
+                Old Metal Trade-in Value: - {formatPaiseToRupees(oldMetalPreviewValuePaise)}
               </Text>
             </View>
           )}
@@ -788,6 +967,43 @@ export default function SaleScreen() {
             value={oldMetalNotes}
             onChangeText={setOldMetalNotes}
           />
+
+          {oldMetalError && <Text style={styles.inlineWarning}>{oldMetalError}</Text>}
+
+          <TouchableOpacity
+            style={styles.addOldMetalBtn}
+            onPress={handleAddOldMetalLine}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.addOldMetalBtnText}>+ Add Old Metal Line</Text>
+          </TouchableOpacity>
+
+          {parseDraftOldMetalLines(draft?.oldMetalLinesJson ?? null).length > 0 && (
+            <View style={styles.oldMetalList}>
+              {parseDraftOldMetalLines(draft?.oldMetalLinesJson ?? null).map((om, idx) => (
+                <View key={`${om.metal}-${idx}`} style={styles.oldMetalRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.oldMetalRowText}>
+                      {om.metal} • {(om.grossWeightMg / 1000).toFixed(3)}g @ {om.purityPct}% (Fine{' '}
+                      {(om.fineWeightMg / 1000).toFixed(3)}g)
+                    </Text>
+                    {om.description ? (
+                      <Text style={styles.rowMeta}>{om.description}</Text>
+                    ) : null}
+                  </View>
+                  <View style={styles.rowTotalCol}>
+                    <Text style={styles.oldMetalRowValue}>- {formatPaiseToRupees(om.valuePaise)}</Text>
+                    <TouchableOpacity
+                      onPress={() => handleRemoveOldMetalLine(idx)}
+                      style={styles.deleteLineBtn}
+                    >
+                      <Trash2 size={15} color="#DC2626" />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </View>
+          )}
         </View>
 
         {/* ========================================================================= */}
@@ -801,30 +1017,30 @@ export default function SaleScreen() {
 
           <View style={styles.summaryCard}>
             <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Taxable Metal Value</Text>
-              <Text style={styles.summaryValue}>{formatPaiseToRupees(draft?.taxableMetalAmtPaise || 0)}</Text>
+              <Text style={styles.summaryLabel}>Metal Value</Text>
+              <Text style={styles.summaryValue}>
+                {formatPaiseToRupees(liveCalc?.metalValuePaise ?? 0)}
+              </Text>
             </View>
 
             <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Taxable Making Charges</Text>
-              <Text style={styles.summaryValue}>{formatPaiseToRupees(draft?.taxableMakingAmtPaise || 0)}</Text>
+              <Text style={styles.summaryLabel}>Making Charges</Text>
+              <Text style={styles.summaryValue}>
+                {formatPaiseToRupees(liveCalc?.makingChargesPaise ?? 0)}
+              </Text>
             </View>
 
-            {firm?.gstin && (
-              <>
-                <View style={styles.summaryRow}>
-                  <Text style={styles.summaryLabel}>CGST</Text>
-                  <Text style={styles.summaryValue}>{formatPaiseToRupees(draft?.cgstPaise || 0)}</Text>
-                </View>
-                <View style={styles.summaryRow}>
-                  <Text style={styles.summaryLabel}>SGST</Text>
-                  <Text style={styles.summaryValue}>{formatPaiseToRupees(draft?.sgstPaise || 0)}</Text>
-                </View>
-              </>
+            {(liveCalc?.stoneAmtPaise ?? 0) > 0 && (
+              <View style={styles.summaryRow}>
+                <Text style={styles.summaryLabel}>Stone Charges (Taxable)</Text>
+                <Text style={styles.summaryValue}>
+                  {formatPaiseToRupees(liveCalc?.stoneAmtPaise ?? 0)}
+                </Text>
+              </View>
             )}
 
             <View style={[styles.summaryRow, styles.discountRow]}>
-              <Text style={styles.summaryLabel}>Discount ({currencySymbol})</Text>
+              <Text style={styles.summaryLabel}>Discount Before GST ({currencySymbol})</Text>
               <View style={styles.discountInputWrapper}>
                 <Text style={styles.discountMinusPrefix}>- {currencySymbol}</Text>
                 <TextInput
@@ -833,22 +1049,65 @@ export default function SaleScreen() {
                   placeholderTextColor="#94A3B8"
                   keyboardType="numeric"
                   value={discountRupeesText}
-                  onChangeText={setDiscountRupeesText}
+                  onChangeText={handleDiscountChange}
                   selectTextOnFocus
                 />
               </View>
             </View>
 
-            {oldMetalDeductionPaise > 0 && (
+            <View style={styles.summaryRow}>
+              <Text style={styles.summaryLabel}>Taxable Value</Text>
+              <Text style={styles.summaryValue}>
+                {formatPaiseToRupees(liveCalc?.taxableValuePaise ?? 0)}
+              </Text>
+            </View>
+
+            {firmHasGstin && (
+              <>
+                <View style={styles.summaryRow}>
+                  <Text style={styles.summaryLabel}>CGST</Text>
+                  <Text style={styles.summaryValue}>
+                    {formatPaiseToRupees(liveCalc?.cgstPaise ?? 0)}
+                  </Text>
+                </View>
+                <View style={styles.summaryRow}>
+                  <Text style={styles.summaryLabel}>SGST</Text>
+                  <Text style={styles.summaryValue}>
+                    {formatPaiseToRupees(liveCalc?.sgstPaise ?? 0)}
+                  </Text>
+                </View>
+              </>
+            )}
+
+            {(liveCalc?.oldMetalDeductionPaise ?? draft?.oldMetalDeductionPaise ?? 0) > 0 && (
               <View style={styles.summaryRow}>
-                <Text style={[styles.summaryLabel, { color: '#059669' }]}>Old Metal Deduction</Text>
-                <Text style={[styles.summaryValue, { color: '#059669' }]}>- {formatPaiseToRupees(oldMetalDeductionPaise)}</Text>
+                <Text style={[styles.summaryLabel, { color: '#059669' }]}>
+                  Old Metal Deduction (After GST)
+                </Text>
+                <Text style={[styles.summaryValue, { color: '#059669' }]}>
+                  -{' '}
+                  {formatPaiseToRupees(
+                    liveCalc?.oldMetalDeductionPaise ?? draft?.oldMetalDeductionPaise ?? 0
+                  )}
+                </Text>
+              </View>
+            )}
+
+            {(liveCalc?.roundOffPaise ?? 0) !== 0 && (
+              <View style={styles.summaryRow}>
+                <Text style={styles.summaryLabel}>Round Off</Text>
+                <Text style={styles.summaryValue}>
+                  {(liveCalc?.roundOffPaise ?? 0) < 0 ? '- ' : '+ '}
+                  {formatPaiseToRupees(Math.abs(liveCalc?.roundOffPaise ?? 0))}
+                </Text>
               </View>
             )}
 
             <View style={[styles.summaryRow, styles.summaryTotalRow]}>
               <Text style={styles.netPayableLabel}>NET PAYABLE</Text>
-              <Text style={styles.netPayableValue}>{formatPaiseToRupees(draft?.netPayablePaise || 0)}</Text>
+              <Text style={styles.netPayableValue}>
+                {formatPaiseToRupees(liveCalc?.netPayablePaise ?? 0)}
+              </Text>
             </View>
           </View>
         </View>
@@ -856,7 +1115,7 @@ export default function SaleScreen() {
         {/* ========================================================================= */}
         {/* SECTION 5: PAYMENTS / EXCESS SETTLEMENT (LOCKED ORDER)                    */}
         {/* ========================================================================= */}
-        {(draft?.netPayablePaise || 0) < 0 ? (
+        {(liveCalc?.netPayablePaise ?? 0) < 0 ? (
           <View style={styles.section}>
             <View style={styles.sectionHeaderRow}>
               <AlertCircle size={18} color="#DC2626" />
@@ -869,7 +1128,7 @@ export default function SaleScreen() {
               <Text style={styles.excessDesc}>
                 Old metal trade-in value exceeds the invoice total. The shop owes the customer{' '}
                 <Text style={{ fontWeight: '900', color: '#B91C1C' }}>
-                  {formatPaiseToRupees(Math.abs(draft?.netPayablePaise || 0))}
+                  {formatPaiseToRupees(Math.abs(liveCalc?.netPayablePaise ?? 0))}
                 </Text>
                 . Please select how this will be settled before posting (LOCKED UX):
               </Text>
@@ -913,13 +1172,34 @@ export default function SaleScreen() {
 
                   {(excessPaymentMode === 'BANK' || excessPaymentMode === 'UPI') && (
                     <View style={{ marginTop: 4 }}>
-                      <Text style={styles.inputLabel}>Bank Account ID *</Text>
-                      <TextInput
-                        style={styles.simpleInput}
-                        placeholder="Enter bank account identifier"
-                        value={excessBankAccountId}
-                        onChangeText={setExcessBankAccountId}
-                      />
+                      <Text style={styles.inputLabel}>Select Bank Account *</Text>
+                      {bankAccounts.length > 0 ? (
+                        <View style={styles.chipsRow}>
+                          {bankAccounts.map((b) => (
+                            <TouchableOpacity
+                              key={b.id}
+                              style={[
+                                styles.chip,
+                                excessBankAccountId === b.id && styles.chipActive,
+                              ]}
+                              onPress={() => setExcessBankAccountId(b.id)}
+                            >
+                              <Text
+                                style={[
+                                  styles.chipText,
+                                  excessBankAccountId === b.id && styles.chipTextActive,
+                                ]}
+                              >
+                                {b.bankName} ({b.accountNumber.slice(-4)})
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      ) : (
+                        <Text style={styles.bankHintText}>
+                          Add a bank account in Settings before selecting BANK/UPI refund.
+                        </Text>
+                      )}
                     </View>
                   )}
                 </View>
@@ -935,7 +1215,7 @@ export default function SaleScreen() {
 
             <Text style={styles.inputLabel}>Payment Mode</Text>
             <View style={styles.chipsRow}>
-              {(['CASH', 'UPI', 'CARD', 'BANK_TRANSFER', 'MIXED'] as const).map((mode) => (
+              {(['CASH', 'BANK', 'UPI'] as const).map((mode) => (
                 <TouchableOpacity
                   key={mode}
                   style={[styles.chip, paymentMode === mode && styles.chipActive]}
@@ -948,23 +1228,57 @@ export default function SaleScreen() {
               ))}
             </View>
 
+            {paymentMode !== 'CASH' && (
+              <View style={{ marginBottom: 8 }}>
+                <Text style={styles.inputLabel}>Bank Account *</Text>
+                {bankAccounts.length > 0 ? (
+                  <View style={styles.chipsRow}>
+                    {bankAccounts.map((b) => (
+                      <TouchableOpacity
+                        key={b.id}
+                        style={[
+                          styles.chip,
+                          paymentBankAccountId === b.id && styles.chipActive,
+                        ]}
+                        onPress={() => setPaymentBankAccountId(b.id)}
+                      >
+                        <Text
+                          style={[
+                            styles.chipText,
+                            paymentBankAccountId === b.id && styles.chipTextActive,
+                          ]}
+                        >
+                          {b.bankName} ({b.accountNumber.slice(-4)})
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                ) : (
+                  <Text style={styles.bankHintText}>
+                    Add a bank account in Settings to record BANK / UPI payments.
+                  </Text>
+                )}
+              </View>
+            )}
+
             <View style={styles.rowInputs}>
               <View style={styles.flex1}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                   <Text style={styles.inputLabel}>Amount Received ({currencySymbol})</Text>
-                  {draft && (draft.netPayablePaise || 0) > 0 && (
+                  {(liveCalc?.netPayablePaise ?? 0) > 0 && (
                     <TouchableOpacity
                       style={styles.fullAmountChip}
                       onPress={() => {
                         try {
                           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                         } catch {}
-                        setAmountPaidRupeesText(((draft.netPayablePaise || 0) / 100).toFixed(2));
+                        setAmountPaidRupeesText(((liveCalc?.netPayablePaise ?? 0) / 100).toFixed(2));
                       }}
                     >
                       <Sparkles size={11} color="#059669" />
                       <Text style={styles.fullAmountChipText}>
-                        Fill Net Due ({currencySymbol}{((draft.netPayablePaise || 0) / 100).toFixed(2)})
+                        Fill Net Due ({currencySymbol}
+                        {((liveCalc?.netPayablePaise ?? 0) / 100).toFixed(2)})
                       </Text>
                     </TouchableOpacity>
                   )}
@@ -999,11 +1313,7 @@ export default function SaleScreen() {
       <CustomerSearchPickerModal
         visible={customerPickerVisible}
         firmId={firm?.id || ''}
-        onSelectCustomer={(cust: Customer) => {
-          setSelectedCustomer(cust);
-          setCustomerPickerVisible(false);
-          setCustomerError(null);
-        }}
+        onSelectCustomer={handleSelectCustomer}
         onClose={() => setCustomerPickerVisible(false)}
       />
 
@@ -1734,5 +2044,57 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     borderTopWidth: 1,
     borderTopColor: '#FECACA',
+  },
+  silverRateCaption: {
+    marginTop: 8,
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  addOldMetalBtn: {
+    marginTop: 10,
+    backgroundColor: '#0F172A',
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  addOldMetalBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  oldMetalList: {
+    marginTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+    paddingTop: 8,
+    gap: 6,
+  },
+  oldMetalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  oldMetalRowText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0F172A',
+  },
+  oldMetalRowValue: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#059669',
+  },
+  bankHintText: {
+    fontSize: 12,
+    color: '#DC2626',
+    fontWeight: '600',
+    marginTop: 4,
   },
 });

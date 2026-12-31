@@ -1,8 +1,9 @@
-// repositories/phase3/karigarLedgerRepository.ts — Phase 3 Karigar Dual Ledger Data Access Layer
-// Adheres strictly to STEP 3 Specification:
-// APPEND-ONLY — No update or delete methods exist.
-// FIX-KARIGAR-CROSSFY-1 (v5.17): Balances are firm-wide lifetime aggregates (no fyId filter).
-// v4.9 purityPct:0 NO-MULTIPLY RULE: METAL_SETTLED_AS_MONEY and LABOUR_IN_GOLD use weightMg directly.
+// repositories/phase3/karigarLedgerRepository.ts — Phase 3 Karigar Dual Ledger Repository (v5.80)
+// APPEND-ONLY — no update or delete methods.
+// FIX-KARIGAR-CROSSFY-1 (v5.17): Firm-wide lifetime aggregates (no fyId filter).
+// FIX-KARIGAR-SIGN-1 (v5.55): moneyOutstandingPaise = LABOUR_PAYABLE - METAL_SETTLED_AS_MONEY - LABOUR_PAID.
+// FIX-P3-KARIGAR100-1 (v5.69): 100%-purity rounding via canonical resolveFineWeightMg (PURITY_ROUND_TO_100).
+// FIX-P3-KCREDIT-1 (v5.74) / FIX-P3-KMETAL-1 (v5.75) / FIX-P3-KPAY-1 (v5.76) / FIX-P3-KPAYREV-1 (v5.77).
 
 import * as Crypto from 'expo-crypto';
 import { eq, and, asc } from 'drizzle-orm';
@@ -12,12 +13,12 @@ import {
   KarigarLedgerEntry,
   NewKarigarLedgerEntry,
   KarigarBalanceSummary,
+  MetalType,
 } from '@/types/phase3/phase3.types';
+import { resolveFineWeightMg } from '@/utils/purity.constants';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -25,15 +26,26 @@ function getDb(customTx?: any): DbOrTx {
   return (fallback as any)?.db ? (fallback as any).db : fallback;
 }
 
+export interface KarigarMetalIntegrityByMetal {
+  isValid: boolean;
+  netIssuedFineMg: number; // SUM(fine(METAL_OUT)) - SUM(fine(METAL_OUT_REVERSAL))
+  settledFineMg: number; // SUM(METAL_SETTLED_AS_MONEY.weightMg)
+  deficitMg: number;
+}
+
+export interface KarigarMetalIntegrityResult {
+  isValid: boolean;
+  byMetal: Record<MetalType, KarigarMetalIntegrityByMetal>;
+}
+
 export const karigarLedgerRepository = {
   /**
-   * Inserts a new karigar ledger entry.
-   * APPEND-ONLY: This table has no update or delete operations.
-   * Supports both (tx, entry) and (entry, tx?) signatures.
+   * Inserts a new karigar_ledger row (APPEND-ONLY).
+   * Supports (entry, tx?) and (tx, entry).
    */
   insert(arg1: any, arg2?: any): KarigarLedgerEntry {
     let entryData: NewKarigarLedgerEntry;
-    let customTx: any = undefined;
+    let customTx: any;
 
     if (arg1 && typeof arg1 === 'object' && 'type' in arg1 && 'karigarId' in arg1) {
       entryData = arg1;
@@ -54,7 +66,11 @@ export const karigarLedgerRepository = {
       type: entryData.type,
       weightMg: entryData.weightMg ?? 0,
       purityPct: entryData.purityPct ?? 0,
+      metal: entryData.metal ?? null,
       amountPaise: entryData.amountPaise ?? 0,
+      moneyMode: entryData.moneyMode ?? null,
+      bankAccountId: entryData.bankAccountId ?? null,
+      paymentDate: entryData.paymentDate ?? null,
       ratePaisePerGram: entryData.ratePaisePerGram ?? 0,
       isManualRate: entryData.isManualRate ?? 0,
       linkedEntityId: entryData.linkedEntityId ?? null,
@@ -64,286 +80,63 @@ export const karigarLedgerRepository = {
     };
 
     conn.insert(karigarLedger).values(toInsert).run();
-
     return toInsert as KarigarLedgerEntry;
   },
 
   /**
-   * Retrieves a single ledger entry by its primary key id.
+   * Finds a single ledger entry by primary key id.
    * Supports (id, tx?) and (tx, id).
    */
   findById(arg1: any, arg2?: any): KarigarLedgerEntry | null {
-    let id: string;
-    let customTx: any = undefined;
-
-    if (typeof arg1 === 'string') {
-      id = arg1;
-      customTx = arg2;
-    } else {
-      customTx = arg1;
-      id = arg2;
-    }
-
+    const id = typeof arg1 === 'string' ? arg1 : arg2;
+    const customTx = typeof arg1 === 'string' ? arg2 : arg1;
     if (!id) return null;
 
     const conn = getDb(customTx);
-    const rows = conn
+    const row = conn
       .select()
       .from(karigarLedger)
       .where(eq(karigarLedger.id, id))
-      .limit(1)
-      .all();
+      .get();
 
-    return (rows[0] as KarigarLedgerEntry) || null;
+    return (row as KarigarLedgerEntry) || null;
   },
 
   /**
-   * FIX-LINKEDJOBWORK-COL-1 (v5.14):
-   * Enables: SELECT * FROM karigar_ledger WHERE linkedJobWorkId = ?
-   * Uses partial index idx_karigar_ledger_job_work.
+   * FIX-P3-KPAYREV-1 (v5.77): Finds all rows for a firm carrying linked_entity_id = linkedEntityId
+   * (used by reverseKarigarMetalPayment to locate all fine/cash rows of a paymentId).
    */
-  getByLinkedJobWorkId(linkedJobWorkId: string, customTx?: any): KarigarLedgerEntry[] {
-    if (!linkedJobWorkId) return [];
+  findByLinkedEntityId(
+    firmId: string,
+    linkedEntityId: string,
+    customTx?: any
+  ): KarigarLedgerEntry[] {
+    if (!firmId || !linkedEntityId) return [];
     const conn = getDb(customTx);
     return conn
-      .select()
-      .from(karigarLedger)
-      .where(eq(karigarLedger.linkedJobWorkId, linkedJobWorkId))
-      .orderBy(asc(karigarLedger.createdAt))
-      .all() as KarigarLedgerEntry[];
-  },
-
-  /**
-   * Retrieves all ledger entries for a karigar within a firm, ordered by createdAt ASC.
-   * Supports (firmId, karigarId, tx?), (tx, karigarId, firmId), and (tx, firmId, karigarId).
-   */
-  getEntriesByKarigar(arg1: any, arg2: any, arg3?: any): KarigarLedgerEntry[] {
-    let firmId: string;
-    let karigarId: string;
-    let customTx: any = undefined;
-
-    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
-      firmId = arg1;
-      karigarId = arg2;
-      customTx = arg3;
-    } else if (typeof arg2 === 'string' && typeof arg3 === 'string') {
-      customTx = arg1;
-      karigarId = arg2;
-      firmId = arg3;
-    } else {
-      customTx = arg1;
-      firmId = arg2;
-      karigarId = arg3;
-    }
-
-    if (!firmId || !karigarId) return [];
-
-    const conn = getDb(customTx);
-    let rows = conn
       .select()
       .from(karigarLedger)
       .where(
         and(
           eq(karigarLedger.firmId, firmId),
-          eq(karigarLedger.karigarId, karigarId)
+          eq(karigarLedger.linkedEntityId, linkedEntityId)
         )
       )
       .orderBy(asc(karigarLedger.createdAt))
-      .all();
-
-    // Fallback if caller passed firmId and karigarId reversed
-    if ((!rows || rows.length === 0) && firmId !== karigarId) {
-      const swappedRows = conn
-        .select()
-        .from(karigarLedger)
-        .where(
-          and(
-            eq(karigarLedger.firmId, karigarId),
-            eq(karigarLedger.karigarId, firmId)
-          )
-        )
-        .orderBy(asc(karigarLedger.createdAt))
-        .all();
-      if (swappedRows && swappedRows.length > 0) {
-        rows = swappedRows;
-      }
-    }
-
-    return (rows as KarigarLedgerEntry[]) || [];
+      .all() as KarigarLedgerEntry[];
   },
 
   /**
-   * Retrieves all ledger entries for a firm across all karigars, ordered by createdAt ASC.
+   * FIX-LINKEDJOBWORK-COL-1 (v5.14): Finds all rows linked to a job-work METAL_OUT id.
    */
-  getEntriesByFirm(firmId: string, customTx?: any): KarigarLedgerEntry[] {
-    if (!firmId) return [];
-    try {
-      const conn = getDb(customTx);
-      return conn
-        .select()
-        .from(karigarLedger)
-        .where(eq(karigarLedger.firmId, firmId))
-        .orderBy(asc(karigarLedger.createdAt))
-        .all() as KarigarLedgerEntry[];
-    } catch {
-      return [];
-    }
-  },
-
-  /**
-   * FIX-KARIGAR-CROSSFY-1 (v5.17) & v4.9 purityPct:0 NO-MULTIPLY RULE:
-   * Metal balance is a firm-wide lifetime aggregate (NO fyId filter).
-   * Formula:
-   *   SUM(METAL_OUT.weightMg * purityPct / 100)
-   * - SUM(METAL_IN.weightMg * purityPct / 100)
-   * - SUM(METAL_SETTLED_AS_MONEY.weightMg) [NO purity multiply — already fine mg]
-   * - SUM(LABOUR_IN_GOLD.weightMg) [NO purity multiply — already fine mg]
-   * Returns fine milligrams (mg) outstanding.
-   * If karigarId is provided, returns balance for that karigar; otherwise returns total firm balance.
-   */
-  getMetalBalance(arg1: any, arg2?: any, arg3?: any): number {
-    let firmId: string;
-    let karigarId: string | undefined = undefined;
-    let customTx: any = undefined;
-
-    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
-      firmId = arg1;
-      karigarId = arg2;
-      customTx = arg3;
-    } else if (typeof arg1 === 'string' && (arg2 === undefined || (typeof arg2 === 'object' && arg2 !== null))) {
-      firmId = arg1;
-      customTx = arg2;
-    } else if (typeof arg2 === 'string' && arg3 === undefined) {
-      customTx = arg1;
-      firmId = arg2;
-    } else {
-      customTx = arg1;
-      firmId = arg2;
-      karigarId = arg3;
-    }
-
-    const entries = karigarId
-      ? this.getEntriesByKarigar(firmId, karigarId, customTx)
-      : this.getEntriesByFirm(firmId, customTx);
-
-    let fineBalanceMg = 0;
-
-    for (const entry of entries) {
-      switch (entry.type) {
-        case 'METAL_OUT':
-          fineBalanceMg += Math.round((entry.weightMg * entry.purityPct) / 100);
-          break;
-        case 'METAL_IN':
-          fineBalanceMg -= Math.round((entry.weightMg * entry.purityPct) / 100);
-          break;
-        case 'METAL_SETTLED_AS_MONEY':
-          // v4.9 Rule: purityPct is 0, weightMg is already fine mg — do NOT multiply by purity!
-          fineBalanceMg -= entry.weightMg;
-          break;
-        case 'LABOUR_IN_GOLD':
-          // Fine weight gold deducted for labour payment — no purity multiplier
-          fineBalanceMg -= entry.weightMg;
-          break;
-        case 'METAL_OUT_REVERSAL':
-          fineBalanceMg -= Math.round((entry.weightMg * entry.purityPct) / 100);
-          break;
-        default:
-          // Money types (LABOUR_PAYABLE, LABOUR_PAID) do not affect metal balance
-          break;
-      }
-    }
-
-    return fineBalanceMg;
-  },
-
-  /**
-   * Retrieves total firm-wide lifetime outstanding metal balance in fine milligrams.
-   */
-  getFirmMetalBalance(firmId: string, customTx?: any): number {
-    return this.getMetalBalance(firmId, customTx);
-  },
-
-  /**
-   * FIX-KARIGAR-CROSSFY-1 (v5.17):
-   * Money balance is a firm-wide lifetime aggregate (NO fyId filter).
-   * Formula:
-   *   SUM(LABOUR_PAYABLE.amountPaise)
-   * + SUM(METAL_SETTLED_AS_MONEY.amountPaise)
-   * - SUM(LABOUR_PAID.amountPaise)
-   * Returns integer paise outstanding.
-   */
-  getMoneyBalance(arg1: any, arg2: any, arg3?: any): number {
-    let firmId: string;
-    let karigarId: string;
-    let customTx: any = undefined;
-
-    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
-      firmId = arg1;
-      karigarId = arg2;
-      customTx = arg3;
-    } else {
-      customTx = arg1;
-      firmId = arg2;
-      karigarId = arg3;
-    }
-
-    const entries = this.getEntriesByKarigar(firmId, karigarId, customTx);
-
-    let moneyBalancePaise = 0;
-
-    for (const entry of entries) {
-      switch (entry.type) {
-        case 'LABOUR_PAYABLE':
-          moneyBalancePaise += entry.amountPaise;
-          break;
-        case 'METAL_SETTLED_AS_MONEY':
-          moneyBalancePaise += entry.amountPaise;
-          break;
-        case 'LABOUR_PAID':
-          moneyBalancePaise -= entry.amountPaise;
-          break;
-        default:
-          // Pure metal types do not affect money balance
-          break;
-      }
-    }
-
-    return moneyBalancePaise;
-  },
-
-  /**
-   * Retrieves both metal (fine mg) and money (paise) balances for a karigar.
-   */
-  getBalanceSummary(arg1: any, arg2: any, arg3?: any): KarigarBalanceSummary {
-    let firmId: string;
-    let karigarId: string;
-    let customTx: any = undefined;
-
-    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
-      firmId = arg1;
-      karigarId = arg2;
-      customTx = arg3;
-    } else {
-      customTx = arg1;
-      firmId = arg2;
-      karigarId = arg3;
-    }
-
-    return {
-      metalBalanceMg: this.getMetalBalance(firmId, karigarId, customTx),
-      moneyBalancePaise: this.getMoneyBalance(firmId, karigarId, customTx),
-    };
-  },
-
-  /**
-   * v5.14 FIX-LINKEDJOBWORK-COL-1:
-   * Finds all ledger entries linked to a specific job work ID.
-   */
-  findByLinkedJobWorkId(firmId: string, linkedJobWorkId: string, customTx?: any): KarigarLedgerEntry[] {
+  findByLinkedJobWorkId(
+    firmId: string,
+    linkedJobWorkId: string,
+    customTx?: any
+  ): KarigarLedgerEntry[] {
     if (!firmId || !linkedJobWorkId) return [];
-
     const conn = getDb(customTx);
-    const rows = conn
+    return conn
       .select()
       .from(karigarLedger)
       .where(
@@ -353,33 +146,119 @@ export const karigarLedgerRepository = {
         )
       )
       .orderBy(asc(karigarLedger.createdAt))
-      .all();
-
-    return (rows as KarigarLedgerEntry[]) || [];
+      .all() as KarigarLedgerEntry[];
   },
 
   /**
-   * CHECK 10 (STEP 3A / v4.7): Karigar Metal Aggregate Integrity Check.
-   * Formula:
-   *   SUM(METAL_OUT fine mg) >= SUM(METAL_IN fine mg) + SUM(METAL_SETTLED_AS_MONEY.weightMg) + SUM(LABOUR_IN_GOLD.weightMg)
-   *
-   * RATIONALE:
-   * Metal settlement linkage (linkedEntityId) is for AUDIT TRACEABILITY ONLY.
-   * Balance enforcement is at the karigar aggregate level — not per METAL_OUT entry.
-   * If violated -> CRITICAL -> Safe Mode.
+   * Retrieves all ledger entries for a karigar within a firm across all FYs, ordered by createdAt ASC.
+   * Supports (firmId, karigarId, tx?) and (tx, firmId, karigarId).
    */
-  verifyAggregateIntegrity(arg1: any, arg2: any, arg3?: any): {
-    isValid: boolean;
-    fineIssuedMg: number;
-    fineReturnedMg: number;
-    fineSettledMg: number;
-    fineLabourGoldMg: number;
-    fineDeductedMg: number;
-    deficitMg: number;
-  } {
+  getEntriesByKarigar(arg1: any, arg2: any, arg3?: any): KarigarLedgerEntry[] {
     let firmId: string;
     let karigarId: string;
-    let customTx: any = undefined;
+    let customTx: any;
+
+    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
+      firmId = arg1;
+      karigarId = arg2;
+      customTx = arg3;
+    } else {
+      customTx = arg1;
+      firmId = arg2;
+      karigarId = arg3;
+    }
+
+    if (!firmId || !karigarId) return [];
+
+    const conn = getDb(customTx);
+    return (
+      (conn
+        .select()
+        .from(karigarLedger)
+        .where(
+          and(eq(karigarLedger.firmId, firmId), eq(karigarLedger.karigarId, karigarId))
+        )
+        .orderBy(asc(karigarLedger.createdAt))
+        .all() as KarigarLedgerEntry[]) || []
+    );
+  },
+
+  /**
+   * Retrieves all karigar_ledger entries for a firm across all FYs.
+   */
+  getEntriesByFirm(firmId: string, customTx?: any): KarigarLedgerEntry[] {
+    if (!firmId) return [];
+    const conn = getDb(customTx);
+    return (
+      (conn
+        .select()
+        .from(karigarLedger)
+        .where(eq(karigarLedger.firmId, firmId))
+        .orderBy(asc(karigarLedger.createdAt))
+        .all() as KarigarLedgerEntry[]) || []
+    );
+  },
+
+  /**
+   * Computes separate GOLD and SILVER fine balances (mg) across ALL FYs (FIX-P3-KMETAL-1).
+   * Negative balance = Karigar credit (shop owes karigar fine metal; FIX-P3-KCREDIT-1).
+   * Formula per metal:
+   *   SUM(fine(METAL_OUT)) - SUM(fine(METAL_OUT_REVERSAL)) - SUM(fine(METAL_IN))
+   *   - SUM(METAL_SETTLED_AS_MONEY.weightMg) - SUM(LABOUR_IN_METAL.weightMg)
+   *   + SUM(METAL_CREDIT_PAID_FINE.weightMg) + SUM(METAL_CREDIT_PAID_CASH.weightMg)
+   */
+  getMetalBalanceByMetal(
+    firmId: string,
+    karigarId?: string,
+    customTx?: any
+  ): Record<MetalType, number> {
+    const entries = karigarId
+      ? this.getEntriesByKarigar(firmId, karigarId, customTx)
+      : this.getEntriesByFirm(firmId, customTx);
+
+    const balances: Record<MetalType, number> = { GOLD: 0, SILVER: 0 };
+
+    for (const entry of entries) {
+      const m = entry.metal;
+      if (m !== 'GOLD' && m !== 'SILVER') continue;
+
+      switch (entry.type) {
+        case 'METAL_OUT':
+          balances[m] += resolveFineWeightMg(entry.weightMg, entry.purityPct, m).fineWeightMg;
+          break;
+        case 'METAL_OUT_REVERSAL':
+        case 'METAL_IN':
+          balances[m] -= resolveFineWeightMg(entry.weightMg, entry.purityPct, m).fineWeightMg;
+          break;
+        case 'METAL_SETTLED_AS_MONEY':
+        case 'LABOUR_IN_METAL':
+          // Already fine mg (purityPct = 0) — NO purity multiply
+          balances[m] -= entry.weightMg;
+          break;
+        case 'METAL_CREDIT_PAID_FINE':
+        case 'METAL_CREDIT_PAID_CASH':
+          // Paying a karigar credit moves negative balance back toward zero;
+          // negative reversal rows cancel the original payment naturally.
+          balances[m] += entry.weightMg;
+          break;
+        default:
+          break;
+      }
+    }
+
+    return balances;
+  },
+
+  /**
+   * FIX-KARIGAR-CROSSFY-1 (v5.17) + FIX-KARIGAR-SIGN-1 (v5.55):
+   * moneyOutstandingPaise = SUM(LABOUR_PAYABLE) - SUM(METAL_SETTLED_AS_MONEY.amountPaise) - SUM(LABOUR_PAID).
+   * Positive = shop owes karigar; negative = karigar owes shop.
+   * Supports (firmId, karigarId, tx?) and (tx, firmId, karigarId).
+   */
+  getMoneyBalance(arg1: any, arg2: any, arg3?: any): number {
+    let firmId: string;
+    let karigarId: string;
+    let customTx: any;
 
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
       firmId = arg1;
@@ -392,48 +271,97 @@ export const karigarLedgerRepository = {
     }
 
     const entries = this.getEntriesByKarigar(firmId, karigarId, customTx);
-
-    let fineIssuedMg = 0;
-    let fineReturnedMg = 0;
-    let fineSettledMg = 0;
-    let fineLabourGoldMg = 0;
+    let moneyOutstandingPaise = 0;
 
     for (const entry of entries) {
       switch (entry.type) {
-        case 'METAL_OUT':
-          fineIssuedMg += Math.round((entry.weightMg * (entry.purityPct ?? 0)) / 100);
-          break;
-        case 'METAL_IN':
-          fineReturnedMg += Math.round((entry.weightMg * (entry.purityPct ?? 0)) / 100);
+        case 'LABOUR_PAYABLE':
+          moneyOutstandingPaise += entry.amountPaise;
           break;
         case 'METAL_SETTLED_AS_MONEY':
-          // v4.9 Rule: weightMg is already fine mg — do not multiply by purity
-          fineSettledMg += entry.weightMg;
-          break;
-        case 'LABOUR_IN_GOLD':
-          // Fine weight gold deducted for labour payment — no purity multiplier
-          fineLabourGoldMg += entry.weightMg;
-          break;
-        case 'METAL_OUT_REVERSAL':
-          fineReturnedMg += Math.round((entry.weightMg * (entry.purityPct ?? 0)) / 100);
+        case 'LABOUR_PAID':
+          moneyOutstandingPaise -= entry.amountPaise;
           break;
         default:
           break;
       }
     }
 
-    const fineDeductedMg = fineReturnedMg + fineSettledMg + fineLabourGoldMg;
-    const isValid = fineIssuedMg >= fineDeductedMg;
-    const deficitMg = isValid ? 0 : fineDeductedMg - fineIssuedMg;
+    return moneyOutstandingPaise;
+  },
+
+  /**
+   * Synchronous balance summary returning separate GOLD/SILVER fine balances + money balance.
+   * Supports (firmId, karigarId, tx?) and (tx, firmId, karigarId).
+   */
+  getBalanceSummary(arg1: any, arg2: any, arg3?: any): KarigarBalanceSummary {
+    let firmId: string;
+    let karigarId: string;
+    let customTx: any;
+
+    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
+      firmId = arg1;
+      karigarId = arg2;
+      customTx = arg3;
+    } else {
+      customTx = arg1;
+      firmId = arg2;
+      karigarId = arg3;
+    }
 
     return {
-      isValid,
-      fineIssuedMg,
-      fineReturnedMg,
-      fineSettledMg,
-      fineLabourGoldMg,
-      fineDeductedMg,
-      deficitMg,
+      fineOutstandingMg: this.getMetalBalanceByMetal(firmId, karigarId, customTx),
+      moneyOutstandingPaise: this.getMoneyBalance(firmId, karigarId, customTx),
+    };
+  },
+
+  /**
+   * CHECK 10 (STEP 3A / FIX-P3-KCREDIT-1 v5.74 / FIX-P3-KMETAL-1 v5.75 / FIX-P3-KFLOW-1 v5.76):
+   * Enforces per-metal aggregate integrity separately for GOLD and SILVER:
+   *   (SUM(fine(METAL_OUT)) - SUM(fine(METAL_OUT_REVERSAL))) >= SUM(METAL_SETTLED_AS_MONEY.weightMg)
+   * METAL_IN and wastage are NOT counted (over-returns are valid karigar credit balances).
+   */
+  verifyAggregateIntegrity(
+    firmId: string,
+    karigarId: string,
+    customTx?: any
+  ): KarigarMetalIntegrityResult {
+    const entries = this.getEntriesByKarigar(firmId, karigarId, customTx);
+    const issued: Record<MetalType, number> = { GOLD: 0, SILVER: 0 };
+    const settled: Record<MetalType, number> = { GOLD: 0, SILVER: 0 };
+
+    for (const entry of entries) {
+      const m = entry.metal;
+      if (m !== 'GOLD' && m !== 'SILVER') continue;
+
+      if (entry.type === 'METAL_OUT') {
+        issued[m] += resolveFineWeightMg(entry.weightMg, entry.purityPct, m).fineWeightMg;
+      } else if (entry.type === 'METAL_OUT_REVERSAL') {
+        issued[m] -= resolveFineWeightMg(entry.weightMg, entry.purityPct, m).fineWeightMg;
+      } else if (entry.type === 'METAL_SETTLED_AS_MONEY') {
+        settled[m] += entry.weightMg;
+      }
+    }
+
+    const goldValid = issued.GOLD >= settled.GOLD;
+    const silverValid = issued.SILVER >= settled.SILVER;
+
+    return {
+      isValid: goldValid && silverValid,
+      byMetal: {
+        GOLD: {
+          isValid: goldValid,
+          netIssuedFineMg: issued.GOLD,
+          settledFineMg: settled.GOLD,
+          deficitMg: goldValid ? 0 : settled.GOLD - issued.GOLD,
+        },
+        SILVER: {
+          isValid: silverValid,
+          netIssuedFineMg: issued.SILVER,
+          settledFineMg: settled.SILVER,
+          deficitMg: silverValid ? 0 : settled.SILVER - issued.SILVER,
+        },
+      },
     };
   },
 
@@ -458,31 +386,23 @@ export const karigarLedgerRepository = {
 };
 
 /**
- * ✅ v4.9 FIX — getMetalBalance() FULL TYPESCRIPT SIGNATURE
- * (fyId param REMOVED v5.17 — FIX-KARIGAR-CROSSFY-1)
- *
- * @param tx - Transaction | null (pass inside transaction, null for read-only display)
- * @param karigarId - string (party identity)
- * @param firmId - string (firm scope)
- * @returns Promise<{ fineOutstandingMg: number; moneyOutstandingPaise: number; }>
+ * Synchronous Tx-core for use inside safeTransaction() callbacks (FIX-P3-SYNCTX-1 / FIX-P3-KMETAL-1).
+ */
+export function getMetalBalanceTx(
+  tx: any | null,
+  karigarId: string,
+  firmId: string
+): KarigarBalanceSummary {
+  return karigarLedgerRepository.getBalanceSummary(firmId, karigarId, tx);
+}
+
+/**
+ * Async wrapper for read-only display (STEP 3B canonical signature, v5.75).
  */
 export async function getMetalBalance(
   tx: any | null,
   karigarId: string,
   firmId: string
-): Promise<{
-  fineOutstandingMg: number;
-  moneyOutstandingPaise: number;
-  metalBalanceMg: number;
-  moneyBalancePaise: number;
-}> {
-  const fineOutstandingMg = karigarLedgerRepository.getMetalBalance(firmId, karigarId, tx);
-  const moneyOutstandingPaise = karigarLedgerRepository.getMoneyBalance(firmId, karigarId, tx);
-  return {
-    fineOutstandingMg,
-    moneyOutstandingPaise,
-    metalBalanceMg: fineOutstandingMg,
-    moneyBalancePaise: moneyOutstandingPaise,
-  };
+): Promise<KarigarBalanceSummary> {
+  return getMetalBalanceTx(tx, karigarId, firmId);
 }
-

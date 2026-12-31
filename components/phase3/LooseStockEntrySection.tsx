@@ -1,8 +1,10 @@
-// components/LooseStockEntrySection.tsx — Phase 3 Loose Stock Entry UI
-// LOCKED UX CONTRACT: FEAT-LOOSE-STOCK-SALE-1 (v5.35)
-// Manual entry mode for barcode-less loose designs: pick design, purity resolves lot, enter qtySold & weightSoldMg
+// components/phase3/LooseStockEntrySection.tsx — Phase 3 Loose Stock Entry UI (v5.80)
+// STEP 7A (FEAT-LOOSE-STOCK-SALE-1 / FIX-LOOSE-SALE-COMPLETE-1 / FIX-P3-MGINPUT-1):
+// Manual entry mode for barcode-less loose designs. Resolves lot via
+// looseStockLotRepository.getByDesignAndPurity(), converts grams via Math.round(grams * 1000),
+// enforces final-piece full-weight rule, and passes looseLotId to draftInvoiceService.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -15,9 +17,9 @@ import { Layers, Plus, AlertCircle, CheckCircle2, ChevronDown } from 'lucide-rea
 import { designRepository } from '@/repositories/phase2/designRepository';
 import { looseStockLotRepository } from '@/repositories/phase2/looseStockLotRepository';
 import type { Design, LooseStockLot } from '@/types/phase2/phase2.types';
-import { COLORS } from '@/constants/theme';
 
 export interface LooseStockEntryPayload {
+  looseLotId: string;
   designId: string;
   designName: string;
   purityPercent: number;
@@ -27,19 +29,26 @@ export interface LooseStockEntryPayload {
   hsnCode: string;
 }
 
-interface LooseStockEntrySectionProps {
+export interface LooseStockEntrySectionProps {
   firmId: string;
   onAddLooseItem: (payload: LooseStockEntryPayload) => void;
-  disabled?: boolean;
+  disabled?: boolean | undefined;
 }
 
-const COMMON_PURITIES = [
+const GOLD_PURITIES = [
   { label: '22K (91.6%)', value: 91.6 },
   { label: '18K (75.0%)', value: 75.0 },
   { label: '24K (99.9%)', value: 99.9 },
   { label: '14K (58.5%)', value: 58.5 },
-  { label: 'Silver 92.5%', value: 92.5 },
 ];
+
+const SILVER_PURITIES = [
+  { label: 'Silver 99.9%', value: 99.9 },
+  { label: 'Silver 92.5%', value: 92.5 },
+  { label: 'Silver 80.0%', value: 80.0 },
+];
+
+const INTEGER_REGEX = /^\d+$/;
 
 export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
   firmId,
@@ -61,26 +70,48 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
   const [weightError, setWeightError] = useState<string | null>(null);
   const [lotError, setLotError] = useState<string | null>(null);
 
-  // Load designs with stockType === 'LOOSE'
   useEffect(() => {
+    let isMounted = true;
     async function loadDesigns() {
       try {
         const allDesigns = await designRepository.findByFirmId(firmId);
-        const loose = allDesigns.filter((d) => (d as any).stockType === 'LOOSE' && (d as any).isActive !== 0);
+        const loose = allDesigns.filter(
+          (d) => d.stockType === 'LOOSE' && (d as any).isActive !== 0
+        );
+        if (!isMounted) return;
         setLooseDesigns(loose);
         if (loose.length > 0 && !selectedDesignId) {
           setSelectedDesignId(loose[0].id);
+          setSelectedPurity(loose[0].metal === 'SILVER' ? 92.5 : 91.6);
         }
-      } catch (err) {
-        setLooseDesigns([]);
+      } catch {
+        if (isMounted) setLooseDesigns([]);
       }
     }
     if (firmId) {
-      loadDesigns();
+      void loadDesigns();
     }
+    return () => {
+      isMounted = false;
+    };
   }, [firmId]);
 
-  // Resolve lot via looseStockLotRepository.getByDesignAndPurity(designId, purityPercent, firmId)
+  const selectedDesign = useMemo(
+    () => looseDesigns.find((d) => d.id === selectedDesignId) ?? null,
+    [looseDesigns, selectedDesignId]
+  );
+
+  const purityOptions =
+    selectedDesign?.metal === 'SILVER' ? SILVER_PURITIES : GOLD_PURITIES;
+
+  const handleSelectDesign = (design: Design) => {
+    setSelectedDesignId(design.id);
+    const nextOptions = design.metal === 'SILVER' ? SILVER_PURITIES : GOLD_PURITIES;
+    if (!nextOptions.some((p) => p.value === selectedPurity)) {
+      setSelectedPurity(nextOptions[0].value);
+    }
+  };
+
   const resolveLot = useCallback(async () => {
     if (!selectedDesignId || !selectedPurity) {
       setActiveLot(null);
@@ -101,7 +132,7 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
         setActiveLot(null);
         setLotError('No available loose stock lot for this design & purity.');
       }
-    } catch (err) {
+    } catch {
       setActiveLot(null);
       setLotError('Failed to resolve loose lot.');
     } finally {
@@ -111,16 +142,18 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      resolveLot();
+      void resolveLot();
     }
-  }, [isOpen, selectedDesignId, selectedPurity, resolveLot]);
+  }, [isOpen, resolveLot]);
 
   const handleAdd = () => {
     setQtyError(null);
     setWeightError(null);
 
-    const qty = parseInt(qtySoldText.trim(), 10);
+    const trimmedQty = qtySoldText.trim();
+    const qty = INTEGER_REGEX.test(trimmedQty) ? Number(trimmedQty) : NaN;
     const weightGrams = parseFloat(weightGramsText.trim());
+    const weightSoldMg = Number.isFinite(weightGrams) ? Math.round(weightGrams * 1000) : 0;
 
     let hasError = false;
 
@@ -129,37 +162,49 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
       hasError = true;
     }
 
-    if (isNaN(qty) || qty <= 0) {
-      setQtyError('Quantity sold must be at least 1 piece.');
+    if (!Number.isInteger(qty) || qty <= 0) {
+      setQtyError('Quantity sold must be a whole number of at least 1 piece.');
       hasError = true;
     } else if (activeLot && qty > activeLot.pieceCount) {
       setQtyError(`Cannot exceed available stock (${activeLot.pieceCount} pcs).`);
       hasError = true;
     }
 
-    if (isNaN(weightGrams) || weightGrams <= 0) {
-      setWeightError('Enter a valid weight in grams (> 0).');
+    if (!Number.isFinite(weightGrams) || weightSoldMg <= 0) {
+      setWeightError('Enter a valid weight in grams (> 0.000 g).');
       hasError = true;
-    } else if (activeLot && Math.round(weightGrams * 1000) > activeLot.totalWeightMg) {
-      setWeightError(`Cannot exceed available weight (${(activeLot.totalWeightMg / 1000).toFixed(3)} g).`);
-      hasError = true;
+    } else if (activeLot) {
+      if (weightSoldMg > activeLot.totalWeightMg) {
+        setWeightError(
+          `Cannot exceed available weight (${(activeLot.totalWeightMg / 1000).toFixed(3)} g).`
+        );
+        hasError = true;
+      } else if (qty === activeLot.pieceCount && weightSoldMg !== activeLot.totalWeightMg) {
+        setWeightError(
+          `Selling all ${activeLot.pieceCount} pcs must sell the full remaining weight (${(
+            activeLot.totalWeightMg / 1000
+          ).toFixed(3)} g).`
+        );
+        hasError = true;
+      } else if (qty < activeLot.pieceCount && weightSoldMg >= activeLot.totalWeightMg) {
+        setWeightError('Remaining pieces cannot have zero weight.');
+        hasError = true;
+      }
     }
 
     if (hasError || !activeLot) return;
 
-    const selectedDesign = looseDesigns.find((d) => d.id === selectedDesignId);
-
     onAddLooseItem({
+      looseLotId: activeLot.id,
       designId: activeLot.designId,
       designName: selectedDesign?.name || 'Loose Jewellery Item',
       purityPercent: activeLot.purityPercent,
       qtySold: qty,
-      weightSoldMg: Math.round(weightGrams * 1000),
+      weightSoldMg,
       metal: activeLot.metal,
       hsnCode: activeLot.hsnCode || selectedDesign?.defaultHsn || '7113',
     });
 
-    // Reset inputs
     setQtySoldText('');
     setWeightGramsText('');
     setQtyError(null);
@@ -187,10 +232,10 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
       {isOpen && (
         <View style={styles.content}>
           <Text style={styles.subtext}>
-            For non-barcoded bulk stock (e.g. nose pins, beads, loose findings). Select design, purity, pieces, and scale-weighed weight.
+            For non-barcoded bulk stock (e.g. nose pins, beads, loose findings). Select design,
+            purity, pieces, and scale-weighed weight.
           </Text>
 
-          {/* Design Selection */}
           <Text style={styles.fieldLabel}>Select Loose Design</Text>
           {looseDesigns.length === 0 ? (
             <Text style={styles.inlineWarning}>No loose-stock designs configured.</Text>
@@ -199,17 +244,11 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
               {looseDesigns.map((d) => (
                 <TouchableOpacity
                   key={d.id}
-                  style={[
-                    styles.chip,
-                    selectedDesignId === d.id && styles.chipActive,
-                  ]}
-                  onPress={() => setSelectedDesignId(d.id)}
+                  style={[styles.chip, selectedDesignId === d.id && styles.chipActive]}
+                  onPress={() => handleSelectDesign(d)}
                 >
                   <Text
-                    style={[
-                      styles.chipText,
-                      selectedDesignId === d.id && styles.chipTextActive,
-                    ]}
+                    style={[styles.chipText, selectedDesignId === d.id && styles.chipTextActive]}
                   >
                     {d.name}
                   </Text>
@@ -218,23 +257,16 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
             </View>
           )}
 
-          {/* Purity Selection */}
           <Text style={styles.fieldLabel}>Purity</Text>
           <View style={styles.chipsRow}>
-            {COMMON_PURITIES.map((p) => (
+            {purityOptions.map((p) => (
               <TouchableOpacity
                 key={p.value}
-                style={[
-                  styles.chip,
-                  selectedPurity === p.value && styles.chipActive,
-                ]}
+                style={[styles.chip, selectedPurity === p.value && styles.chipActive]}
                 onPress={() => setSelectedPurity(p.value)}
               >
                 <Text
-                  style={[
-                    styles.chipText,
-                    selectedPurity === p.value && styles.chipTextActive,
-                  ]}
+                  style={[styles.chipText, selectedPurity === p.value && styles.chipTextActive]}
                 >
                   {p.label}
                 </Text>
@@ -242,7 +274,6 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
             ))}
           </View>
 
-          {/* Available Stock Indicator */}
           {loadingLot ? (
             <ActivityIndicator size="small" color="#D97706" style={{ marginVertical: 8 }} />
           ) : activeLot ? (
@@ -262,7 +293,6 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
             </View>
           ) : null}
 
-          {/* Input: Qty Sold & Weighed Weight */}
           <View style={styles.inputsRow}>
             <View style={styles.inputCol}>
               <Text style={styles.fieldLabel}>Qty Sold (Pcs)</Text>
@@ -270,7 +300,7 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
                 style={[styles.input, qtyError ? styles.inputError : null]}
                 placeholder="e.g. 5"
                 placeholderTextColor="#94A3B8"
-                keyboardType="numeric"
+                keyboardType="number-pad"
                 value={qtySoldText}
                 onChangeText={(t) => {
                   setQtySoldText(t);
@@ -299,12 +329,8 @@ export const LooseStockEntrySection: React.FC<LooseStockEntrySectionProps> = ({
             </View>
           </View>
 
-          {/* Add Button */}
           <TouchableOpacity
-            style={[
-              styles.addButton,
-              (!activeLot || disabled) && styles.addButtonDisabled,
-            ]}
+            style={[styles.addButton, (!activeLot || disabled) && styles.addButtonDisabled]}
             onPress={handleAdd}
             disabled={!activeLot || disabled}
             activeOpacity={0.7}

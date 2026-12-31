@@ -1,13 +1,16 @@
-// services/phase3/taxMasterService.ts — Phase 3 Tax Master Service
-// Strictly adheres to STEP 0 specification & rules (FIX-TAXMASTER-IMPL-1 v5.16, FIX-V520-3, FIX-V520-11)
+// services/phase3/taxMasterService.ts — Phase 3 Tax Master Service (v5.80)
+// Strictly adheres to STEP 0 / STEP 5 (FIX-TAXMASTER-IMPL-1, FIX-V520-3,
+// FIX-GST-WHOLEVALUE-1, FIX-V555-MINOR-1, FIX-P3-SAFETX-1).
 
-import db, { expoDb } from '@/db/client';
+import { safeTransaction } from '@/db/safeTransaction';
 import { ERR } from '@/constants/errorCodes';
 import {
   taxRateRepository,
   taxGroupRepository,
   taxGroupComponentRepository,
 } from '@/repositories';
+import { leaseService } from '@/services/phase1/leaseService';
+import { safeModeService } from '@/services/phase1/safeModeService';
 import {
   TaxRate,
   TaxGroup,
@@ -18,118 +21,95 @@ import {
 import { taxGroupStore, getGroupsWithTTL } from '@/store/phase3/taxGroupStore';
 import { sanitizeText } from '@/utils/sanitize';
 
-async function executeTransaction<T>(cb: (tx: any) => Promise<T> | T): Promise<T> {
-  const target: any = db;
-  if (target && typeof target.transaction === 'function') {
-    return await target.transaction(cb);
+function invalidateTaxGroupCache(): void {
+  taxGroupStore.setState({ groups: null, loadedAt: null, firmId: null });
+}
+
+function hydrateGroupsWithRates(groups: TaxGroup[]): TaxGroupWithRates[] {
+  const results: TaxGroupWithRates[] = [];
+
+  for (const group of groups) {
+    const components = taxGroupComponentRepository.getByTaxGroupId(group.id);
+    let cgstRate: TaxRate | null = null;
+    let sgstRate: TaxRate | null = null;
+
+    for (const comp of components) {
+      const rate = taxRateRepository.getById(comp.taxRateId);
+      if (rate) {
+        if (rate.taxType === 'CGST') cgstRate = rate;
+        if (rate.taxType === 'SGST') sgstRate = rate;
+      }
+    }
+
+    if (cgstRate && sgstRate) {
+      const combinedRateBps = cgstRate.rateBps + sgstRate.rateBps;
+      results.push({
+        id: group.id,
+        firmId: group.firmId,
+        groupName: group.groupName,
+        isActive: group.isActive,
+        cgstRate,
+        sgstRate,
+        combinedRateBps,
+        combinedRatePercent: combinedRateBps / 100,
+      });
+    }
   }
-  return await cb(target);
+
+  return results;
 }
 
 export const taxMasterService = {
   /**
-   * Idempotently seeds default tax rates and groups for a given firm.
-   * Default Seed:
-   * - CGST 1.5% + SGST 1.5% -> Tax Group "GST 3%" (Metal)
-   * - CGST 2.5% + SGST 2.5% -> Tax Group "GST 5%" (Making)
+   * Idempotently seeds default tax rates and groups for a firm (STEP 0 RULE 5).
+   * - CGST 1.5% + SGST 1.5% -> "GST 3%" (whole-value retail jewellery default)
+   * - CGST 2.5% + SGST 2.5% -> "GST 5%" (optional, e.g. standalone job-work bill)
+   * Called from firmService.createFirm() and bootstrapDatabase() Step 9.
    */
   async seedDefaults(firmId: string): Promise<void> {
     if (!firmId) return;
 
-    const existingCount = taxRateRepository.countByFirmId(firmId);
-    if (existingCount > 0) {
-      // Idempotent: rows already exist, exit immediately
+    if (taxRateRepository.countByFirmId(firmId) > 0) {
       return;
     }
 
-    await executeTransaction((tx: any) => {
-      // 1. Metal Rates: CGST 1.5% + SGST 1.5%
+    safeTransaction((tx) => {
+      if (taxRateRepository.countByFirmId(firmId, tx) > 0) {
+        return;
+      }
+
       const cgst15 = taxRateRepository.insert(
-        {
-          firmId,
-          taxName: 'CGST 1.5%',
-          rateBps: 150,
-          taxType: 'CGST',
-          isActive: 1,
-        },
+        { firmId, taxName: 'CGST 1.5%', rateBps: 150, taxType: 'CGST', isActive: 1 },
         tx
       );
-
       const sgst15 = taxRateRepository.insert(
-        {
-          firmId,
-          taxName: 'SGST 1.5%',
-          rateBps: 150,
-          taxType: 'SGST',
-          isActive: 1,
-        },
+        { firmId, taxName: 'SGST 1.5%', rateBps: 150, taxType: 'SGST', isActive: 1 },
         tx
       );
-
-      // Tax Group: GST 3%
       const group3 = taxGroupRepository.insert(
-        {
-          firmId,
-          groupName: 'GST 3%',
-          isActive: 1,
-        },
+        { firmId, groupName: 'GST 3%', isActive: 1 },
         tx
       );
+      taxGroupComponentRepository.insert({ taxGroupId: group3.id, taxRateId: cgst15.id }, tx);
+      taxGroupComponentRepository.insert({ taxGroupId: group3.id, taxRateId: sgst15.id }, tx);
 
-      taxGroupComponentRepository.insert(
-        { taxGroupId: group3.id, taxRateId: cgst15.id },
-        tx
-      );
-      taxGroupComponentRepository.insert(
-        { taxGroupId: group3.id, taxRateId: sgst15.id },
-        tx
-      );
-
-      // 2. Making Charges Rates: CGST 2.5% + SGST 2.5%
       const cgst25 = taxRateRepository.insert(
-        {
-          firmId,
-          taxName: 'CGST 2.5%',
-          rateBps: 250,
-          taxType: 'CGST',
-          isActive: 1,
-        },
+        { firmId, taxName: 'CGST 2.5%', rateBps: 250, taxType: 'CGST', isActive: 1 },
         tx
       );
-
       const sgst25 = taxRateRepository.insert(
-        {
-          firmId,
-          taxName: 'SGST 2.5%',
-          rateBps: 250,
-          taxType: 'SGST',
-          isActive: 1,
-        },
+        { firmId, taxName: 'SGST 2.5%', rateBps: 250, taxType: 'SGST', isActive: 1 },
         tx
       );
-
-      // Tax Group: GST 5%
       const group5 = taxGroupRepository.insert(
-        {
-          firmId,
-          groupName: 'GST 5%',
-          isActive: 1,
-        },
+        { firmId, groupName: 'GST 5%', isActive: 1 },
         tx
       );
-
-      taxGroupComponentRepository.insert(
-        { taxGroupId: group5.id, taxRateId: cgst25.id },
-        tx
-      );
-      taxGroupComponentRepository.insert(
-        { taxGroupId: group5.id, taxRateId: sgst25.id },
-        tx
-      );
+      taxGroupComponentRepository.insert({ taxGroupId: group5.id, taxRateId: cgst25.id }, tx);
+      taxGroupComponentRepository.insert({ taxGroupId: group5.id, taxRateId: sgst25.id }, tx);
     });
 
-    // Invalidate cached groups
-    taxGroupStore.getState().invalidate();
+    invalidateTaxGroupCache();
   },
 
   /**
@@ -137,338 +117,283 @@ export const taxMasterService = {
    * Throws DUPLICATE_TAX_RATE_NAME if a rate with the same name already exists.
    */
   async createTaxRate(input: CreateTaxRateInput, firmId: string): Promise<TaxRate> {
-    if (!firmId) throw new Error('FIRM_ID_REQUIRED');
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
     const sanitizedName = sanitizeText(input.name);
-    if (!sanitizedName) throw new Error('Tax rate name cannot be empty');
+    if (!sanitizedName) throw new Error(ERR.INVALID_TEXT_CONTENT);
 
-    if (input.rateBps <= 0 || !Number.isInteger(input.rateBps)) {
-      throw new Error('Rate BPS must be a positive integer');
-    }
-
-    if (input.taxComponent !== 'CGST' && input.taxComponent !== 'SGST') {
-      throw new Error('Tax component must be CGST or SGST');
-    }
-
-    const existing = taxRateRepository.getByName(firmId, sanitizedName);
-    if (existing) {
-      throw new Error(ERR.DUPLICATE_TAX_RATE_NAME);
-    }
-
-    return taxRateRepository.insert({
-      firmId,
-      taxName: sanitizedName,
-      rateBps: input.rateBps,
-      taxType: input.taxComponent,
-      isActive: 1,
-    });
-  },
-
-  /**
-   * Updates a tax rate's name.
-   * rateBps is immutable once created to preserve historical integrity.
-   */
-  async updateTaxRateName(taxRateId: string, newName: string, firmId: string): Promise<void> {
-    const rate = taxRateRepository.getById(taxRateId);
-    if (!rate || rate.firmId !== firmId) {
-      throw new Error('TAX_RATE_NOT_FOUND');
-    }
-
-    const sanitized = sanitizeText(newName);
-    if (!sanitized) throw new Error('Tax rate name cannot be empty');
-
-    const existing = taxRateRepository.getByName(firmId, sanitized);
-    if (existing && existing.id !== taxRateId) {
-      throw new Error(ERR.DUPLICATE_TAX_RATE_NAME);
-    }
-
-    taxRateRepository.updateName(taxRateId, sanitized);
-  },
-
-  /**
-   * Deactivates a tax rate.
-   * RULE 3 — HISTORICAL IMMUTABILITY: Cannot deactivate if referenced by any active tax group.
-   */
-  async deactivateTaxRate(taxRateId: string, firmId: string): Promise<void> {
-    const rate = taxRateRepository.getById(taxRateId);
-    if (!rate || rate.firmId !== firmId) {
-      throw new Error('TAX_RATE_NOT_FOUND');
-    }
-
-    // Check if referenced by any tax group component
-    const components = taxGroupComponentRepository.getByTaxRateId(taxRateId);
-    if (components.length > 0) {
-      // Check if any referenced group is active
-      for (const comp of components) {
-        const group = taxGroupRepository.getById(comp.taxGroupId);
-        if (group && group.isActive === 1) {
-          throw new Error(ERR.TAX_RATE_IN_USE);
-        }
-      }
-    }
-
-    taxRateRepository.deactivate(taxRateId, firmId);
-  },
-
-  /**
-   * Creates a new tax group.
-   * RULE 1 — CGST/SGST SYMMETRY: Must contain exactly one CGST component and one SGST component.
-   * RULE 2 — RATE SYMMETRY: CGST rateBps must equal SGST rateBps.
-   */
-  async createTaxGroup(input: CreateTaxGroupInput, firmId: string): Promise<TaxGroup> {
-    if (!firmId) throw new Error('FIRM_ID_REQUIRED');
-    const sanitizedName = sanitizeText(input.name);
-    if (!sanitizedName) throw new Error('Tax group name cannot be empty');
-
-    const existing = taxGroupRepository.getByName(firmId, sanitizedName);
-    if (existing) {
-      throw new Error('DUPLICATE_TAX_GROUP_NAME');
-    }
-
-    const cgst = taxRateRepository.getById(input.cgstRateId);
-    const sgst = taxRateRepository.getById(input.sgstRateId);
-
-    if (!cgst || !sgst || cgst.firmId !== firmId || sgst.firmId !== firmId) {
-      throw new Error('TAX_RATE_NOT_FOUND');
-    }
-
-    // RULE 1: One CGST, one SGST
-    if (cgst.taxType !== 'CGST' || sgst.taxType !== 'SGST') {
+    if (!Number.isInteger(input.rateBps) || input.rateBps <= 0) {
       throw new Error(ERR.TAX_GROUP_INVALID_COMPONENTS);
     }
 
-    // RULE 2: Rate symmetry
-    if (cgst.rateBps !== sgst.rateBps) {
-      throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
+    if (input.taxComponent !== 'CGST' && input.taxComponent !== 'SGST') {
+      throw new Error(ERR.TAX_GROUP_INVALID_COMPONENTS);
     }
 
-    let createdGroup: TaxGroup | null = null;
+    return safeTransaction((tx) => {
+      const existing = taxRateRepository.getByName(firmId, sanitizedName, tx);
+      if (existing) {
+        throw new Error(ERR.DUPLICATE_TAX_RATE_NAME);
+      }
 
-    await executeTransaction((tx: any) => {
-      createdGroup = taxGroupRepository.insert(
+      return taxRateRepository.insert(
         {
           firmId,
-          groupName: sanitizedName,
+          taxName: sanitizedName,
+          rateBps: input.rateBps,
+          taxType: input.taxComponent,
           isActive: 1,
         },
         tx
       );
+    });
+  },
 
-      taxGroupComponentRepository.insert(
-        { taxGroupId: createdGroup.id, taxRateId: cgst.id },
-        tx
-      );
-      taxGroupComponentRepository.insert(
-        { taxGroupId: createdGroup.id, taxRateId: sgst.id },
+  /**
+   * Updates a tax rate's name and/or rateBps (FIX-V555-MINOR-1).
+   * rateBps is immutable once any posted invoice references a group containing this rate
+   * (throws RATE_BPS_IMMUTABLE).
+   */
+  async updateTaxRate(
+    taxRateId: string,
+    input: { name?: string; rateBps?: number },
+    firmId: string
+  ): Promise<void> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
+    const sanitizedName = input.name !== undefined ? sanitizeText(input.name) : undefined;
+    if (input.name !== undefined && !sanitizedName) {
+      throw new Error(ERR.INVALID_TEXT_CONTENT);
+    }
+    if (input.rateBps !== undefined && (!Number.isInteger(input.rateBps) || input.rateBps <= 0)) {
+      throw new Error(ERR.TAX_GROUP_INVALID_COMPONENTS);
+    }
+
+    safeTransaction((tx) => {
+      const rate = taxRateRepository.getById(taxRateId, tx);
+      if (!rate || rate.firmId !== firmId) {
+        throw new Error(ERR.RATE_NOT_CONFIGURED);
+      }
+
+      if (input.rateBps !== undefined && input.rateBps !== rate.rateBps) {
+        if (taxRateRepository.isReferencedByInvoice(taxRateId, tx)) {
+          throw new Error(ERR.RATE_BPS_IMMUTABLE);
+        }
+      }
+
+      if (sanitizedName !== undefined) {
+        const existing = taxRateRepository.getByName(firmId, sanitizedName, tx);
+        if (existing && existing.id !== taxRateId) {
+          throw new Error(ERR.DUPLICATE_TAX_RATE_NAME);
+        }
+      }
+
+      taxRateRepository.update(
+        taxRateId,
+        firmId,
+        {
+          ...(sanitizedName !== undefined ? { taxName: sanitizedName } : {}),
+          ...(input.rateBps !== undefined ? { rateBps: input.rateBps } : {}),
+        },
         tx
       );
     });
 
-    // FIX-V520-3: Invalidate Zustand cache immediately
-    taxGroupStore.setState({ groups: null, loadedAt: null });
-
-    return createdGroup!;
+    invalidateTaxGroupCache();
   },
 
   /**
-   * Deactivates a tax group.
-   * Checks sale_invoice_items for references. Throws TAX_GROUP_IN_USE if referenced.
+   * Backward-compatible helper for name-only tax rate updates.
    */
-  async deactivateTaxGroup(taxGroupId: string, firmId: string): Promise<void> {
-    const group = taxGroupRepository.getById(taxGroupId);
-    if (!group || group.firmId !== firmId) {
-      throw new Error('TAX_GROUP_NOT_FOUND');
-    }
-
-    // Check if table sale_invoice_items exists and references this group
-    try {
-      const tableCheck = expoDb.getFirstSync<{ count: number }>(
-        `SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='sale_invoice_items'`
-      );
-      if (tableCheck && tableCheck.count > 0) {
-        let usageCount = 0;
-        try {
-          const res = expoDb.getFirstSync<{ count: number }>(
-            `SELECT count(*) as count FROM sale_invoice_items WHERE metal_tax_group_id = ? OR making_tax_group_id = ?`,
-            [taxGroupId, taxGroupId]
-          );
-          usageCount = res?.count || 0;
-        } catch {
-          try {
-            const res = expoDb.getFirstSync<{ count: number }>(
-              `SELECT count(*) as count FROM sale_invoice_items WHERE tax_group_id = ?`,
-              [taxGroupId]
-            );
-            usageCount = res?.count || 0;
-          } catch {}
-        }
-        if (usageCount > 0) {
-          throw new Error(ERR.TAX_GROUP_IN_USE);
-        }
-      }
-    } catch (e: any) {
-      if (e.message === ERR.TAX_GROUP_IN_USE) throw e;
-    }
-
-    taxGroupRepository.deactivate(taxGroupId, firmId);
-
-    // Option A: Cascade deactivation to component tax rates if not used by another active group
-    try {
-      const components = taxGroupComponentRepository.getByTaxGroupId(taxGroupId);
-      for (const comp of components) {
-        const otherComps = taxGroupComponentRepository.getByTaxRateId(comp.taxRateId);
-        const isUsedByOtherActiveGroup = otherComps.some((oc) => {
-          if (oc.taxGroupId === taxGroupId) return false;
-          const otherGroup = taxGroupRepository.getById(oc.taxGroupId);
-          return otherGroup && otherGroup.isActive === 1;
-        });
-        if (!isUsedByOtherActiveGroup) {
-          taxRateRepository.deactivate(comp.taxRateId, firmId);
-        }
-      }
-    } catch (err) {
-      console.warn('[taxMasterService] Cascade rate deactivation warning:', err);
-    }
-
-    // FIX-V520-3: Invalidate Zustand cache immediately
-    taxGroupStore.setState({ groups: null, loadedAt: null });
+  async updateTaxRateName(taxRateId: string, newName: string, firmId: string): Promise<void> {
+    return this.updateTaxRate(taxRateId, { name: newName }, firmId);
   },
 
   /**
-   * Activates a previously deactivated tax group and its component rates.
+   * Deactivates a tax rate (STEP 0 RULE 3).
+   * Throws TAX_RATE_IN_USE if referenced by any tax_group_components row.
    */
-  async activateTaxGroup(taxGroupId: string, firmId: string): Promise<void> {
-    const group = taxGroupRepository.getById(taxGroupId);
-    if (!group || group.firmId !== firmId) {
-      throw new Error('TAX_GROUP_NOT_FOUND');
-    }
+  async deactivateTaxRate(taxRateId: string, firmId: string): Promise<void> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
 
-    // Reactivate underlying rates
-    try {
-      const components = taxGroupComponentRepository.getByTaxGroupId(taxGroupId);
-      for (const comp of components) {
-        taxRateRepository.activate(comp.taxRateId, firmId);
+    safeTransaction((tx) => {
+      const rate = taxRateRepository.getById(taxRateId, tx);
+      if (!rate || rate.firmId !== firmId) {
+        throw new Error(ERR.RATE_NOT_CONFIGURED);
       }
-    } catch (err) {
-      console.warn('[taxMasterService] Rate reactivation warning:', err);
-    }
 
-    taxGroupRepository.activate(taxGroupId, firmId);
-    taxGroupStore.setState({ groups: null, loadedAt: null });
+      const components = taxGroupComponentRepository.getByTaxRateId(taxRateId, tx);
+      if (components.length > 0) {
+        throw new Error(ERR.TAX_RATE_IN_USE);
+      }
+
+      taxRateRepository.deactivate(taxRateId, firmId, tx);
+    });
+
+    invalidateTaxGroupCache();
   },
 
   /**
-   * Activates a previously deactivated tax rate.
+   * Reactivates a deactivated tax rate.
    */
   async activateTaxRate(taxRateId: string, firmId: string): Promise<void> {
-    const rate = taxRateRepository.getById(taxRateId);
-    if (!rate || rate.firmId !== firmId) {
-      throw new Error('TAX_RATE_NOT_FOUND');
-    }
-    taxRateRepository.activate(taxRateId, firmId);
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
+    safeTransaction((tx) => {
+      const rate = taxRateRepository.getById(taxRateId, tx);
+      if (!rate || rate.firmId !== firmId) {
+        throw new Error(ERR.RATE_NOT_CONFIGURED);
+      }
+      taxRateRepository.activate(taxRateId, firmId, tx);
+    });
+
+    invalidateTaxGroupCache();
   },
 
   /**
-   * Returns active tax groups joined with their CGST and SGST rate rows.
-   * Enforces 5-minute TTL cache via taxGroupStore.
+   * Creates a new tax group atomically (STEP 0 RULE 1 & RULE 2).
+   * Invalidates taxGroupStore cache after commit (FIX-V520-3).
+   */
+  async createTaxGroup(input: CreateTaxGroupInput, firmId: string): Promise<TaxGroup> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
+    const sanitizedName = sanitizeText(input.name);
+    if (!sanitizedName) throw new Error(ERR.INVALID_TEXT_CONTENT);
+
+    const createdGroup = safeTransaction((tx) => {
+      const existing = taxGroupRepository.getByName(firmId, sanitizedName, tx);
+      if (existing) {
+        throw new Error(ERR.DUPLICATE_TAX_RATE_NAME);
+      }
+
+      const cgst = taxRateRepository.getById(input.cgstRateId, tx);
+      const sgst = taxRateRepository.getById(input.sgstRateId, tx);
+
+      if (
+        !cgst ||
+        !sgst ||
+        cgst.firmId !== firmId ||
+        sgst.firmId !== firmId ||
+        cgst.id === sgst.id ||
+        cgst.isActive !== 1 ||
+        sgst.isActive !== 1 ||
+        cgst.taxType !== 'CGST' ||
+        sgst.taxType !== 'SGST'
+      ) {
+        throw new Error(ERR.TAX_GROUP_INVALID_COMPONENTS);
+      }
+
+      if (cgst.rateBps !== sgst.rateBps) {
+        throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
+      }
+
+      const group = taxGroupRepository.insert(
+        { firmId, groupName: sanitizedName, isActive: 1 },
+        tx
+      );
+      taxGroupComponentRepository.insert({ taxGroupId: group.id, taxRateId: cgst.id }, tx);
+      taxGroupComponentRepository.insert({ taxGroupId: group.id, taxRateId: sgst.id }, tx);
+      return group;
+    });
+
+    invalidateTaxGroupCache();
+    return createdGroup;
+  },
+
+  /**
+   * Deactivates a tax group (FIX-GST-WHOLEVALUE-1 / FIX-V520-3).
+   * Checks sale_invoice_items.tax_group_id; throws TAX_GROUP_IN_USE if referenced.
+   * Invalidates taxGroupStore cache after commit.
+   */
+  async deactivateTaxGroup(taxGroupId: string, firmId: string): Promise<void> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
+    safeTransaction((tx) => {
+      const group = taxGroupRepository.getById(taxGroupId, tx);
+      if (!group || group.firmId !== firmId) {
+        throw new Error(ERR.RATE_NOT_CONFIGURED);
+      }
+
+      if (taxGroupRepository.isReferencedByInvoice(taxGroupId, tx)) {
+        throw new Error(ERR.TAX_GROUP_IN_USE);
+      }
+
+      taxGroupRepository.deactivate(taxGroupId, firmId, tx);
+    });
+
+    invalidateTaxGroupCache();
+  },
+
+  /**
+   * Reactivates a previously deactivated tax group.
+   */
+  async activateTaxGroup(taxGroupId: string, firmId: string): Promise<void> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    await leaseService.assertNoActiveLease();
+    safeModeService.assertNotInSafeMode();
+
+    safeTransaction((tx) => {
+      const group = taxGroupRepository.getById(taxGroupId, tx);
+      if (!group || group.firmId !== firmId) {
+        throw new Error(ERR.RATE_NOT_CONFIGURED);
+      }
+      taxGroupRepository.activate(taxGroupId, firmId, tx);
+    });
+
+    invalidateTaxGroupCache();
+  },
+
+  /**
+   * READ-ONLY: Returns active tax groups joined with their CGST and SGST rate rows.
    */
   async getActiveTaxGroups(firmId: string): Promise<TaxGroupWithRates[]> {
     if (!firmId) return [];
 
-    // Check cache
     if (taxGroupStore.getState().isFresh(firmId)) {
       return taxGroupStore.getState().groups!;
     }
 
     const activeGroups = taxGroupRepository.getActiveByFirmId(firmId);
-    const results: TaxGroupWithRates[] = [];
-
-    for (const group of activeGroups) {
-      const components = taxGroupComponentRepository.getByTaxGroupId(group.id);
-      let cgstRate: TaxRate | null = null;
-      let sgstRate: TaxRate | null = null;
-
-      for (const comp of components) {
-        const rate = taxRateRepository.getById(comp.taxRateId);
-        if (rate) {
-          if (rate.taxType === 'CGST') cgstRate = rate;
-          if (rate.taxType === 'SGST') sgstRate = rate;
-        }
-      }
-
-      if (cgstRate && sgstRate) {
-        const combinedRateBps = cgstRate.rateBps + sgstRate.rateBps;
-        results.push({
-          id: group.id,
-          firmId: group.firmId,
-          groupName: group.groupName,
-          isActive: group.isActive,
-          cgstRate,
-          sgstRate,
-          combinedRateBps,
-          combinedRatePercent: combinedRateBps / 100,
-        });
-      }
-    }
-
-    // Cache the fresh result
-    taxGroupStore.getState().setGroups?.(firmId, results);
-
+    const results = hydrateGroupsWithRates(activeGroups);
+    taxGroupStore.getState().setGroups(firmId, results);
     return results;
   },
 
   /**
-   * Resolves a specific tax group with rates for a firm.
-   * Uses getGroupsWithTTL() cached active groups.
+   * READ-ONLY: Resolves a specific active tax group using the 5-minute TTL cache.
    */
   async getTaxGroupWithRates(taxGroupId: string, firmId: string): Promise<TaxGroupWithRates | null> {
     if (!taxGroupId || !firmId) return null;
     const groups = await getGroupsWithTTL(firmId);
-    const found = groups.find((g) => g.id === taxGroupId && g.isActive === 1);
-    return found || null;
+    return groups.find((g) => g.id === taxGroupId && g.isActive === 1) ?? null;
   },
 
   /**
-   * Returns all tax rates for a firm.
+   * READ-ONLY: Returns all tax rates for a firm.
    */
   async getAllTaxRates(firmId: string): Promise<TaxRate[]> {
+    if (!firmId) return [];
     return taxRateRepository.getByFirmId(firmId);
   },
 
   /**
-   * Returns all tax groups for a firm with joined rates.
+   * READ-ONLY: Returns all tax groups (active + inactive) joined with their rates.
    */
   async getAllTaxGroups(firmId: string): Promise<TaxGroupWithRates[]> {
+    if (!firmId) return [];
     const groups = taxGroupRepository.getByFirmId(firmId);
-    const results: TaxGroupWithRates[] = [];
-
-    for (const group of groups) {
-      const components = taxGroupComponentRepository.getByTaxGroupId(group.id);
-      let cgstRate: TaxRate | null = null;
-      let sgstRate: TaxRate | null = null;
-
-      for (const comp of components) {
-        const rate = taxRateRepository.getById(comp.taxRateId);
-        if (rate) {
-          if (rate.taxType === 'CGST') cgstRate = rate;
-          if (rate.taxType === 'SGST') sgstRate = rate;
-        }
-      }
-
-      if (cgstRate && sgstRate) {
-        const combinedRateBps = cgstRate.rateBps + sgstRate.rateBps;
-        results.push({
-          id: group.id,
-          firmId: group.firmId,
-          groupName: group.groupName,
-          isActive: group.isActive,
-          cgstRate,
-          sgstRate,
-          combinedRateBps,
-          combinedRatePercent: combinedRateBps / 100,
-        });
-      }
-    }
-
-    return results;
+    return hydrateGroupsWithRates(groups);
   },
 };

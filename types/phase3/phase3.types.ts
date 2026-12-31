@@ -1,7 +1,13 @@
 // types/phase3/phase3.types.ts — Phase 3 Money Truth Layer Domain Types
-// Strictly implements STEP 0 Contract (v5.25 / v5.41)
+// Aligned with VJ Billing Phase 3 Specification v5.80 (Phase 1 v8.2 + Phase 2 v2.66)
 
+export type MetalType = 'GOLD' | 'SILVER';
 export type TaxComponent = 'CGST' | 'SGST';
+
+// =============================================================================
+// Tax Master Types (Step 0 / Step 5 — Phase 1 tax_rates / tax_groups tables)
+// Column property names (taxName, taxType, groupName) match phase1_core.ts.
+// =============================================================================
 
 export interface TaxRate {
   id: string;
@@ -9,9 +15,9 @@ export interface TaxRate {
   taxName: string;
   rateBps: number; // basis points: 150 = 1.50%
   taxType: TaxComponent;
-  isActive: number; // 1=active, 0=inactive
-  createdAt: string; // ISO-8601
-  updatedAt: string; // ISO-8601
+  isActive: number; // 1 = active, 0 = inactive
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewTaxRate {
@@ -78,9 +84,17 @@ export interface TaxGroupWithRates {
   combinedRatePercent: number;
 }
 
+// Synchronous Tax Context built by async wrapper before safeTransaction (FIX-P3-SYNCTX-2 v5.73)
+export interface TaxContext {
+  registered: boolean;
+  taxGroupId: string | null;
+  cgstBps: number;
+  sgstBps: number;
+}
+
 // =============================================================================
-// Phase 3 Audit Payload Discriminated Union (v5.25, FIX-AUDITPAYLOAD-1)
-// Exactly 17 members verbatim from Step 0 specification
+// Phase 3 Audit Payload Discriminated Union (Step 0 — 56 members, v5.77)
+// Keyed strictly on eventType (GAP 1 / FIX-AUDITPAYLOAD-1).
 // =============================================================================
 
 export type Phase3AuditPayload =
@@ -95,125 +109,133 @@ export type Phase3AuditPayload =
   | { eventType: 'INVOICE_POSTED'; payload: Record<string, unknown> }
   | { eventType: 'PAYMENT_RECORDED'; payload: Record<string, unknown> }
   | { eventType: 'SUPPLIER_METAL_PAYMENT_RECORDED'; payload: Record<string, unknown> }
+  | { eventType: 'REFINERY_CASH_RECEIVED'; payload: Record<string, unknown> }
   | { eventType: 'CREDIT_NOTE_CREATED'; payload: Record<string, unknown> }
   | { eventType: 'ITEM_RETURNED'; payload: Record<string, unknown> }
   | { eventType: 'ITEM_RETURN_APPROVED'; payload: Record<string, unknown> }
   | { eventType: 'PURCHASE_INVOICE_POSTED'; payload: Record<string, unknown> }
   | { eventType: 'INVOICE_SHARED'; payload: Record<string, unknown> }
   | { eventType: 'DEBIT_NOTE_CREATED'; payload: Record<string, unknown> }
-  | { eventType: 'ESTIMATE_PDF_GENERATED'; payload: Record<string, unknown> }
+  | { eventType: 'CUSTOMER_UPDATED'; payload: Record<string, unknown> }
+  | { eventType: 'CUSTOMER_DEACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'CUSTOMER_REACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'CUSTOMER_DELETED'; payload: Record<string, unknown> }
+  | { eventType: 'SUPPLIER_UPDATED'; payload: Record<string, unknown> }
+  | { eventType: 'SUPPLIER_DEACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'SUPPLIER_REACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'SUPPLIER_DELETED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_UPDATED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_DEACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_REACTIVATED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_DELETED'; payload: Record<string, unknown> }
   | { eventType: 'PDF_GENERATED'; payload: Record<string, unknown> }
-  | { eventType: 'PHANTOM_RECONCILE_BROKEN'; payload: Record<string, unknown> };
+  | { eventType: 'ESTIMATE_PDF_GENERATED'; payload: Record<string, unknown> }
+  | { eventType: 'PHANTOM_RECONCILE_BROKEN'; payload: Record<string, unknown> }
+  | { eventType: 'SUPPLIER_CREATED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_CREATED'; payload: Record<string, unknown> }
+  | { eventType: 'MONEY_OUT_SETTLED'; payload: Record<string, unknown> }
+  | { eventType: 'DRAFT_UPDATED'; payload: Record<string, unknown> }
+  | { eventType: 'DRAFT_ITEM_REMOVED'; payload: Record<string, unknown> }
+  | { eventType: 'DRAFT_OLD_METAL_ADDED'; payload: Record<string, unknown> }
+  | { eventType: 'DRAFT_OLD_METAL_REMOVED'; payload: Record<string, unknown> }
+  | { eventType: 'DOC_PREFIX_CHANGED'; payload: Record<string, unknown> }
+  | { eventType: 'URD_PURCHASE_MONEY_OUT_RECORDED'; payload: Record<string, unknown> }
+  | { eventType: 'PAYMENT_REVERSED'; payload: Record<string, unknown> }
+  | { eventType: 'PAYMENT_CORRECTED'; payload: Record<string, unknown> }
+  | { eventType: 'URD_PURCHASE_MONEY_OUT_REVERSED'; payload: Record<string, unknown> }
+  | { eventType: 'DRAFT_DISCARDED'; payload: Record<string, unknown> }
+  | { eventType: 'METAL_BOOKING_CREATED'; payload: Record<string, unknown> }
+  | { eventType: 'METAL_BOOKING_CANCELLED'; payload: Record<string, unknown> }
+  | { eventType: 'METAL_BOOKING_FULFILLED'; payload: Record<string, unknown> }
+  | { eventType: 'BOOKING_REFUND_RECORDED'; payload: Record<string, unknown> }
+  | { eventType: 'CUSTOMER_RECEIPT_REVERSED'; payload: Record<string, unknown> }
+  | { eventType: 'ESTIMATE_CREATED'; payload: Record<string, unknown> }
+  | { eventType: 'ESTIMATE_UPDATED'; payload: Record<string, unknown> }
+  | { eventType: 'ESTIMATE_SAVED'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_METAL_CREDIT_PAID'; payload: Record<string, unknown> }
+  | { eventType: 'KARIGAR_METAL_PAYMENT_REVERSED'; payload: Record<string, unknown> };
+
+export type Phase3AuditEventType = Phase3AuditPayload['eventType'];
 
 // =============================================================================
-// Accounting Truth Foundation Types (Step 0 / Step 8 / Step 19)
+// Accounting Truth Types (Step 0 / Step 5 / Step 8 — Whole-Value Single GST)
+// FIX-GST-WHOLEVALUE-1 + FIX-DISCOUNT-BEFORE-GST-1 + FIX-CN-TIEOUT-1 + FIX-P3-SYNCTX-2
 // =============================================================================
 
-// Locked reason for negative payable excess money-out records (v5.22 FIX-V522-10)
-export type MoneyOutExcessReason = 'OLD_METAL_EXCESS' | 'DISCOUNT_EXCESS';
+// Only OLD_METAL_EXCESS remains (DISCOUNT_EXCESS retired in v5.55)
+export type MoneyOutExcessReason = 'OLD_METAL_EXCESS';
+export type InvoiceType = 'TAX_INVOICE' | 'BILL_OF_SUPPLY';
+export type MakingChargesMode = 'FLAT' | 'PER_GRAM';
+
+export interface InvoiceRateDefaults {
+  metalRatePaisePerGram: number | null;
+  silverRatePaisePerGram: number | null;
+}
+
+export interface InvoiceCalculationLineInput {
+  id?: string;
+  metal: string;
+  netWeightMg: number;
+  fineWeightMg: number;
+  fineGoldChargedMg?: number | null; // FIX-NULL-CONTRACT-1: fallback fineGoldChargedMg ?? fineWeightMg
+  stoneAmountPaise: number;
+  metalValuePaise?: number; // precomputed via computeMetalValuePaise() when available
+  bookingId?: string | null;
+  bookedFineMg?: number;
+  bookedMetalValuePaise?: number;
+}
 
 export interface InvoiceCalculationInput {
   firmId: string;
-  metalValuePaise?: number | undefined;
-  makingChargesPaise?: number | undefined;
-  stoneAmtPaise?: number | undefined; // always exempt (0% GST)
-  metalTaxGroupId?: string | undefined; // FK → tax_groups.id [NEW v5.16]
-  makingTaxGroupId?: string | undefined; // FK → tax_groups.id [NEW v5.16]
-  oldMetalDeductionPaise?: number | undefined; // Step 9
-  discountPaise?: number | undefined; // Step 10
-
-  // Direct calculation inputs (for single-item shortcuts & T14 worked example)
-  fineWeightMg?: number | undefined; // Step 1: fineWeightMg / 1_000 * metalRatePaisePerGram
-  metalRatePaisePerGram?: number | undefined; // Step 1
-  makingChargesMode?: 'FLAT' | 'PER_GRAM' | undefined; // Step 2
-  makingRatePaisePerGram?: number | undefined; // Step 2: (netWeightMg / 1_000) * ratePerGram
-  netWeightMg?: number | undefined; // Step 2
-
-  // Optional / backward-compatibility fields for legacy callers
-  hasGstin?: boolean | undefined;
-  items?: Array<{
-    netWeightMg?: number | undefined;
-    fineWeightMg?: number | undefined;
-    fineGoldChargedMg?: number | null | undefined; // FIX-NULL-CONTRACT-1: fallback to fineWeightMg if null
-    ratePerGramPaise?: number | undefined;
-    metalRatePaisePerGram?: number | undefined;
-    makingChargePaise?: number | undefined;
-    makingChargesPaise?: number | undefined;
-    makingChargesMode?: 'FLAT' | 'PER_GRAM' | undefined;
-    makingRatePaisePerGram?: number | undefined;
-    stoneCostPaise?: number | undefined;
-    stoneAmountPaise?: number | undefined;
-    taxGroupId?: string | undefined;
-    metalTaxGroupId?: string | undefined;
-    makingTaxGroupId?: string | undefined;
-    discountPaise?: number | undefined;
-  }> | undefined;
-  oldMetalAdjustmentPaise?: number | undefined;
-  advanceAdjustmentPaise?: number | undefined;
+  metalValuePaise: number;
+  makingChargesPaise: number;
+  stoneAmtPaise: number;
+  taxGroupId: string | null;
+  discountPaise: number;
+  oldMetalDeductionPaise?: number;
+  makingChargesMode?: MakingChargesMode;
+  makingRatePerGramPaise?: number;
+  lines?: InvoiceCalculationLineInput[];
 }
 
-export interface InvoiceCalculationItem {
+export interface InvoiceCalculationLineResult {
+  id?: string;
   metalValuePaise: number;
-  makingChargePaise: number;
-  stoneCostPaise: number;
-  taxableAmountPaise: number;
-  cgstPaise: number;
-  sgstPaise: number;
-  totalPaise: number;
-  fineWeightMg?: number | undefined;
-  fineGoldChargedMg?: number | undefined; // FIX-NULL-CONTRACT-1: fineGoldChargedMg ?? fineWeightMg
-  netWeightMg?: number | undefined;
-  metalTaxGroupId?: string | undefined;
-  makingTaxGroupId?: string | undefined;
+  makingChargesPaise: number;
+  stoneAmountPaise: number;
+  lineValuePaise: number;
+  lineDiscountPaise: number;
+  lineTaxablePaise: number;
+  lineGstPaise: number;
+  lineTotalPaise: number;
 }
 
 export interface InvoiceCalculation {
-  invoiceType: 'TAX_INVOICE' | 'BILL_OF_SUPPLY';
-  metalValuePaise: number; // Step 1
-  makingChargesPaise: number; // Step 2
-  stoneAmtPaise: number; // Step 3
-  metalTaxGroupId?: string | undefined;
-  makingTaxGroupId?: string | undefined;
-  metalCgstBps: number;
-  metalSgstBps: number;
-  makingCgstBps: number;
-  makingSgstBps: number;
-  cgstMetal: number; // Step 4
-  sgstMetal: number; // Step 5
-  cgstMaking: number; // Step 6
-  sgstMaking: number; // Step 7
-  cgstPaise: number; // cgstMetal + cgstMaking
-  sgstPaise: number; // sgstMetal + sgstMaking
-  totalGstPaise: number; // cgstPaise + sgstPaise
-  subtotalPaise: number; // Step 8: metalValue + makingCharges + stoneAmt + cgstMetal + sgstMetal + cgstMaking + sgstMaking
-  oldMetalDeductionPaise: number; // Step 9
-  discountPaise: number; // Step 10: Discount applied AFTER old metal (never reduces GST base)
-  roundOffPaise: number; // Step 11: Round-off = nearest rupee (100 paise)
-  netPayablePaise: number; // Step 12: Subtotal - oldMetalDeduction - discount + roundOff
-
-  // FIX-V522-10: Excess tracking when payable goes negative (DO NOT silently clamp to 0)
-  excessType: 'NONE' | 'OLD_METAL_EXCESS' | 'DISCOUNT_EXCESS';
-  excessPaise: number; // Math.abs(netPayablePaise) when netPayablePaise < 0, else 0
-
-  grandTotalPaise: number; // Subtotal - oldMetalDeduction - discount + roundOff (matches netPayablePaise)
-
-  // Backward-compatibility aliases for legacy / item-level callers:
-  totalMetalValuePaise?: number;
-  totalMakingPaise?: number;
-  totalStoneCostPaise?: number;
-  totalTaxablePaise?: number;
-  totalCgstPaise?: number;
-  totalSgstPaise?: number;
-  grossAmountPaise?: number;
-  oldMetalAdjustmentPaise?: number;
-  advanceAdjustmentPaise?: number;
-  items?: InvoiceCalculationItem[];
+  invoiceType: InvoiceType;
+  taxGroupId: string | null;
+  cgstBps: number;
+  sgstBps: number;
+  metalValuePaise: number;
+  makingChargesPaise: number;
+  stoneAmtPaise: number;
+  grossValuePaise: number;
+  discountPaise: number;
+  taxableValuePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  totalGstPaise: number;
+  invoiceTotalPaise: number;
+  oldMetalDeductionPaise: number;
+  roundOffPaise: number;
+  netPayablePaise: number;
+  ledgerReceivablePaise: number; // invoiceTotalPaise + roundOffPaise = netPayablePaise + oldMetalDeductionPaise
+  excessType: 'NONE' | 'OLD_METAL_EXCESS';
+  excessPaise: number;
+  lines: InvoiceCalculationLineResult[];
 }
 
 // =============================================================================
-// Rate Engine Types (STEP RE)
-// Storage strictly in INTEGER PAISE.
-// RateEngineOutput is derived in-memory and NEVER persisted (FIX-V520-14).
+// Rate Engine Types (Step RE — RateEngineOutput is NEVER persisted)
 // =============================================================================
 
 export interface RateEngineConfig {
@@ -227,10 +249,10 @@ export interface RateEngineConfig {
 }
 
 export interface RateEngineInput {
-  gold24BasePer10g_rupees: number; // integer rupees from UI
-  gold22BasePer10g_rupees: number; // integer rupees from UI
-  goldCashPer10g_rupees: number; // integer rupees from UI
-  silverCashPerKg_rupees: number; // integer rupees from UI
+  gold24BasePer10g_rupees: number; // positive integer rupees
+  gold22BasePer10g_rupees: number; // positive integer rupees
+  goldCashPer10g_rupees: number; // positive integer rupees
+  silverCashPerKg_rupees: number; // positive integer rupees, multiple of 10 (FIX-P3-SILVERRATE-1)
 }
 
 export interface RateEngineOutput {
@@ -242,35 +264,32 @@ export interface RateEngineOutput {
   gold22WithGstPerGramPaise: number;
   goldCashPerGramPaise: number;
   silverCashPerGramPaise: number;
-  silverCashPer10gPaise: number; // v5.6 NEW — derived display only
+  silverCashPer10gPaise: number;
 }
 
 // =============================================================================
-// Customer Master Types (STEP 1)
-// Firm-scoped identity. Soft delete only.
-// aadhaarNumber & panNumber are optional for URD pre-fill (FIX-CUSTOMER-URD-1 v5.9).
-// Balance is derived at query time across all FYs.
+// Customer Master Types (Step 1 — FIX-CUSTOMER-FYID-1 / FIX-PARTY-INPUT-1)
 // =============================================================================
 
 export interface Customer {
   id: string;
   firmId: string;
-  fyId: string; // FY of first creation ONLY — NOT a scope limiter (v4.8)
+  fyId: string | null; // best-effort creation metadata only — never a scope filter
   name: string;
   mobile: string | null;
   gstin: string | null;
   address: string | null;
   aadhaarNumber: string | null;
   panNumber: string | null;
-  isDeleted: number; // 0 = active, 1 = soft deleted
-  createdAt: string; // ISO-8601
-  updatedAt: string; // ISO-8601
+  isDeleted: number; // 0 | 1
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewCustomer {
   id?: string;
   firmId: string;
-  fyId: string;
+  fyId?: string | null;
   name: string;
   mobile?: string | null;
   gstin?: string | null;
@@ -282,31 +301,23 @@ export interface NewCustomer {
   updatedAt?: string;
 }
 
+// fyId deliberately excluded — resolved best-effort inside createCustomer() (FIX-CUSTOMER-FYID-1)
 export interface CreateCustomerInput {
   firmId: string;
-  fyId?: string | undefined;
   name: string;
-  mobile?: string | null | undefined;
-  gstin?: string | null | undefined;
-  address?: string | null | undefined;
-  aadhaarNumber?: string | null | undefined; // OPTIONAL — for URD Purchase Bill pre-fill (FIX-CUSTOMER-URD-1 v5.9)
-  panNumber?: string | null | undefined; // OPTIONAL — for URD Purchase Bill pre-fill (FIX-CUSTOMER-URD-1 v5.9)
+  mobile?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  aadhaarNumber?: string | null;
+  panNumber?: string | null;
 }
 
-export interface UpdateCustomerInput {
-  name?: string | undefined;
-  mobile?: string | null | undefined;
-  gstin?: string | null | undefined;
-  address?: string | null | undefined;
-  aadhaarNumber?: string | null | undefined;
-  panNumber?: string | null | undefined;
-}
+export type UpdateCustomerInput = Partial<
+  Pick<Customer, 'name' | 'mobile' | 'gstin' | 'address' | 'aadhaarNumber' | 'panNumber'>
+>;
 
 // =============================================================================
-// Supplier Master Types (STEP 2)
-// External purchase parties only. Bank details.
-// CONSTITUTIONAL RULE: KARIGAR IS A SEPARATE ENTITY (Step 3).
-// Types: SUPPLIER | REFINERY | VENDOR
+// Supplier Master Types (Step 2 — FIX-SUPPLIER-SEARCH-COL-1 / FIX-PARTY-INPUT-1)
 // =============================================================================
 
 export type SupplierType = 'SUPPLIER' | 'REFINERY' | 'VENDOR';
@@ -323,56 +334,49 @@ export interface Supplier {
   bankAccount: string | null;
   ifsc: string | null;
   isArchived: number; // 0 | 1
-  isDeleted: number; // 0 | 1
-  createdAt: string; // ISO-8601
-  updatedAt: string; // ISO-8601
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewSupplier {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
   name: string;
-  mobile?: string | null | undefined;
-  gstin?: string | null | undefined;
-  address?: string | null | undefined;
-  type?: SupplierType | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
-  isArchived?: number | undefined;
-  isDeleted?: number | undefined;
-  createdAt?: string | undefined;
-  updatedAt?: string | undefined;
+  mobile?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  type?: SupplierType;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  ifsc?: string | null;
+  isArchived?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface CreateSupplierInput {
   firmId: string;
   name: string;
-  mobile?: string | null | undefined;
-  gstin?: string | null | undefined;
-  address?: string | null | undefined;
-  type?: SupplierType | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
+  mobile?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  type: SupplierType;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  ifsc?: string | null;
 }
 
-export interface UpdateSupplierInput {
-  name?: string | undefined;
-  mobile?: string | null | undefined;
-  gstin?: string | null | undefined;
-  address?: string | null | undefined;
-  type?: SupplierType | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
-}
+export type UpdateSupplierInput = Partial<
+  Pick<
+    Supplier,
+    'name' | 'mobile' | 'gstin' | 'address' | 'type' | 'bankName' | 'bankAccount' | 'ifsc'
+  >
+>;
 
 // =============================================================================
-// Karigar Master & Dual Ledger Types (STEP 3)
-// Job work party. Metal + Money dual ledger.
-// CONSTITUTIONAL RULE: Independent party type — NOT a subtype of Supplier.
-// Balances are firm-wide lifetime aggregates (v5.17 FIX-KARIGAR-CROSSFY-1).
+// Karigar Master & Dual Ledger Types (Step 3 / 3A–3D)
+// Separate GOLD & SILVER balances (FIX-P3-KMETAL-1 v5.75).
+// Phase 4 wastage fields preserved on Karigar row, excluded from Phase 3 inputs (FIX-P3-KEDIT-1).
 // =============================================================================
 
 export type KarigarLedgerType =
@@ -381,8 +385,10 @@ export type KarigarLedgerType =
   | 'LABOUR_PAYABLE'
   | 'LABOUR_PAID'
   | 'METAL_SETTLED_AS_MONEY'
-  | 'LABOUR_IN_GOLD'
-  | 'METAL_OUT_REVERSAL';
+  | 'LABOUR_IN_METAL'
+  | 'METAL_OUT_REVERSAL'
+  | 'METAL_CREDIT_PAID_FINE'
+  | 'METAL_CREDIT_PAID_CASH';
 
 export interface Karigar {
   id: string;
@@ -394,60 +400,46 @@ export interface Karigar {
   bankName: string | null;
   bankAccount: string | null;
   ifsc: string | null;
-  allowedWastagePct?: number | null; // Phase 4 extension (Step 0)
-  wastageType?: string | null; // Phase 4 extension (Step 0 / Step 7: PERCENT | FIXED_MG)
-  wastageFixedMg?: number | null; // Phase 4 extension (Step 7)
+  allowedWastagePct?: number | null; // Phase 4 owned (0006_phase4_gold_intelligence.sql)
+  wastageType?: 'PERCENT' | 'FIXED_MG' | null; // Phase 4 owned
+  wastageFixedMg?: number | null; // Phase 4 owned
   isArchived: number; // 0 | 1
-  isDeleted: number; // 0 | 1
-  createdAt: string; // ISO-8601
-  updatedAt: string; // ISO-8601
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewKarigar {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
   name: string;
-  mobile?: string | null | undefined;
-  address?: string | null | undefined;
-  speciality?: string | null | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
-  allowedWastagePct?: number | null | undefined;
-  wastageType?: string | null | undefined;
-  wastageFixedMg?: number | null | undefined;
-  isArchived?: number | undefined;
-  isDeleted?: number | undefined;
-  createdAt?: string | undefined;
-  updatedAt?: string | undefined;
+  mobile?: string | null;
+  address?: string | null;
+  speciality?: string | null;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  ifsc?: string | null;
+  allowedWastagePct?: number | null;
+  wastageType?: 'PERCENT' | 'FIXED_MG' | null;
+  wastageFixedMg?: number | null;
+  isArchived?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface CreateKarigarInput {
   firmId: string;
   name: string;
-  mobile?: string | null | undefined;
-  address?: string | null | undefined;
-  speciality?: string | null | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
-  allowedWastagePct?: number | null | undefined;
-  wastageType?: string | null | undefined;
-  wastageFixedMg?: number | null | undefined;
+  mobile?: string | null;
+  address?: string | null;
+  speciality?: string | null;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  ifsc?: string | null;
 }
 
-export interface UpdateKarigarInput {
-  name?: string | undefined;
-  mobile?: string | null | undefined;
-  address?: string | null | undefined;
-  speciality?: string | null | undefined;
-  bankName?: string | null | undefined;
-  bankAccount?: string | null | undefined;
-  ifsc?: string | null | undefined;
-  allowedWastagePct?: number | null | undefined;
-  wastageType?: string | null | undefined;
-  wastageFixedMg?: number | null | undefined;
-}
+export type UpdateKarigarInput = Partial<
+  Pick<Karigar, 'name' | 'mobile' | 'address' | 'speciality' | 'bankName' | 'bankAccount' | 'ifsc'>
+>;
 
 export interface KarigarLedgerEntry {
   id: string;
@@ -457,97 +449,72 @@ export interface KarigarLedgerEntry {
   type: KarigarLedgerType;
   weightMg: number;
   purityPct: number;
+  metal: MetalType | null;
   amountPaise: number;
-  ratePaisePerGram: number; // v4.7
-  isManualRate: number; // v4.7
+  moneyMode: PaymentMode | null;
+  bankAccountId: string | null;
+  paymentDate: string | null;
+  ratePaisePerGram: number;
+  isManualRate: number;
   linkedEntityId: string | null;
-  linkedJobWorkId: string | null; // v5.14 FIX-LINKEDJOBWORK-COL-1
+  linkedJobWorkId: string | null;
   notes: string | null;
-  createdAt: string; // ISO-8601
+  createdAt: string;
 }
 
 export interface NewKarigarLedgerEntry {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
-  fyId?: string | null | undefined;
+  fyId?: string | null;
   karigarId: string;
   type: KarigarLedgerType;
-  weightMg?: number | undefined;
-  purityPct?: number | undefined;
-  amountPaise?: number | undefined;
-  ratePaisePerGram?: number | undefined;
-  isManualRate?: number | undefined;
-  linkedEntityId?: string | null | undefined;
-  linkedJobWorkId?: string | null | undefined;
-  notes?: string | null | undefined;
-  createdAt?: string | undefined;
+  weightMg?: number;
+  purityPct?: number;
+  metal?: MetalType | null;
+  amountPaise?: number;
+  moneyMode?: PaymentMode | null;
+  bankAccountId?: string | null;
+  paymentDate?: string | null;
+  ratePaisePerGram?: number;
+  isManualRate?: number;
+  linkedEntityId?: string | null;
+  linkedJobWorkId?: string | null;
+  notes?: string | null;
+  createdAt?: string;
 }
 
 export interface KarigarBalanceSummary {
-  metalBalanceMg: number; // fine mg outstanding (positive = karigar owes firm metal)
-  moneyBalancePaise: number; // paise outstanding (positive = firm owes karigar labour/cash)
+  fineOutstandingMg: {
+    GOLD: number; // negative = shop owes karigar (Karigar credit)
+    SILVER: number; // negative = shop owes karigar (Karigar credit)
+  };
+  moneyOutstandingPaise: number; // positive = shop owes karigar; negative = karigar owes shop
 }
 
+// Step 3B — settleKarigarMetalAsMoney (FIX-KARIGAR-SETTLEDATE-1: settlementDate replaces fyId)
 export interface SettleKarigarMetalInput {
-  firmId: string;
-  fyId?: string | null | undefined;
   karigarId: string;
-  fineWeightMg?: number | undefined; // Step 3B canonical: fine milligrams being settled (> 0)
-  settleWeightMg?: number | undefined; // alias for fineWeightMg
-  ratePaisePerGram: number; // bhav rate per gram in paise (> 0)
-  linkedMetalEntryId?: string | undefined; // Step 3B canonical: ID of METAL_OUT karigar_ledger row
-  linkedEntityId?: string | undefined; // alias for linkedMetalEntryId
-  linkedJobWorkId?: string | null | undefined;
-  notes?: string | null | undefined;
+  firmId: string;
+  settlementDate: string; // ISO 8601
+  fineWeightMg: number;
+  ratePaisePerGram: number;
+  linkedMetalEntryId: string;
+  notes?: string | null;
 }
 
-export interface RecordJobWorkIssueInput {
-  firmId: string;
-  fyId?: string | null | undefined;
-  karigarId: string;
-  weightMg: number; // gross weight in mg
-  purityPct: number; // metal purity e.g. 91.6
-  linkedJobWorkId?: string | null | undefined;
-  notes?: string | null | undefined;
-}
-
-export interface RecordJobWorkReceiptInput {
-  firmId: string;
-  fyId?: string | null | undefined;
-  karigarId: string;
-  weightMg: number; // gross weight of ornaments received in mg
-  purityPct: number; // ornament purity e.g. 91.6
-  labourAmountPaise?: number | undefined; // labour payable in paise
-  linkedJobWorkId?: string | null | undefined;
-  notes?: string | null | undefined;
-}
-
-export interface RecordLabourPaymentInput {
-  firmId: string;
-  fyId?: string | null | undefined;
-  karigarId: string;
-  amountPaise: number; // payment in paise
-  paymentDate?: string | undefined;
-  paymentMode?: string | undefined;
-  linkedJobWorkId?: string | null | undefined;
-  notes?: string | null | undefined;
-}
-
-// =============================================================================
-// Karigar Mixed Payment (STEP 3C — v5.13 / v5.14 / v5.18 / v5.20)
-// Pure Metal, Pure Money, or Mixed. Atomic dual-row write if mixed.
-// =============================================================================
-
+// Step 3C — recordKarigarMixedPayment (FIX-P3-CASHREG-1: moneyMode + bankAccountId)
 export interface RecordKarigarMixedPaymentInput {
   karigarId: string;
   firmId: string;
-  paymentDate: string; // ISO 8601 text
-  fineWeightMg: number; // integer >= 0
-  ratePaisePerGram?: number | undefined; // integer >= 0 (required when fineWeightMg > 0)
-  moneyAmountPaise: number; // integer >= 0
-  linkedMetalEntryId?: string | undefined; // ID of METAL_OUT karigar_ledger row (required when fineWeightMg > 0)
-  linkedJobWorkId?: string | null | undefined; // ID of job work order row being settled
-  notes?: string | null | undefined;
+  paymentDate: string; // ISO 8601
+  fineWeightMg: number;
+  ratePaisePerGram?: number;
+  moneyAmountPaise: number;
+  moneyMode?: PaymentMode | null;
+  bankAccountId?: string | null;
+  linkedMetalEntryId?: string;
+  linkedJobWorkId?: string | null;
+  notes?: string | null;
 }
 
 export interface RecordKarigarMixedPaymentResult {
@@ -556,13 +523,38 @@ export interface RecordKarigarMixedPaymentResult {
   fyId: string;
 }
 
+// Step 3D — payKarigarMetal & reverseKarigarMetalPayment (FIX-P3-KPAY-1 / FIX-P3-KPAYREV-1)
+export interface PayKarigarMetalInput {
+  karigarId: string;
+  firmId: string;
+  metal: MetalType;
+  paymentDate: string; // ISO 8601
+  fineWeightMg: number; // integer >= 0
+  cashFineMg: number; // integer >= 0
+  ratePaisePerGram?: number;
+  moneyMode?: PaymentMode | null;
+  bankAccountId?: string | null;
+  notes?: string | null;
+}
+
+export interface PayKarigarMetalResult {
+  paymentId: string;
+  entries: KarigarLedgerEntry[];
+  fineStockMovementId: string | null;
+}
+
+export interface ReverseKarigarMetalPaymentInput {
+  paymentId: string;
+  firmId: string;
+  reversalDate: string; // ISO 8601
+  reason: string;
+}
+
 // =============================================================================
-// Invoice Number Generation Types (STEP 4 — v4.8 / v4.9 / v5.4 / v5.23)
-// Document sequences: SALE | PURCHASE | CN | DN | EST.
-// Resets per FY. Never goes backward.
+// Invoice Number Generation & Print Settings (Step 4)
 // =============================================================================
 
-export type DocType = 'SALE' | 'PURCHASE' | 'CN' | 'DN' | 'EST';
+export type DocType = 'SALE' | 'PURCHASE' | 'REC' | 'CN' | 'DN' | 'EST' | 'BKG' | 'RFV';
 
 export interface InvoiceNumberConfig {
   id: string;
@@ -572,39 +564,33 @@ export interface InvoiceNumberConfig {
   prefix: string;
   lastSequence: number;
   allowManualOverride: number; // 0 | 1
-  createdAt: string; // ISO 8601 (v5.4 GAP 7 FIX)
-  updatedAt: string; // ISO 8601 (v5.4 GAP 7 FIX)
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewInvoiceNumberConfig {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
   fyId: string;
   docType: DocType;
   prefix: string;
-  lastSequence?: number | undefined;
-  allowManualOverride?: number | undefined;
-  createdAt?: string | undefined;
-  updatedAt?: string | undefined;
+  lastSequence?: number;
+  allowManualOverride?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
-
-// =============================================================================
-// Invoice Print Settings Types (STEP 4 — FIX-INVOICE-PRINT-1 v5.19)
-// Supports A4 / A5 in Portrait / Landscape.
-// Terms and Conditions toggle + text.
-// =============================================================================
 
 export type PaperSize = 'A4' | 'A5';
 export type PageOrientation = 'PORTRAIT' | 'LANDSCAPE';
 
 export interface InvoicePrintSettings {
-  id: string; // '{firmId}_print_settings'
+  id: string;
   firmId: string;
   paperSize: PaperSize;
   orientation: PageOrientation;
   showTermsAndConditions: boolean;
   termsAndConditionsText: string;
-  updatedAt: string; // ISO 8601
+  updatedAt: string;
 }
 
 export interface NewInvoicePrintSettings {
@@ -612,7 +598,7 @@ export interface NewInvoicePrintSettings {
   firmId: string;
   paperSize: PaperSize;
   orientation: PageOrientation;
-  showTermsAndConditions: number; // 0 | 1 in DB
+  showTermsAndConditions: number; // 0 | 1
   termsAndConditionsText: string;
   updatedAt: string;
 }
@@ -621,39 +607,65 @@ export interface InvoicePrintSettingsInput {
   paperSize: PaperSize;
   orientation: PageOrientation;
   showTermsAndConditions: boolean;
-  termsAndConditionsText?: string | undefined;
+  termsAndConditionsText?: string;
 }
 
 export interface GenerateInvoicePDFOptions {
-  isReprint?: boolean | undefined;
-  templateId?: string | undefined;
+  isReprint?: boolean;
+  templateId?: string;
 }
 
 // =============================================================================
-// Sale Invoice Domain Model Types (STEP 6 — v4.0 / v4.3 / v5.21 / v5.35)
-// State machine: DRAFT -> POSTED -> VOID
-// All amounts strictly in integer paise.
-// Dual line types: SERIALIZED_ITEM | LOOSE_LOT
+// Sale Invoice, Draft Engine & Snapshot Types (Step 6 / Step 7 / Step 9)
 // =============================================================================
 
 export type SaleInvoiceStatus = 'DRAFT' | 'POSTED' | 'VOID';
-export type MakingChargesMode = 'FLAT' | 'PER_GRAM';
 export type InvoiceLineType = 'SERIALIZED_ITEM' | 'LOOSE_LOT';
+
+export interface OldMetalLineJson {
+  metal: MetalType;
+  description: string;
+  grossWeightMg: number;
+  purityPct: number;
+  fineWeightMg: number;
+  purityRoundingDeltaMg: number;
+  ratePaisePerGram: number;
+  valuePaise: number;
+  oldMetalLotId: string | null;
+}
+
+export interface InvoiceSnapshotJson {
+  customer: {
+    name: string;
+    mobile: string | null;
+    address: string | null;
+    gstin: string | null;
+  } | null;
+  firm: {
+    name: string;
+    address: string | null;
+    ownerName: string | null;
+    phones: string | null;
+    gstin: string | null;
+  };
+}
 
 export interface SaleInvoice {
   id: string;
   firmId: string;
   fyId: string;
-  customerId: string;
+  customerId: string | null;
   invoiceNumber: string | null;
-  invoiceDate: string; // ISO 8601
+  invoiceDate: string;
   status: SaleInvoiceStatus;
   metalRatePaisePerGram: number;
-  isManualRate: number; // 0 | 1
+  silverRatePaisePerGram: number | null;
+  isManualRate: number;
   makingChargesMode: MakingChargesMode;
   makingChargesPaise: number;
-  taxableMetalAmtPaise: number;
-  taxableMakingAmtPaise: number;
+  makingRatePerGramPaise: number;
+  taxableValuePaise: number;
+  taxGroupId: string | null;
   cgstPaise: number;
   sgstPaise: number;
   stoneAmtPaise: number;
@@ -661,25 +673,30 @@ export interface SaleInvoice {
   discountPaise: number;
   roundOffPaise: number;
   netPayablePaise: number;
+  oldMetalLinesJson: string | null;
+  snapshotJson: string | null;
+  invoiceType: InvoiceType | null;
   notes: string | null;
-  createdAt: string; // ISO 8601
-  postedAt: string | null; // ISO 8601
+  createdAt: string;
+  postedAt: string | null;
 }
 
 export interface NewSaleInvoice {
   id?: string;
   firmId: string;
   fyId: string;
-  customerId: string;
+  customerId?: string | null;
   invoiceNumber?: string | null;
   invoiceDate: string;
   status?: SaleInvoiceStatus;
   metalRatePaisePerGram: number;
+  silverRatePaisePerGram?: number | null;
   isManualRate?: number;
   makingChargesMode?: MakingChargesMode;
   makingChargesPaise?: number;
-  taxableMetalAmtPaise?: number;
-  taxableMakingAmtPaise?: number;
+  makingRatePerGramPaise?: number;
+  taxableValuePaise?: number;
+  taxGroupId?: string | null;
   cgstPaise?: number;
   sgstPaise?: number;
   stoneAmtPaise?: number;
@@ -687,6 +704,9 @@ export interface NewSaleInvoice {
   discountPaise?: number;
   roundOffPaise?: number;
   netPayablePaise?: number;
+  oldMetalLinesJson?: string | null;
+  snapshotJson?: string | null;
+  invoiceType?: InvoiceType | null;
   notes?: string | null;
   createdAt?: string;
   postedAt?: string | null;
@@ -697,7 +717,6 @@ export interface SaleInvoiceItem {
   invoiceId: string;
   stockLotId: string;
   sku: string | null;
-  huid?: string | null | undefined;
   itemName: string;
   metal: string;
   purityPct: number;
@@ -706,13 +725,18 @@ export interface SaleInvoiceItem {
   netWeightMg: number | null;
   fineWeightMg: number | null;
   hsnCode: string | null;
+  huid: string | null;
   stoneAmountPaise: number;
   metalValuePaise: number;
   makingChargesPaise: number;
+  lineDiscountPaise: number;
   lineGstPaise: number;
   lineTotalPaise: number;
-  metalTaxGroupId: string | null;
-  makingTaxGroupId: string | null;
+  taxGroupId: string | null;
+  metalRatePaisePerGram: number | null;
+  bookingId: string | null;
+  bookedFineMg: number;
+  bookedMetalValuePaise: number;
   lineType: InvoiceLineType;
   qtySold: number | null;
   weightSoldMg: number | null;
@@ -731,13 +755,18 @@ export interface NewSaleInvoiceItem {
   netWeightMg?: number | null;
   fineWeightMg?: number | null;
   hsnCode?: string | null;
+  huid?: string | null;
   stoneAmountPaise?: number;
   metalValuePaise?: number;
   makingChargesPaise?: number;
+  lineDiscountPaise?: number;
   lineGstPaise?: number;
   lineTotalPaise?: number;
-  metalTaxGroupId?: string | null;
-  makingTaxGroupId?: string | null;
+  taxGroupId?: string | null;
+  metalRatePaisePerGram?: number | null;
+  bookingId?: string | null;
+  bookedFineMg?: number;
+  bookedMetalValuePaise?: number;
   lineType?: InvoiceLineType;
   qtySold?: number | null;
   weightSoldMg?: number | null;
@@ -747,8 +776,200 @@ export interface SaleInvoiceWithItems extends SaleInvoice {
   items: SaleInvoiceItem[];
 }
 
+export interface CreateDraftInvoiceInput {
+  firmId: string;
+  customerId?: string | null;
+  invoiceDate: string;
+  metalRatePaisePerGram: number;
+  silverRatePaisePerGram?: number | null;
+  isManualRate?: number;
+  makingChargesMode?: MakingChargesMode;
+  makingChargesPaise?: number;
+  makingRatePerGramPaise?: number;
+  discountPaise?: number;
+  taxGroupId?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateDraftHeaderInput {
+  customerId?: string | null;
+  invoiceDate?: string;
+  metalRatePaisePerGram?: number;
+  silverRatePaisePerGram?: number | null;
+  isManualRate?: number;
+  makingChargesMode?: MakingChargesMode;
+  makingChargesPaise?: number;
+  makingRatePerGramPaise?: number;
+  discountPaise?: number;
+  taxGroupId?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateDraftLineInput {
+  stoneAmountPaise: number;
+}
+
+export interface AddOldMetalLineInput {
+  metal: MetalType;
+  description: string;
+  grossWeightMg: number; // integer mg > 0 (FIX-P3-MGINPUT-1)
+  purityPct: number; // 0 < purityPct <= 100
+  ratePaisePerGram: number; // integer paise > 0
+}
+
+export type ExcessSettlementChoice = 'PAY_NOW' | 'PAY_LATER';
+
+export interface ExcessSettlementInput {
+  choice: ExcessSettlementChoice;
+  mode?: PaymentMode | null;
+  bankAccountId?: string | null;
+  notes?: string | null;
+}
+
+export interface PostInvoiceInput {
+  invoiceId: string;
+  firmId: string;
+  excessSettlement?: ExcessSettlementInput;
+}
+
 // =============================================================================
-// Ledger & Post Invoice Domain Types (STEP 9 / STEP 10)
+// Estimate Engine Types (Step 7B — FIX-ESTIMATE-COLUMNS-1 / FIX-P3-ESTIMATE-SVC-1)
+// =============================================================================
+
+export type EstimateStatus = 'DRAFT' | 'SAVED' | 'CONVERTED' | 'EXPIRED';
+
+export interface EstimateInvoice {
+  id: string;
+  firmId: string;
+  fyId: string;
+  customerId: string | null;
+  estimateNumber: string | null;
+  estimateDate: string;
+  status: EstimateStatus;
+  metalRatePaisePerGram: number;
+  silverRatePaisePerGram: number | null;
+  isManualRate: number;
+  makingChargesMode: MakingChargesMode;
+  makingChargesPaise: number;
+  makingRatePerGramPaise: number;
+  discountPaise: number;
+  taxGroupId: string | null;
+  netPayablePaise: number;
+  notes: string | null;
+  convertedInvoiceId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NewEstimateInvoice {
+  id?: string;
+  firmId: string;
+  fyId: string;
+  customerId?: string | null;
+  estimateNumber?: string | null;
+  estimateDate: string;
+  status?: EstimateStatus;
+  metalRatePaisePerGram: number;
+  silverRatePaisePerGram?: number | null;
+  isManualRate?: number;
+  makingChargesMode?: MakingChargesMode;
+  makingChargesPaise?: number;
+  makingRatePerGramPaise?: number;
+  discountPaise?: number;
+  taxGroupId?: string | null;
+  netPayablePaise?: number;
+  notes?: string | null;
+  convertedInvoiceId?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface EstimateItem {
+  id: string;
+  estimateId: string;
+  stockLotId: string;
+  sku: string | null;
+  itemName: string;
+  metal: string;
+  purityPct: number;
+  grossWeightMg: number | null;
+  netWeightMg: number | null;
+  fineWeightMg: number | null;
+  hsnCode: string | null;
+  stoneAmountPaise: number;
+  lineType: InvoiceLineType;
+  qtySold: number | null;
+  weightSoldMg: number | null;
+  metalValuePaise: number;
+  makingChargesPaise: number;
+  lineTotalPaise: number;
+}
+
+export interface NewEstimateItem {
+  id?: string;
+  estimateId: string;
+  stockLotId: string;
+  sku?: string | null;
+  itemName: string;
+  metal: string;
+  purityPct: number;
+  grossWeightMg?: number | null;
+  netWeightMg?: number | null;
+  fineWeightMg?: number | null;
+  hsnCode?: string | null;
+  stoneAmountPaise?: number;
+  lineType?: InvoiceLineType;
+  qtySold?: number | null;
+  weightSoldMg?: number | null;
+  metalValuePaise?: number;
+  makingChargesPaise?: number;
+  lineTotalPaise?: number;
+}
+
+export interface EstimateWithItems extends EstimateInvoice {
+  items: EstimateItem[];
+}
+
+export interface CreateEstimateInput {
+  firmId: string;
+  estimateDate: string;
+  customerId?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateEstimateHeaderInput {
+  customerId?: string | null;
+  metalRatePaisePerGram?: number;
+  silverRatePaisePerGram?: number | null;
+  isManualRate?: number;
+  makingChargesMode?: MakingChargesMode;
+  makingChargesPaise?: number;
+  makingRatePerGramPaise?: number;
+  discountPaise?: number;
+  taxGroupId?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateEstimateLineInput {
+  stoneAmountPaise: number;
+}
+
+export interface ConvertEstimateInput {
+  estimateId: string;
+  firmId: string;
+  entryDate: string;
+  metalRatePaisePerGram?: number;
+  silverRatePaisePerGram?: number;
+  isManualRate?: boolean;
+}
+
+export interface ConvertEstimateResult {
+  draftInvoice: SaleInvoice;
+  estimateNumber: string;
+}
+
+// =============================================================================
+// Ledger Types (Step 10 — Append-Only Financial Truth)
 // =============================================================================
 
 export type LedgerEntryType = 'DEBIT' | 'CREDIT';
@@ -758,47 +979,34 @@ export type LedgerLinkedEntityType =
   | 'PAYMENT'
   | 'CREDIT_NOTE'
   | 'DEBIT_NOTE'
-  | 'SUPPLIER_METAL_PAYMENT'
-  | 'OLD_METAL';
+  | 'SUPPLIER_METAL_PAYMENT';
 
 export interface LedgerEntry {
   id: string;
   firmId: string;
-  fyId?: string | null;
+  fyId: string;
   partyId: string;
   partyType: LedgerPartyType;
   type: LedgerEntryType;
   amountPaise: number;
-  linkedEntityType?: LedgerLinkedEntityType | string | null;
-  linkedEntityId?: string | null;
-  description?: string | null;
+  linkedEntityType: LedgerLinkedEntityType;
+  linkedEntityId: string;
+  description: string | null;
   createdAt: string;
-  // Backward compatibility fields
-  debitPaise?: number;
-  creditPaise?: number;
-  referenceType?: string | null;
-  referenceId?: string | null;
-  notes?: string | null;
 }
 
 export interface NewLedgerEntry {
   id?: string;
   firmId: string;
-  fyId?: string | null;
+  fyId: string;
   partyId: string;
   partyType: LedgerPartyType;
-  type?: LedgerEntryType;
-  amountPaise?: number;
-  linkedEntityType?: LedgerLinkedEntityType | string | null;
-  linkedEntityId?: string | null;
+  type: LedgerEntryType;
+  amountPaise: number;
+  linkedEntityType: LedgerLinkedEntityType;
+  linkedEntityId: string;
   description?: string | null;
   createdAt?: string;
-  // Backward compatibility fields
-  debitPaise?: number;
-  creditPaise?: number;
-  referenceType?: string | null;
-  referenceId?: string | null;
-  notes?: string | null;
 }
 
 export interface LedgerStatementLine extends LedgerEntry {
@@ -816,163 +1024,8 @@ export interface LedgerStatement {
   entries: LedgerStatementLine[];
 }
 
-export interface CreateOldMetalInSaleInput {
-  firmId?: string | undefined;
-  fyId?: string | null | undefined;
-  grossWeightMg: number;
-  purityPct: number;
-  valuePaise?: number | undefined;
-  metal: 'GOLD' | 'SILVER' | string;
-  metalSource?: 'CUSTOMER' | undefined;
-  customerId?: string | null | undefined;
-  saleInvoiceId?: string | null | undefined;
-  receivedDate?: string | null | undefined;
-  notes?: string | null | undefined;
-}
-
-// STEP 12 / FIX-OLD-GOLD-UI-1 (v5.15): Settlement Choice for Negative Net Payable
-export type ExcessSettlementChoice = 'PAY_NOW' | 'PAY_LATER';
-
-export interface ExcessSettlementInput {
-  choice: ExcessSettlementChoice;
-  mode?: PaymentMode | null | undefined;
-  bankAccountId?: string | null | undefined;
-  notes?: string | null | undefined;
-}
-
-export interface PostInvoiceInput {
-  invoiceId?: string | undefined;
-  draftInvoiceId?: string | undefined;
-  firmId: string;
-  oldMetal?: CreateOldMetalInSaleInput | undefined;
-  excessSettlement?: ExcessSettlementInput | undefined;
-}
-
-// FIX-V522-13: MoneyTransaction is a TypeScript type alias for the payments table row
-export type MoneyTransaction = Payment;
-
 // =============================================================================
-// Estimate Engine Domain Types (STEP 7B — v4.2 / v5.5 / v5.10 / v5.21 / v5.23)
-// Status lifecycle: DRAFT -> SAVED -> CONVERTED -> EXPIRED
-// Zero financial impact: no stock movement, no ledger entries.
-// =============================================================================
-
-export type EstimateStatus = 'DRAFT' | 'SAVED' | 'CONVERTED' | 'EXPIRED';
-
-export interface EstimateInvoice {
-  id: string; // UUID
-  firmId: string;
-  fyId: string;
-  customerId: string | null; // nullable for walk-in / guest estimates
-  estimateNumber: string | null; // NULL until saved — format: EST/{fyLabel}/{seq}
-  estimateDate: string; // ISO 8601
-  status: EstimateStatus;
-  metalRatePaisePerGram: number;
-  isManualRate: number; // 0 | 1
-  makingChargesMode: MakingChargesMode;
-  makingChargesPaise: number;
-  netPayablePaise: number; // estimated only — NOT binding
-  notes: string | null;
-  convertedInvoiceId: string | null; // FK -> sale_invoices.id (nullable)
-  createdAt: string; // ISO 8601
-  updatedAt: string; // ISO 8601
-}
-
-export interface NewEstimateInvoice {
-  id?: string;
-  firmId: string;
-  fyId: string;
-  customerId?: string | null;
-  estimateNumber?: string | null;
-  estimateDate: string;
-  status?: EstimateStatus;
-  metalRatePaisePerGram: number;
-  isManualRate?: number;
-  makingChargesMode?: MakingChargesMode;
-  makingChargesPaise?: number;
-  netPayablePaise?: number;
-  notes?: string | null;
-  convertedInvoiceId?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface EstimateItem {
-  id: string; // UUID
-  estimateId: string;
-  stockLotId: string; // reference only — NOT reserved
-  sku: string | null;
-  itemName: string;
-  metal: string;
-  purityPct: number;
-  grossWeightMg: number | null;
-  stoneWeightMg: number | null;
-  netWeightMg: number | null;
-  fineWeightMg: number | null;
-  hsnCode: string | null;
-  metalValuePaise: number;
-  makingChargesPaise: number;
-  lineTotalPaise: number;
-}
-
-export interface NewEstimateItem {
-  id?: string;
-  estimateId: string;
-  stockLotId: string;
-  sku?: string | null;
-  itemName: string;
-  metal: string;
-  purityPct: number;
-  grossWeightMg?: number | null;
-  stoneWeightMg?: number | null;
-  netWeightMg?: number | null;
-  fineWeightMg?: number | null;
-  hsnCode?: string | null;
-  metalValuePaise?: number;
-  makingChargesPaise?: number;
-  lineTotalPaise?: number;
-}
-
-export interface EstimateWithItems extends EstimateInvoice {
-  items: EstimateItem[];
-}
-
-export interface CreateEstimateInput {
-  firmId: string;
-  fyId?: string;
-  customerId?: string | null;
-  estimateDate?: string;
-  metalRatePaisePerGram?: number;
-  isManualRate?: number;
-  makingChargesMode?: MakingChargesMode;
-  makingChargesPaise?: number;
-  notes?: string | null;
-}
-
-export interface AddEstimateItemInput {
-  estimateId: string;
-  stockLotId: string;
-  makingChargesMode?: MakingChargesMode;
-  makingRatePaise?: number;
-  customMakingPaise?: number;
-  makingChargesPaise?: number;
-}
-
-export interface ConvertEstimateInput {
-  estimateId: string;
-  firmId: string;
-  entryDate: string;
-  metalRatePaisePerGram?: number;
-  isManualRate?: boolean | number;
-}
-
-export interface ConvertEstimateResult {
-  draftInvoice: SaleInvoice;
-  estimateNumber: string;
-}
-
-// =============================================================================
-// Step 11 — Payment Engine Types
+// Payment Engine Types (Step 11 / 11A–11D / 12A–12B)
 // =============================================================================
 
 export type PaymentMode = 'CASH' | 'BANK' | 'UPI';
@@ -983,7 +1036,7 @@ export type PaymentStatus = 'PAID' | 'PENDING';
 export interface Payment {
   id: string;
   firmId: string;
-  fyId: string | null;
+  fyId: string;
   partyId: string;
   partyType: PaymentPartyType;
   type: PaymentType;
@@ -993,14 +1046,23 @@ export interface Payment {
   status: PaymentStatus;
   reason: string | null;
   linkedInvoiceId: string | null;
+  linkedPaymentId: string | null;
+  reversesPaymentId: string | null;
+  linkedRefineryBatchId: string | null;
+  receiptNumber: string | null;
+  linkedBookingId: string | null;
+  reference: string | null;
+  paymentDate: string | null;
+  refundVoucherNumber: string | null;
+  refundOfPaymentId: string | null;
   notes: string | null;
-  createdAt: string; // ISO 8601
+  createdAt: string;
 }
 
 export interface NewPayment {
   id?: string;
   firmId: string;
-  fyId?: string | null;
+  fyId: string;
   partyId: string;
   partyType: PaymentPartyType;
   type: PaymentType;
@@ -1010,9 +1072,20 @@ export interface NewPayment {
   status?: PaymentStatus;
   reason?: string | null;
   linkedInvoiceId?: string | null;
+  linkedPaymentId?: string | null;
+  reversesPaymentId?: string | null;
+  linkedRefineryBatchId?: string | null;
+  receiptNumber?: string | null;
+  linkedBookingId?: string | null;
+  reference?: string | null;
+  paymentDate?: string | null;
+  refundVoucherNumber?: string | null;
+  refundOfPaymentId?: string | null;
   notes?: string | null;
   createdAt?: string;
 }
+
+export type MoneyTransaction = Payment;
 
 export interface RecordPaymentInput {
   firmId: string;
@@ -1020,9 +1093,11 @@ export interface RecordPaymentInput {
   partyType: PaymentPartyType;
   amountPaise: number;
   mode: PaymentMode;
-  bankAccountId?: string | null | undefined;
+  bankAccountId?: string | null;
   paymentDate: string;
   linkedInvoiceId?: string | null;
+  linkedBookingId?: string | null;
+  reference?: string | null;
   notes?: string | null;
   reason?: string | null;
   type?: PaymentType;
@@ -1031,6 +1106,44 @@ export interface RecordPaymentInput {
 export interface RecordPaymentResult {
   payment: Payment;
   ledgerEntry: LedgerEntry;
+}
+
+// Step 11B — settleMoneyOut (FIX-MONEYOUT-SETTLE-1)
+export interface SettleMoneyOutInput {
+  pendingPaymentId: string;
+  firmId: string;
+  amountPaise: number;
+  mode: PaymentMode;
+  bankAccountId?: string | null;
+  settlementDate: string;
+  notes?: string | null;
+}
+
+// Step 11D — recordRefineryCashReceiptTx (FIX-P3-REFCASH-1, NO ledger row)
+export interface RecordRefineryCashReceiptInput {
+  firmId: string;
+  fyId: string;
+  supplierId: string;
+  refineryBatchId: string;
+  amountPaise: number;
+  mode: PaymentMode;
+  bankAccountId?: string | null;
+  paymentDate: string;
+  reference?: string | null;
+  notes?: string | null;
+}
+
+// Step 12A / 12B — URD Purchase Payment & Reversal (NO ledger row)
+export interface RecordURDPaymentInput {
+  urdPurchaseId: string;
+  firmId: string;
+}
+
+export interface ReverseURDPurchaseInput {
+  urdPurchaseId: string;
+  firmId: string;
+  reason: string;
+  reversalDate: string;
 }
 
 export interface InvoicePaymentSummary {
@@ -1053,7 +1166,7 @@ export interface OutstandingInvoice {
 }
 
 // =============================================================================
-// Step 11A — Supplier Metal Payment Types
+// Supplier Metal Payment Types (Step 11A / 11C)
 // =============================================================================
 
 export interface SupplierMetalPayment {
@@ -1072,8 +1185,15 @@ export interface SupplierMetalPayment {
   bankAccountId: string | null;
   totalValuePaise: number;
   linkedPurchaseInvoiceId: string | null;
+  sourceLotId: string | null;
+  fromFineStock: number; // 0 | 1
+  fineStockMovementId: string | null;
+  metal: MetalType | null;
+  linkedBookingId: string | null;
+  reference: string | null;
+  reversesPaymentId: string | null;
   notes: string | null;
-  createdAt: string; // ISO 8601
+  createdAt: string;
 }
 
 export interface NewSupplierMetalPayment {
@@ -1092,6 +1212,13 @@ export interface NewSupplierMetalPayment {
   bankAccountId?: string | null;
   totalValuePaise: number;
   linkedPurchaseInvoiceId?: string | null;
+  sourceLotId?: string | null;
+  fromFineStock?: number;
+  fineStockMovementId?: string | null;
+  metal?: MetalType | null;
+  linkedBookingId?: string | null;
+  reference?: string | null;
+  reversesPaymentId?: string | null;
   notes?: string | null;
   createdAt?: string;
 }
@@ -1104,10 +1231,15 @@ export interface RecordSupplierPaymentInput {
   metalPurityPct?: number;
   metalRatePaisePerGram?: number;
   moneyAmountPaise?: number;
-  moneyMode?: PaymentMode | null | undefined;
-  bankAccountId?: string | null | undefined;
-  linkedPurchaseInvoiceId?: string | null | undefined;
-  notes?: string | null | undefined;
+  moneyMode?: PaymentMode | null;
+  bankAccountId?: string | null;
+  linkedPurchaseInvoiceId?: string | null;
+  sourceLotId?: string | null;
+  fromFineStock?: boolean;
+  metal?: MetalType | null;
+  linkedBookingId?: string | null;
+  reference?: string | null;
+  notes?: string | null;
 }
 
 export interface RecordSupplierPaymentResult {
@@ -1115,8 +1247,174 @@ export interface RecordSupplierPaymentResult {
   ledgerEntry: LedgerEntry;
 }
 
+export type SupplierPaymentKind = 'PAYMENT' | 'SUPPLIER_METAL_PAYMENT';
+
+export interface ReverseSupplierPaymentInput {
+  kind: SupplierPaymentKind;
+  paymentId: string;
+  firmId: string;
+  reversalDate: string;
+  reason: string;
+}
+
+export interface CorrectSupplierPaymentInput {
+  kind: SupplierPaymentKind;
+  originalPaymentId: string;
+  firmId: string;
+  reversalDate: string;
+  reason: string;
+  replacement:
+    | { kind: 'PAYMENT'; input: RecordPaymentInput }
+    | { kind: 'SUPPLIER_METAL_PAYMENT'; input: RecordSupplierPaymentInput };
+}
+
 // =============================================================================
-// Step 13 — Credit Note Types (v5.1 / v5.4 GAP 6 / v4.8 / v5.20)
+// Metal Rate Booking Types (Step 11E — FEAT-RATEBOOK-1 v5.70 / FIX-P3-RATEBASIS-1 v5.71)
+// =============================================================================
+
+export type BookingPartyType = 'CUSTOMER' | 'SUPPLIER';
+export type BookingRateBasis = 'CASH' | 'PLUS_GST';
+export type BookingEventType = 'FULFILLED' | 'CANCELLED';
+export type BookingStatus = 'OPEN' | 'PART' | 'CLOSED';
+
+export interface MetalBooking {
+  id: string;
+  firmId: string;
+  fyId: string;
+  bookingNumber: string;
+  partyType: BookingPartyType;
+  partyId: string;
+  metal: MetalType;
+  fineWeightMg: number;
+  rateBasis: BookingRateBasis;
+  ratePaisePerGram: number;
+  taxGroupId: string | null;
+  bookingDate: string;
+  dueDate: string | null;
+  linkedBookingId: string | null;
+  notes: string | null;
+  createdAt: string;
+}
+
+export interface NewMetalBooking {
+  id?: string;
+  firmId: string;
+  fyId: string;
+  bookingNumber: string;
+  partyType: BookingPartyType;
+  partyId: string;
+  metal: MetalType;
+  fineWeightMg: number;
+  rateBasis: BookingRateBasis;
+  ratePaisePerGram: number;
+  taxGroupId?: string | null;
+  bookingDate: string;
+  dueDate?: string | null;
+  linkedBookingId?: string | null;
+  notes?: string | null;
+  createdAt?: string;
+}
+
+export interface MetalBookingEvent {
+  id: string;
+  firmId: string;
+  bookingId: string;
+  type: BookingEventType;
+  fineWeightMg: number;
+  saleInvoiceId: string | null;
+  saleInvoiceItemId: string | null;
+  purchaseInvoiceId: string | null;
+  eventDate: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface NewMetalBookingEvent {
+  id?: string;
+  firmId: string;
+  bookingId: string;
+  type: BookingEventType;
+  fineWeightMg: number;
+  saleInvoiceId?: string | null;
+  saleInvoiceItemId?: string | null;
+  purchaseInvoiceId?: string | null;
+  eventDate: string;
+  reason?: string | null;
+  createdAt?: string;
+}
+
+export interface MetalBookingWithDerived extends MetalBooking {
+  fulfilledMg: number;
+  cancelledMg: number;
+  openMg: number;
+  status: BookingStatus;
+  paidPaise: number;
+  bookingTotalPaise: number;
+  balancePaise: number;
+}
+
+export interface CreateBookingInput {
+  firmId: string;
+  partyType: BookingPartyType;
+  partyId: string;
+  metal: MetalType;
+  fineWeightMg: number;
+  rateBasis: BookingRateBasis;
+  ratePaisePerGram: number;
+  taxGroupId?: string | null;
+  bookingDate: string;
+  dueDate?: string | null;
+  linkedBookingId?: string | null;
+  notes?: string | null;
+}
+
+export interface CancelBookingInput {
+  bookingId: string;
+  firmId: string;
+  fineWeightMg: number;
+  reason: string;
+  date: string;
+}
+
+export interface RecordBookingRefundInput {
+  bookingId: string;
+  firmId: string;
+  amountPaise: number;
+  mode: PaymentMode;
+  bankAccountId?: string | null;
+  date: string;
+  receiptPaymentId?: string | null; // required for CUSTOMER refunds
+  reason: string;
+}
+
+export interface ReverseCustomerReceiptInput {
+  paymentId: string;
+  firmId: string;
+  reason: string;
+  date: string;
+}
+
+export interface ApplyBookingToDraftLineInput {
+  invoiceId: string;
+  lineId: string;
+  bookingId: string;
+  fineMg: number;
+  firmId: string;
+}
+
+export interface BookingMetalPosition {
+  openCustomerMg: number;
+  openSupplierMg: number;
+  uncoveredMg: number; // openCustomerMg - openSupplierMg
+}
+
+export interface BookingPositionSummary {
+  GOLD: BookingMetalPosition;
+  SILVER: BookingMetalPosition;
+}
+
+// =============================================================================
+// Credit Note Types (Step 13 — FIX-PARTIALCN-STATUS-1 / FIX-P3-NOTEGST-1 / FIX-P3-CNRETURN-1)
 // =============================================================================
 
 export interface CreditNote {
@@ -1125,18 +1423,21 @@ export interface CreditNote {
   fyId: string;
   originalInvoiceId: string;
   cnNumber: string;
-  cnDate: string; // ISO 8601
+  cnDate: string;
   reason: string;
-  returnedItemIds: string; // JSON string of sale_invoice_item IDs
+  returnedItemIds: string; // JSON array of sale_invoice_items.id
   creditAmountPaise: number;
+  taxableValuePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
   isPartial: number; // 0 | 1
   remainingOldMetalCreditPaise: number;
   status: 'POSTED';
-  createdAt: string; // ISO 8601
+  createdAt: string;
 }
 
 export interface NewCreditNote {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
   fyId: string;
   originalInvoiceId: string;
@@ -1145,68 +1446,75 @@ export interface NewCreditNote {
   reason: string;
   returnedItemIds: string;
   creditAmountPaise: number;
-  isPartial?: number | undefined;
-  remainingOldMetalCreditPaise?: number | undefined;
-  status?: 'POSTED' | undefined;
-  createdAt?: string | undefined;
+  taxableValuePaise?: number;
+  cgstPaise?: number;
+  sgstPaise?: number;
+  isPartial?: number;
+  remainingOldMetalCreditPaise?: number;
+  status?: 'POSTED';
+  createdAt?: string;
 }
 
 export interface CreateCreditNoteInput {
   firmId: string;
   originalInvoiceId: string;
-  returnedItemIds: string[]; // sale_invoice_item IDs
+  returnedItemIds: string[];
   reason: string;
-  cnDate?: string | undefined;
+  cnDate: string; // required (FIX-CN-FYID-1)
+  holdForInspection?: boolean; // default false (FIX-P3-CNRETURN-1)
 }
 
-export interface RestoreItemFromSaleInput {
-  stockLotId: string;
-  creditNoteId: string;
-  firmId: string;
+export interface CreateCreditNoteResult {
+  creditNote: CreditNote;
+  unvoidedOldMetalLotIds: string[];
 }
 
 export interface ApproveReturnedItemInput {
-  stockLotId: string;
+  stockLotId: string; // items.id (serialized only)
   firmId: string;
 }
 
 // =============================================================================
-// Step 14 — Debit Note Types (v5.22 FIX-V522-11 / v5.23 FIX-V523-1)
+// Debit Note Types (Step 14 — FIX-DN-COLUMNS-1 / FIX-P3-NOTEGST-1)
 // =============================================================================
 
 export interface DebitNote {
   id: string;
   firmId: string;
   fyId: string;
-  customerId: string;
   originalInvoiceId: string;
   dnNumber: string;
-  entryDate: string; // ISO 8601 (FIX-V523-1)
+  entryDate: string;
   reason: string;
-  additionalAmountPaise: number;
+  additionalAmountPaise: number; // taxableValuePaise + cgstPaise + sgstPaise
+  taxableValuePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
   status: 'POSTED';
-  createdAt: string; // ISO 8601
+  createdAt: string;
 }
 
 export interface NewDebitNote {
-  id?: string | undefined;
+  id?: string;
   firmId: string;
   fyId: string;
-  customerId: string;
   originalInvoiceId: string;
   dnNumber: string;
   entryDate: string;
   reason: string;
   additionalAmountPaise: number;
-  status?: 'POSTED' | undefined;
-  createdAt?: string | undefined;
+  taxableValuePaise?: number;
+  cgstPaise?: number;
+  sgstPaise?: number;
+  status?: 'POSTED';
+  createdAt?: string;
 }
 
 export interface CreateDebitNoteInput {
   firmId: string;
   originalInvoiceId: string;
   reason: string;
-  additionalAmountPaise: number;
+  additionalTaxablePaise: number; // entered BEFORE GST (FIX-P3-NOTEGST-1)
   entryDate: string;
 }
 
@@ -1217,7 +1525,7 @@ export interface CreateDebitNoteResult {
 }
 
 // =============================================================================
-// Step 15 — Purchase Invoice & Line Items Types
+// Purchase Invoice Types (Step 15 / 36.5–36.7)
 // =============================================================================
 
 export type PurchaseInvoiceStatus = 'POSTED' | 'VOID';
@@ -1228,29 +1536,30 @@ export interface PurchaseInvoice {
   fyId: string;
   supplierId: string;
   supplierInvoiceNumber: string | null;
-  supplierInvoiceDate: string; // ISO 8601
+  supplierInvoiceDate: string;
   invoiceNumber: string;
   status: PurchaseInvoiceStatus;
   taxableAmountPaise: number;
   cgstPaise: number;
   sgstPaise: number;
   totalAmountPaise: number;
+  taxGroupId: string | null;
   notes: string | null;
   createdAt: string;
   postedAt: string;
 }
 
 export type NewPurchaseInvoice = Omit<PurchaseInvoice, 'id' | 'createdAt' | 'postedAt'> & {
-  id?: string | undefined;
-  createdAt?: string | undefined;
-  postedAt?: string | undefined;
+  id?: string;
+  createdAt?: string;
+  postedAt?: string;
 };
 
 export interface PurchaseInvoiceItem {
   id: string;
   invoiceId: string;
   itemDescription: string;
-  metalType: string | null; // GOLD | SILVER | OTHER
+  metalType: 'GOLD' | 'SILVER' | 'OTHER' | null;
   grossWeightMg: number;
   purityPct: number;
   fineWeightMg: number;
@@ -1261,48 +1570,45 @@ export interface PurchaseInvoiceItem {
   lineTotalPaise: number;
   hsnCode: string | null;
   createdItemId: string | null;
+  bookingId: string | null;
+  toFineStock: number; // 0 | 1
+  fineStockMovementId: string | null;
 }
 
 export type NewPurchaseInvoiceItem = Omit<PurchaseInvoiceItem, 'id'> & {
-  id?: string | undefined;
+  id?: string;
 };
 
 export interface PurchaseInvoiceItemInput {
   itemDescription: string;
-  metalType?: 'GOLD' | 'SILVER' | 'OTHER' | string | null | undefined;
-  grossWeightMg?: number | undefined;
-  purityPct?: number | undefined;
-  ratePerGramPaise?: number | undefined;
+  metalType?: 'GOLD' | 'SILVER' | 'OTHER' | null;
+  grossWeightMg?: number;
+  purityPct?: number;
+  ratePerGramPaise?: number;
   taxableAmountPaise: number;
-  cgstPaise?: number | undefined;
-  sgstPaise?: number | undefined;
-  lineTotalPaise?: number | undefined;
-  hsnCode?: string | null | undefined;
+  hsnCode?: string | null;
   // FEAT-PURCHASE-AUTOSTOCK-1 (v5.26): stock line fields
-  designId?: string | null | undefined;
-  categoryId?: string | null | undefined;
-  stoneWeightMg?: number | undefined;
-  beadsWeightMg?: number | undefined;
-  wastagePercent?: number | undefined;
-  purityKarat?: number | undefined;
-  primaryStoneId?: string | null | undefined;
-  huid?: string | null | undefined;
-  location?: string | null | undefined;
+  designId?: string | null;
+  categoryId?: string | null;
+  stoneWeightMg?: number;
+  beadsWeightMg?: number;
+  wastagePercent?: number;
+  purityKarat?: number;
+  primaryStoneId?: string | null;
+  huid?: string | null;
+  location?: string | null;
+  // FEAT-RATEBOOK-1 (v5.70): booked & fine-stock purchase lines
+  bookingId?: string | null;
+  toFineStock?: boolean;
 }
 
 export interface PostPurchaseInvoiceInput {
   firmId: string;
   supplierId: string;
-  supplierInvoiceNumber?: string | null | undefined;
-  supplierInvoiceDate: string; // ISO 8601
-  taxableAmountPaise: number;
-  metalTaxGroupId?: string | undefined;
-  makingTaxGroupId?: string | undefined;
-  cgstPaise?: number | undefined;
-  sgstPaise?: number | undefined;
-  totalAmountPaise?: number | undefined;
-  notes?: string | null | undefined;
-  deviceId?: string | undefined;
+  supplierInvoiceNumber?: string | null;
+  supplierInvoiceDate: string;
+  taxGroupId?: string | null;
+  notes?: string | null;
   items: PurchaseInvoiceItemInput[];
 }
 
@@ -1313,8 +1619,7 @@ export interface PostPurchaseInvoiceResult {
 }
 
 // =============================================================================
-// Step 16 — Bank Account Master Types
-// Firm bank accounts. One default per firm.
+// Bank Account Master Types (Step 16)
 // =============================================================================
 
 export interface BankAccount {
@@ -1325,15 +1630,15 @@ export interface BankAccount {
   accountNumber: string;
   ifsc: string;
   branch: string | null;
-  upiIds: string | null; // JSON array string of UPI handles
+  upiIds: string | null;
   isDefault: number; // 0 | 1
   isArchived: number; // 0 | 1
-  createdAt: string; // ISO 8601
+  createdAt: string;
 }
 
 export type NewBankAccount = Omit<BankAccount, 'id' | 'createdAt'> & {
-  id?: string | undefined;
-  createdAt?: string | undefined;
+  id?: string;
+  createdAt?: string;
 };
 
 export interface CreateBankAccountInput {
@@ -1342,43 +1647,40 @@ export interface CreateBankAccountInput {
   accountHolder: string;
   accountNumber: string;
   ifsc: string;
-  branch?: string | null | undefined;
-  upiIds?: string[] | string | null | undefined;
-  isDefault?: number | boolean | undefined;
-  deviceId?: string | undefined;
+  branch?: string | null;
+  upiIds?: string[] | string | null;
+  isDefault?: number | boolean;
 }
 
 export interface UpdateBankAccountInput {
-  bankName?: string | undefined;
-  accountHolder?: string | undefined;
-  accountNumber?: string | undefined;
-  ifsc?: string | undefined;
-  branch?: string | null | undefined;
-  upiIds?: string[] | string | null | undefined;
-  isDefault?: number | boolean | undefined;
-  deviceId?: string | undefined;
+  bankName?: string;
+  accountHolder?: string;
+  accountNumber?: string;
+  ifsc?: string;
+  branch?: string | null;
+  upiIds?: string[] | string | null;
+  isDefault?: number | boolean;
 }
 
 // =============================================================================
-// STEP 20: Transaction Share Service Types
+// Transaction Share Service Types (Step 20)
 // =============================================================================
 
 export type ShareMethod = 'WHATSAPP' | 'EMAIL' | 'PRINT';
 
 export interface ShareInvoiceOptions {
-  firmId?: string | undefined;
-  recipientEmail?: string | undefined;
-  subject?: string | undefined;
-  body?: string | undefined;
-  message?: string | undefined;
-  title?: string | undefined;
-  isReprint?: boolean | undefined;
-  customTx?: any;
+  firmId?: string;
+  recipientEmail?: string;
+  subject?: string;
+  body?: string;
+  message?: string;
+  title?: string;
+  isReprint?: boolean;
 }
 
 export interface ShareInvoiceResult {
   success: boolean;
   shareMethod: ShareMethod;
   pdfUri: string;
-  shareResult?: any;
+  shareResult?: unknown;
 }

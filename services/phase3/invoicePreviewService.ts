@@ -1,121 +1,148 @@
-// services/phase3/invoicePreviewService.ts — Phase 3 STEP 17: Invoice Preview Engine
-// Same calculateInvoice() as POST. No separate logic. Pure read + compute. Zero DB writes.
+// services/phase3/invoicePreviewService.ts — Phase 3 STEP 17: Invoice Preview Engine (v5.80)
+// Pure read + compute, zero DB writes, no dual guard.
+// Shares buildInvoiceCalculationInputTx() with postInvoice() so Preview and POST
+// always call calculateInvoice() with identical inputs (FIX-DRAFT-ENGINE-1 / FIX-P3-SYNCTX-2).
 
-import { accountingTruthService } from '@/services/phase3/accountingTruthService';
-import { taxMasterService } from '@/services/phase3/taxMasterService';
-import { taxGroupStore } from '@/store/phase3/taxGroupStore';
+import {
+  accountingTruthService,
+  calculateInvoice,
+  computeLineMetalValuePaise,
+} from '@/services/phase3/accountingTruthService';
 import { invoiceRepository } from '@/repositories/phase3/invoiceRepository';
-import { firmRepository } from '@/repositories/phase1/firmRepository';
+import { metalBookingRepository } from '@/repositories/phase3/metalBookingRepository';
 import { ERR } from '@/constants/errorCodes';
 import type {
   InvoiceCalculation,
   InvoiceCalculationInput,
+  InvoiceCalculationLineInput,
+  MetalBooking,
+  OldMetalLineJson,
+  SaleInvoice,
+  SaleInvoiceItem,
+  TaxContext,
 } from '@/types/phase3/phase3.types';
 
-export interface PreviewInvoiceOptions {
-  oldMetal?: {
-    valuePaise?: number | undefined;
-    grossWeightMg?: number | undefined;
-    purityPct?: number | undefined;
-    metal?: string | undefined;
-    notes?: string | undefined;
-  } | undefined;
+export interface ComputedLineMetalMeta {
+  lineId: string;
+  metalValuePaise: number;
+  bookedMetalValuePaise: number;
+  dayRateUsed: number | null;
+}
+
+export function parseDraftOldMetalLines(json: string | null): OldMetalLineJson[] {
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 /**
- * Builds InvoiceCalculationInput from draft invoice, items, and firm.
- * Single source of truth shared between previewInvoice() and postInvoice()
- * to guarantee that Preview and POST produce identical results.
+ * SYNCHRONOUS shared builder used by BOTH previewInvoice() and postInvoiceTx().
+ * Reads all pricing truth strictly from the persisted draft, its lines, its oldMetalLinesJson,
+ * and resolved bookings (FIX-RATE-PERLINE-1 / FIX-P3-BOOKPRICE-1 / FIX-DRAFT-ENGINE-1).
  */
-export async function buildInvoiceCalculationInput(
-  invoice: any,
-  items: any[],
-  firm: any,
-  options?: PreviewInvoiceOptions
-): Promise<InvoiceCalculationInput> {
-  let metalTaxGroupId = items[0]?.metalTaxGroupId ?? undefined;
-  let makingTaxGroupId = items[0]?.makingTaxGroupId ?? undefined;
+export function buildInvoiceCalculationInputTx(
+  invoice: SaleInvoice,
+  items: SaleInvoiceItem[],
+  bookingsById: ReadonlyMap<string, Pick<MetalBooking, 'ratePaisePerGram' | 'rateBasis'>>,
+  taxContext: TaxContext
+): { calcInput: InvoiceCalculationInput; lineMetalMeta: ComputedLineMetalMeta[] } {
+  const defaults = {
+    metalRatePaisePerGram: invoice.metalRatePaisePerGram,
+    silverRatePaisePerGram: invoice.silverRatePaisePerGram,
+  };
+  const totalGstBps = taxContext.registered ? taxContext.cgstBps + taxContext.sgstBps : 0;
 
-  const isGSTRegistered = Boolean(firm?.gstin && firm.gstin.trim().length > 0);
+  const lineMetalMeta: ComputedLineMetalMeta[] = [];
+  const calcLines: InvoiceCalculationLineInput[] = [];
+  let totalMetalValuePaise = 0;
 
-  if (isGSTRegistered && (!metalTaxGroupId || !makingTaxGroupId)) {
-    // FIX-PREVIEW-TAXSTORE-1 v5.18 & FIX-V520-7 v5.20:
-    // Load active tax groups from Zustand taxGroupStore with loading guard
-    let activeGroups = taxGroupStore.getState().groups;
-    if (!activeGroups || activeGroups.length === 0 || taxGroupStore.getState().firmId !== invoice.firmId) {
-      activeGroups = await taxMasterService.getActiveTaxGroups(invoice.firmId);
-    }
-    if (!metalTaxGroupId) {
-      const mGrp = activeGroups.find((g) => g.groupName.includes('3%')) || activeGroups[0];
-      metalTaxGroupId = mGrp?.id;
-    }
-    if (!makingTaxGroupId) {
-      const mkGrp = activeGroups.find((g) => g.groupName.includes('5%')) || activeGroups[0];
-      makingTaxGroupId = mkGrp?.id;
-    }
+  for (const item of items) {
+    const fineWeightMg = item.fineWeightMg ?? 0;
+    const bookedFineMg = item.bookedFineMg ?? 0;
+    const booking = item.bookingId ? bookingsById.get(item.bookingId) ?? null : null;
+
+    const metalResult = computeLineMetalValuePaise(
+      {
+        metal: item.metal,
+        fineWeightMg,
+        bookingId: item.bookingId,
+        bookedFineMg,
+        bookedMetalValuePaise: item.bookedMetalValuePaise,
+      },
+      defaults,
+      booking,
+      taxContext.registered,
+      totalGstBps
+    );
+
+    totalMetalValuePaise += metalResult.metalValuePaise;
+    lineMetalMeta.push({
+      lineId: item.id,
+      metalValuePaise: metalResult.metalValuePaise,
+      bookedMetalValuePaise: metalResult.bookedMetalValuePaise,
+      dayRateUsed: metalResult.dayRateUsed,
+    });
+
+    calcLines.push({
+      id: item.id,
+      metal: item.metal,
+      netWeightMg: item.netWeightMg ?? item.weightSoldMg ?? 0,
+      fineWeightMg,
+      stoneAmountPaise: item.stoneAmountPaise ?? 0,
+      metalValuePaise: metalResult.metalValuePaise,
+      bookingId: item.bookingId,
+      bookedFineMg,
+      bookedMetalValuePaise: metalResult.bookedMetalValuePaise,
+    });
   }
 
+  const oldMetalLines = parseDraftOldMetalLines(invoice.oldMetalLinesJson);
+  const oldMetalDeductionPaise =
+    oldMetalLines.length > 0
+      ? oldMetalLines.reduce((sum, l) => sum + (l.valuePaise ?? 0), 0)
+      : (invoice.oldMetalDeductionPaise ?? 0);
+
+  const stoneAmtPaise = calcLines.reduce((sum, l) => sum + l.stoneAmountPaise, 0);
+
   return {
-    firmId: invoice.firmId,
-    metalRatePaisePerGram: invoice.metalRatePaisePerGram,
-    metalTaxGroupId,
-    makingTaxGroupId,
-    discountPaise: invoice.discountPaise || 0,
-    oldMetalDeductionPaise: options?.oldMetal?.valuePaise ?? invoice.oldMetalDeductionPaise ?? 0,
-    items: items.map((it) => ({
-      fineWeightMg: it.fineWeightMg ?? undefined,
-      fineGoldChargedMg: (it as any).fineGoldChargedMg ?? it.fineWeightMg ?? undefined,
-      netWeightMg: it.netWeightMg ?? (it.weightSoldMg ?? undefined),
-      metalRatePaisePerGram: invoice.metalRatePaisePerGram,
-      makingChargesMode: invoice.makingChargesMode as any,
-      makingChargesPaise: it.makingChargesPaise,
-      stoneAmountPaise: it.stoneAmountPaise,
-      metalTaxGroupId: it.metalTaxGroupId ?? metalTaxGroupId,
-      makingTaxGroupId: it.makingTaxGroupId ?? makingTaxGroupId,
-    })),
+    calcInput: {
+      firmId: invoice.firmId,
+      metalValuePaise: totalMetalValuePaise,
+      makingChargesPaise: invoice.makingChargesPaise ?? 0,
+      makingChargesMode: invoice.makingChargesMode ?? 'FLAT',
+      makingRatePerGramPaise: invoice.makingRatePerGramPaise ?? 0,
+      stoneAmtPaise,
+      taxGroupId: invoice.taxGroupId,
+      discountPaise: invoice.discountPaise ?? 0,
+      oldMetalDeductionPaise,
+      lines: calcLines,
+    },
+    lineMetalMeta,
   };
 }
 
 /**
  * STEP 17 — previewInvoice()
- * Executes the 5-step preview specification:
- * • Step 1: Load draft invoice + items from DB
- * • Step 2: Load firm.isGSTRegistered
- * • Step 3: Load active tax groups from Zustand taxGroupStore (FIX-PREVIEW-TAXSTORE-1 v5.18, FIX-V520-7 v5.20)
- * • Step 4: Call calculateInvoice() — IDENTICAL call to postInvoice()
- * • Step 5: Return InvoiceCalculation to UI. No DB writes. Pure read + compute.
+ * Pure read + compute, zero DB writes:
+ * 1. Load persisted draft + lines from DB
+ * 2. Build TaxContext from live firm.gstin + taxGroupStore (getGroupsWithTTL — FIX-V520-7)
+ * 3. Load any linked bookings for booked lines
+ * 4. Call synchronous calculateInvoice() via buildInvoiceCalculationInputTx() (identical to POST)
+ * 5. Return InvoiceCalculation
  */
 export async function previewInvoice(
-  draftInvoiceIdOrInput: string | InvoiceCalculationInput,
-  options?: PreviewInvoiceOptions
+  draftInvoiceId: string,
+  firmId?: string
 ): Promise<InvoiceCalculation> {
-  // Support direct InvoiceCalculationInput for backwards compatibility
-  if (typeof draftInvoiceIdOrInput === 'object' && draftInvoiceIdOrInput !== null) {
-    const input = { ...draftInvoiceIdOrInput } as InvoiceCalculationInput;
-    if (input.firmId) {
-      let storeGroups = taxGroupStore.getState().groups;
-      if (!storeGroups || storeGroups.length === 0 || taxGroupStore.getState().firmId !== input.firmId) {
-        storeGroups = await taxMasterService.getActiveTaxGroups(input.firmId);
-      }
-      if (!input.metalTaxGroupId && storeGroups && storeGroups.length > 0) {
-        const mGrp = storeGroups.find((g) => g.groupName.includes('3%')) || storeGroups[0];
-        if (mGrp) input.metalTaxGroupId = mGrp.id;
-      }
-      if (!input.makingTaxGroupId && storeGroups && storeGroups.length > 0) {
-        const mkGrp = storeGroups.find((g) => g.groupName.includes('5%')) || storeGroups[0];
-        if (mkGrp) input.makingTaxGroupId = mkGrp.id;
-      }
-    }
-    return accountingTruthService.calculateInvoice(input);
-  }
-
-  const draftInvoiceId = draftInvoiceIdOrInput as string;
   if (!draftInvoiceId) {
     throw new Error(ERR.INVOICE_NOT_FOUND);
   }
 
-  // Step 1: Load draft invoice + items from DB
-  const invoice = await invoiceRepository.getById(draftInvoiceId);
+  const invoice = invoiceRepository.getById(draftInvoiceId, firmId);
   if (!invoice) {
     throw new Error(ERR.INVOICE_NOT_FOUND);
   }
@@ -123,23 +150,27 @@ export async function previewInvoice(
     throw new Error(ERR.INVOICE_NOT_DRAFT);
   }
 
-  const items = await invoiceRepository.getItemsByInvoiceId(draftInvoiceId);
-  if (!items || items.length === 0) {
-    throw new Error('INVOICE_HAS_NO_ITEMS');
+  const items = invoiceRepository.getItemsByInvoiceId(draftInvoiceId);
+  const taxContext = await accountingTruthService.buildTaxContext(
+    invoice.firmId,
+    invoice.taxGroupId
+  );
+
+  const bookingsById = new Map<string, MetalBooking>();
+  for (const item of items) {
+    if (item.bookingId && !bookingsById.has(item.bookingId)) {
+      const booking = metalBookingRepository.getById(invoice.firmId, item.bookingId);
+      if (!booking) throw new Error(ERR.BOOKING_NOT_FOUND);
+      bookingsById.set(booking.id, booking);
+    }
   }
 
-  // Step 2: Load firm.isGSTRegistered
-  const firm = await firmRepository.findById(invoice.firmId);
-
-  // Step 3 & Step 4: Build identical calculation input (with FIX-V520-7 guard) and call calculateInvoice()
-  const calcInput = await buildInvoiceCalculationInput(invoice, items, firm, options);
-  const calculation = await accountingTruthService.calculateInvoice(calcInput);
-
-  // Step 5: Return InvoiceCalculation to UI. No DB writes. Pure read + compute.
-  return calculation;
+  const { calcInput } = buildInvoiceCalculationInputTx(invoice, items, bookingsById, taxContext);
+  return calculateInvoice(calcInput, taxContext);
 }
 
 export const invoicePreviewService = {
   previewInvoice,
-  buildInvoiceCalculationInput,
+  buildInvoiceCalculationInputTx,
+  parseDraftOldMetalLines,
 };

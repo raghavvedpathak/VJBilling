@@ -1,131 +1,130 @@
-// services/phase3/purchaseInvoiceService.ts — Phase 3 Purchase Invoice Engine
-// Implements STEP 15 — PURCHASE INVOICE (v5.1, v5.4 GAP 1 & GAP 9, v5.8 GST compliance,
-// v5.16 Tax Master, v5.21 FIX-V521-8 Option A, v5.22 FIX-V522-10, v5.26 FEAT-PURCHASE-AUTOSTOCK-1)
+// services/phase3/purchaseInvoiceService.ts — Phase 3 Purchase Invoice Engine (v5.80)
+// STEP 15 / 36.5 / 36.6 / 36.7:
+// - Whole-value single taxGroupId GST via computeGstOnTaxable() (FIX-PURCHASE-GST-1)
+// - Auto-stock via Phase 2 seam P2-9 itemService.createItemTx() with purityPercent
+//   (FIX-P3-CREATEITEMTX-1 / FIX-P3-LOOSEGUARD-1 / FIX-P3-PURCHFINE-1 / FIX-P3-PURITYNAME-1)
+// - Booked supplier purchase lines & direct toFineStock receipts (STEP 36.7 FEAT-RATEBOOK-1)
+// - Wrapper (dual guard + async FY & TaxContext) -> synchronous safeTransaction() -> post-commit cache invalidation.
 
-import * as Crypto from 'expo-crypto';
-import db, { db as dbNamed } from '@/db/client';
+import { safeTransaction } from '@/db/safeTransaction';
 import { ERR } from '@/constants/errorCodes';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
-import { resolveTransactionFyId } from '@/services/phase1/fyService';
+import { fyService } from '@/services/phase1/fyService';
+import { itemService } from '@/services/phase2/itemService';
+import { fineStockService } from '@/services/phase2/fineStockService';
 import { generateInvoiceNumber } from '@/services/phase3/invoiceNumberService';
-import { accountingTruthService } from '@/services/phase3/accountingTruthService';
+import {
+  accountingTruthService,
+  bookedValueExPaise,
+  computeGstOnTaxable,
+} from '@/services/phase3/accountingTruthService';
 import { getGroupsWithTTL } from '@/store/phase3/taxGroupStore';
-import { resolveFineWeightMg, computeFineGoldChargedMg } from '@/utils/purity.constants';
-import { skuEngine } from '@/services/phase2/skuEngine';
+import { resolveFineWeightMg } from '@/utils/purity.constants';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
-
-function getSafeDeviceId(): string {
-  try {
-    return getDeviceId();
-  } catch {
-    return 'DEV-DEVICE-ID';
-  }
-}
 import {
   purchaseInvoiceRepository,
   supplierRepository,
   ledgerRepository,
+  metalBookingRepository,
   auditRepository,
   designRepository,
   categoryRepository,
-  itemRepository,
-  itemEventRepository,
+  firmRepository,
 } from '@/repositories';
-import {
+import type {
+  MetalType,
   PurchaseInvoice,
   PurchaseInvoiceItem,
   PostPurchaseInvoiceInput,
   PostPurchaseInvoiceResult,
 } from '@/types/phase3/phase3.types';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
-  if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
-    return customTx;
+/**
+ * Matches Phase 2 PURITY_ROUND_TO_100 fine purities (STEP 36.7b).
+ */
+function isFineStockPurity(metal: MetalType, purityPct: number): boolean {
+  if (metal === 'GOLD') {
+    return (
+      Math.abs(purityPct - 99.5) < 0.001 ||
+      Math.abs(purityPct - 99.9) < 0.001 ||
+      Math.abs(purityPct - 99.99) < 0.001
+    );
   }
-  const fallback = dbNamed || db;
-  return (fallback as any)?.db ? (fallback as any).db : fallback;
+  return Math.abs(purityPct - 99.9) < 0.001;
 }
 
 /**
- * STEP 15 — postPurchaseInvoice() Atomic Transaction
- * Legacy Step Numbering 30–39 per FIX-V522-10.
- * POSTED-only in Phase 3. Single atomic operation.
+ * STEP 15 — postPurchaseInvoice() Atomic Transaction (Steps 30–39 + 36.5, 36.6, 36.7).
+ * POSTED-only in Phase 3; header totals derived strictly from line items.
  */
 export async function postPurchaseInvoice(
   input: PostPurchaseInvoiceInput
 ): Promise<PostPurchaseInvoiceResult> {
-  // Step 30: Dual guard: await assertNoActiveLease() + assertNotInSafeMode()
+  // Step 30: Dual guard
   await leaseService.assertNoActiveLease();
   safeModeService.assertNotInSafeMode();
 
-  // Validate taxableAmountPaise > 0 before entering transaction
-  if (input.taxableAmountPaise === undefined || input.taxableAmountPaise === null || input.taxableAmountPaise <= 0) {
-    throw new Error(ERR.TAXABLE_AMOUNT_ZERO);
-  }
-
-  // Validate items non-empty
-  if (!input.items || input.items.length === 0) {
+  if (!input.firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+  if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new Error('Purchase invoice must contain at least one line item.');
   }
 
-  const conn = getDb();
-  const deviceId = input.deviceId || getSafeDeviceId();
+  // Step 32: Validate every line's taxableAmountPaise > 0
+  for (const line of input.items) {
+    if (!Number.isInteger(line.taxableAmountPaise) || line.taxableAmountPaise <= 0) {
+      throw new Error('Purchase invoice line taxable amount must be greater than zero.');
+    }
+  }
 
-  // Step 33: Compute cgstPaise and sgstPaise via calculateInvoice() using metalTaxGroupId and
-  // makingTaxGroupId resolved from Tax Master (tax_groups). MUST NOT use hardcoded rates.
-  const activeGroups = await getGroupsWithTTL(input.firmId);
-  const metalGrp =
-    (input.metalTaxGroupId
-      ? activeGroups.find((g) => g.id === input.metalTaxGroupId && g.isActive === 1)
-      : null) ||
-    activeGroups.find((g) => g.groupName.includes('3%')) ||
-    activeGroups[0];
+  // Step 33 (wrapper): Build TaxContext from firm.gstin + single taxGroupId (default "GST 3%")
+  const firm = firmRepository.findById(input.firmId);
+  const isRegistered = Boolean(firm?.gstin && firm.gstin.trim().length > 0);
+  let resolvedTaxGroupId = input.taxGroupId ?? null;
+  if (isRegistered && !resolvedTaxGroupId) {
+    const groups = await getGroupsWithTTL(input.firmId);
+    const gst3 = groups.find((g) => g.groupName === 'GST 3%') ?? groups[0] ?? null;
+    resolvedTaxGroupId = gst3?.id ?? null;
+  }
+  const taxContext = await accountingTruthService.buildTaxContext(
+    input.firmId,
+    resolvedTaxGroupId
+  );
+  const totalGstBps = taxContext.registered ? taxContext.cgstBps + taxContext.sgstBps : 0;
 
-  const makingGrp =
-    (input.makingTaxGroupId
-      ? activeGroups.find((g) => g.id === input.makingTaxGroupId && g.isActive === 1)
-      : null) ||
-    activeGroups.find((g) => g.groupName.includes('5%')) ||
-    activeGroups[1] ||
-    metalGrp;
+  // Step 35 (wrapper): Resolve fyId from supplierInvoiceDate BEFORE opening safeTransaction
+  const fyId = await fyService.resolveTransactionFyId(input.firmId, input.supplierInvoiceDate);
+  const deviceId = getDeviceId();
 
-  const calc = await accountingTruthService.calculateInvoice({
-    firmId: input.firmId,
-    metalValuePaise: input.taxableAmountPaise,
-    makingChargesPaise: 0,
-    stoneAmtPaise: 0,
-    metalTaxGroupId: metalGrp?.id,
-    makingTaxGroupId: makingGrp?.id,
-  });
-
-  const cgstPaise = input.cgstPaise !== undefined ? Math.round(input.cgstPaise) : calc.cgstPaise;
-  const sgstPaise = input.sgstPaise !== undefined ? Math.round(input.sgstPaise) : calc.sgstPaise;
-
-  // Step 34: Compute totalAmountPaise = taxableAmountPaise + cgstPaise + sgstPaise
-  const totalAmountPaise = Math.round(input.taxableAmountPaise) + cgstPaise + sgstPaise;
-
-  return conn.transaction(async (tx: any) => {
-    // Step 31: Validate supplierId exists and belongs to firmId → throw SUPPLIER_NOT_FOUND (v5.4 GAP 9)
-    const supplier = await supplierRepository.findById(input.firmId, input.supplierId, tx);
-    if (!supplier || supplier.firmId !== input.firmId || supplier.isDeleted === 1) {
+  const result = safeTransaction((tx) => {
+    // Step 31: Validate supplier exists and belongs to firmId
+    const supplier = supplierRepository.findById(tx, input.firmId, input.supplierId);
+    if (!supplier || supplier.isArchived === 1) {
       throw new Error(ERR.SUPPLIER_NOT_FOUND);
     }
 
-    // Step 35: Resolve fyId: fyId = await resolveTransactionFyId(firmId, input.supplierInvoiceDate)
-    // Throws ENTRY_DATE_IN_CLOSED_FY if date in CLOSED FY. v5.8 FY-ROLLOVER-SAFETY.
-    const fyId = resolveTransactionFyId(input.firmId, input.supplierInvoiceDate, tx);
-    if (!fyId) {
-      throw new Error(ERR.ENTRY_DATE_IN_CLOSED_FY);
-    }
+    // Step 33 & 34: Compute per-line GST & derive header totals strictly from lines
+    const lineCalcs = input.items.map((line) => {
+      const { cgstPaise, sgstPaise } = computeGstOnTaxable(line.taxableAmountPaise, taxContext);
+      return {
+        taxableAmountPaise: line.taxableAmountPaise,
+        cgstPaise,
+        sgstPaise,
+        lineTotalPaise: line.taxableAmountPaise + cgstPaise + sgstPaise,
+      };
+    });
 
-    // Generate sequential purchase invoice number: generateInvoiceNumber(tx, firmId, fyId, 'PURCHASE')
-    const invoiceNumber = await generateInvoiceNumber(tx, input.firmId, fyId, 'PURCHASE');
+    const headerTaxablePaise = lineCalcs.reduce((s, l) => s + l.taxableAmountPaise, 0);
+    const headerCgstPaise = lineCalcs.reduce((s, l) => s + l.cgstPaise, 0);
+    const headerSgstPaise = lineCalcs.reduce((s, l) => s + l.sgstPaise, 0);
+    const headerTotalPaise = headerTaxablePaise + headerCgstPaise + headerSgstPaise;
 
-    // Step 36: Insert purchase_invoices row with status = 'POSTED'
+    // Step 35 (tx): Allocate PUR invoice number
+    const invoiceNumber = generateInvoiceNumber(tx, input.firmId, fyId, 'PURCHASE');
+    const timestamp = now();
+
+    // Step 36: Insert POSTED purchase_invoices header
     const purchaseInvoice = purchaseInvoiceRepository.insert(tx, {
       firmId: input.firmId,
       fyId,
@@ -134,206 +133,238 @@ export async function postPurchaseInvoice(
       supplierInvoiceDate: input.supplierInvoiceDate,
       invoiceNumber,
       status: 'POSTED',
-      taxableAmountPaise: Math.round(input.taxableAmountPaise),
-      cgstPaise,
-      sgstPaise,
-      totalAmountPaise,
+      taxableAmountPaise: headerTaxablePaise,
+      cgstPaise: headerCgstPaise,
+      sgstPaise: headerSgstPaise,
+      totalAmountPaise: headerTotalPaise,
+      taxGroupId: taxContext.taxGroupId,
       notes: input.notes ?? null,
+      createdAt: timestamp,
+      postedAt: timestamp,
     });
 
     const insertedLineItems: PurchaseInvoiceItem[] = [];
     const createdStockItemIds: string[] = [];
+    const bookingUsedMg = new Map<string, number>();
 
-    // Step 36.5 (INSERT AFTER step 36): For each line item in input.items: insert purchase_invoice_items row
-    for (const line of input.items) {
-      const grossWeightMg = Math.round(line.grossWeightMg ?? 0);
-      const purityPct = Number(line.purityPct ?? 0);
-      const fineWeightMg =
-        grossWeightMg > 0 && purityPct > 0 ? Math.round((grossWeightMg * purityPct) / 100) : 0;
-      const ratePerGramPaise = Math.round(line.ratePerGramPaise ?? 0);
-      const taxableAmountPaise = Math.round(line.taxableAmountPaise);
+    for (let i = 0; i < input.items.length; i++) {
+      const line = input.items[i];
+      const calc = lineCalcs[i];
 
-      // Resolve line GST (use explicit line cgst/sgst if provided, else compute from tax group bps)
-      const lineCgstPaise =
-        line.cgstPaise !== undefined
-          ? Math.round(line.cgstPaise)
-          : Math.round((taxableAmountPaise * (metalGrp?.cgstRate?.rateBps ?? 150)) / 10000);
-      const lineSgstPaise =
-        line.sgstPaise !== undefined
-          ? Math.round(line.sgstPaise)
-          : Math.round((taxableAmountPaise * (metalGrp?.sgstRate?.rateBps ?? 150)) / 10000);
-      const lineTotalPaise = taxableAmountPaise + lineCgstPaise + lineSgstPaise;
-
-      const insertedItem = purchaseInvoiceRepository.insertItem(tx, {
-        invoiceId: purchaseInvoice.id,
-        itemDescription: line.itemDescription,
-        metalType: line.metalType ?? null,
-        grossWeightMg,
-        purityPct,
-        fineWeightMg,
-        ratePerGramPaise,
-        taxableAmountPaise,
-        cgstPaise: lineCgstPaise,
-        sgstPaise: lineSgstPaise,
-        lineTotalPaise,
-        hsnCode: line.hsnCode ?? null,
-        createdItemId: null,
-      });
-
-      // Step 36.6 — FEAT-PURCHASE-AUTOSTOCK-1 (v5.26):
-      // For each line item where BOTH designId AND categoryId are present (a "stock line"):
-      // auto-create the Phase 2 item atomically.
       const hasDesign = Boolean(line.designId && line.designId.trim().length > 0);
       const hasCategory = Boolean(line.categoryId && line.categoryId.trim().length > 0);
+      const isToFineStock = Boolean(line.toFineStock);
+
+      // STEP 36.7(b) pre-guard: fine-stock line cannot carry designId or categoryId
+      if (isToFineStock) {
+        const grossMg = Math.round(line.grossWeightMg ?? 0);
+        const purityPct = Number(line.purityPct ?? 0);
+        if (
+          hasDesign ||
+          hasCategory ||
+          (line.metalType !== 'GOLD' && line.metalType !== 'SILVER') ||
+          grossMg <= 0 ||
+          !isFineStockPurity(line.metalType, purityPct)
+        ) {
+          throw new Error(ERR.BOOKING_FINE_PURITY_INVALID);
+        }
+      }
 
       if ((hasDesign && !hasCategory) || (!hasDesign && hasCategory)) {
         throw new Error(ERR.PURCHASE_STOCK_LINE_INCOMPLETE);
       }
 
+      const grossWeightMg = Math.round(line.grossWeightMg ?? 0);
+      const purityPct = Number(line.purityPct ?? 0);
+      const ratePerGramPaise = Math.round(line.ratePerGramPaise ?? 0);
+
+      let lineFineWeightMg = 0;
+      let lineMetalForBooking: string | null = line.metalType ?? null;
+      let validatedDesign: any = null;
+
       if (hasDesign && hasCategory) {
-        // (a) Validate design exists and belongs to firmId → DESIGN_NOT_FOUND_OR_WRONG_FIRM
-        const design = designRepository.getById(tx, line.designId!, input.firmId);
-        if (!design || design.firmId !== input.firmId) {
+        // STEP 36.6 (a), (a2), (b), (c), (d) fail-fast pre-checks
+        validatedDesign = designRepository.getById(tx, line.designId!, input.firmId);
+        if (!validatedDesign || validatedDesign.firmId !== input.firmId) {
           throw new Error(ERR.DESIGN_NOT_FOUND_OR_WRONG_FIRM);
         }
+        if (validatedDesign.stockType === 'LOOSE') {
+          throw new Error(ERR.ITEM_DESIGN_IS_LOOSE_STOCK);
+        }
 
-        // (b) Validate category exists and belongs to firmId → CATEGORY_NOT_FOUND_OR_WRONG_FIRM
         const category = categoryRepository.getById(tx, line.categoryId!, input.firmId);
         if (!category || category.firmId !== input.firmId) {
           throw new Error(ERR.CATEGORY_NOT_FOUND_OR_WRONG_FIRM);
         }
 
-        // (c) Validate grossWeightMg > 0, purityPct > 0 and <= 100
-        if (grossWeightMg <= 0) {
-          throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
-        }
-        if (purityPct <= 0 || purityPct > 100) {
-          throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
-        }
+        if (grossWeightMg <= 0) throw new Error(ERR.ITEM_GROSS_WEIGHT_INVALID);
+        if (purityPct <= 0 || purityPct > 100) throw new Error(ERR.ITEM_PURITY_PERCENT_INVALID);
 
-        // (d) netWeightMg = grossWeightMg − (stoneWeightMg ?? 0) − (beadsWeightMg ?? 0); throw ITEM_NET_WEIGHT_INVALID if <= 0
         const stoneWeightMg = Math.round(line.stoneWeightMg ?? 0);
         const beadsWeightMg = Math.round(line.beadsWeightMg ?? 0);
         const netWeightMg = grossWeightMg - stoneWeightMg - beadsWeightMg;
-        if (netWeightMg <= 0) {
-          throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
-        }
+        if (netWeightMg <= 0) throw new Error(ERR.ITEM_NET_WEIGHT_INVALID);
 
-        // (e) { fineWeightMg, purityRoundingDeltaMg } = resolveFineWeightMg(netWeightMg, purityPct, design.metal)
-        const { fineWeightMg: itemFineWeightMg, purityRoundingDeltaMg } = resolveFineWeightMg(
+        // FIX-P3-PURCHFINE-1 (v5.58): Stock line uses net-weight fineWeightMg matching created item
+        lineFineWeightMg = resolveFineWeightMg(
           netWeightMg,
           purityPct,
-          design.metal
-        );
+          validatedDesign.metal
+        ).fineWeightMg;
+        lineMetalForBooking = validatedDesign.metal;
+      } else if (isToFineStock) {
+        // STEP 36.7(b): Fine metal goes in at 100% fine weight = grossWeightMg
+        lineFineWeightMg = grossWeightMg;
+      } else {
+        // Cost-only line: gross * purity / 100
+        lineFineWeightMg =
+          grossWeightMg > 0 && purityPct > 0
+            ? Math.round((grossWeightMg * purityPct) / 100)
+            : 0;
+      }
 
-        // (f) fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent ?? 0, design.metal)
-        const wastagePercent = Number(line.wastagePercent ?? 0);
-        const fineGoldChargedMg = computeFineGoldChargedMg(netWeightMg, purityPct, wastagePercent, design.metal);
-
-        // (g) sku = skuEngine.generateSKU(tx, design, firmId)
-        const entryDateOnly = input.supplierInvoiceDate.split('T')[0];
-        const sku = skuEngine.generateSKU(tx, design, input.firmId, entryDateOnly);
-
-        // (h) metalSource = 'SUPPLIER_PURCHASE'
-        const metalSource = 'SUPPLIER_PURCHASE';
-
-        // (i) HUID format + duplicate check if provided
-        const cleanHuid =
-          line.huid && line.huid.trim().length > 0 ? line.huid.trim().toUpperCase() : null;
-        if (cleanHuid != null) {
-          if (!/^[A-Z0-9]{6}$/.test(cleanHuid)) {
-            throw new Error(ERR.HUID_INVALID);
-          }
-          const dup = itemRepository.findByHUID(tx, cleanHuid);
-          if (dup) {
-            throw new Error(ERR.HUID_ALREADY_EXISTS);
-          }
+      // STEP 36.7(a): Validate booked purchase line BEFORE inserting item/movement
+      if (line.bookingId) {
+        const booking = metalBookingRepository.getById(input.firmId, line.bookingId, tx);
+        if (!booking) throw new Error(ERR.BOOKING_NOT_FOUND);
+        if (booking.partyType !== 'SUPPLIER' || booking.partyId !== input.supplierId) {
+          throw new Error(ERR.BOOKING_PARTY_MISMATCH);
+        }
+        if (lineMetalForBooking !== booking.metal) {
+          throw new Error(ERR.BOOKING_METAL_MISMATCH);
         }
 
-        const effectiveHsn = line.hsnCode || design.defaultHsn || '7113';
+        const prevUsed = bookingUsedMg.get(booking.id) ?? 0;
+        const openMg = metalBookingRepository.getOpenMg(input.firmId, booking.id, tx);
+        if (lineFineWeightMg <= 0 || prevUsed + lineFineWeightMg > openMg) {
+          throw new Error(ERR.BOOKING_QTY_EXCEEDED);
+        }
+        bookingUsedMg.set(booking.id, prevUsed + lineFineWeightMg);
 
-        // Insert Phase 2 Item with status: 'DRAFT'
-        const createdItem = itemRepository.insert(tx, {
-          id: Crypto.randomUUID(),
-          sku,
-          barcode: sku,
-          designId: line.designId!,
-          firmId: input.firmId,
-          categoryId: line.categoryId!,
-          primaryStoneId: line.primaryStoneId ?? null,
-          grossWeightMg,
-          stoneWeightMg,
-          beadsWeightMg,
-          netWeightMg,
-          fineWeightMg: itemFineWeightMg,
-          purityRoundingDeltaMg,
-          purityPercent: purityPct,
-          purityKarat:
-            line.purityKarat ??
-            (purityPct ? Math.round((purityPct / 100) * 24 * 10) / 10 : 22),
-          wastagePercent,
-          fineGoldChargedMg,
-          purchaseRatePaise: line.ratePerGramPaise ? Math.round(line.ratePerGramPaise) : null,
-          makingChargePaise: null,
-          stoneCostPaise: null,
-          location: line.location ?? null,
-          saleInvoiceId: null,
-          purchaseInvoiceId: purchaseInvoice.id,
-          phantomStockId: null,
-          hsnCode: effectiveHsn,
-          huid: cleanHuid,
-          metalSource,
-          barcodeReprintRequired: 0,
-          status: 'DRAFT',
-          metal: design.metal,
-          sizeValue: null,
-          sizeUnit: null,
-          entryDate: (line as any).entryDate || input.supplierInvoiceDate || now().split('T')[0],
-          createdAt: now(),
-          updatedAt: now(),
-        } as any);
+        const expectedTaxable = bookedValueExPaise(
+          lineFineWeightMg,
+          booking.ratePaisePerGram,
+          booking.rateBasis,
+          taxContext.registered,
+          totalGstBps
+        );
+        if (line.taxableAmountPaise !== expectedTaxable) {
+          throw new Error(ERR.BOOKING_RATE_INVALID);
+        }
+      }
 
-        // (j) itemEventRepository.insert(tx, { eventType: 'CREATED', ... })
-        itemEventRepository.insert(tx, {
-          id: Crypto.randomUUID(),
-          itemId: createdItem.id,
-          firmId: input.firmId,
-          eventType: 'CREATED',
-          severity: 'INFO',
-          performedBy: deviceId,
-          reason: `Purchased via Invoice ${invoiceNumber}`,
-          oldValue: null,
-          newValue: null,
-          timestamp: now(),
-        });
+      // STEP 36.5: Insert purchase_invoice_items row
+      const insertedItem = purchaseInvoiceRepository.insertItem(tx, {
+        invoiceId: purchaseInvoice.id,
+        itemDescription: line.itemDescription,
+        metalType: (line.metalType ?? (validatedDesign?.metal ?? null)) as any,
+        grossWeightMg,
+        purityPct,
+        fineWeightMg: lineFineWeightMg,
+        ratePerGramPaise,
+        taxableAmountPaise: calc.taxableAmountPaise,
+        cgstPaise: calc.cgstPaise,
+        sgstPaise: calc.sgstPaise,
+        lineTotalPaise: calc.lineTotalPaise,
+        hsnCode: line.hsnCode ?? null,
+        createdItemId: null,
+        bookingId: line.bookingId ?? null,
+        toFineStock: isToFineStock ? 1 : 0,
+        fineStockMovementId: null,
+      });
 
-        // (k) Update the purchase_invoice_items row from STEP 36.5 for this line: createdItemId = newly created item's id
+      // STEP 36.6 (e)-(k): Auto-create Phase 2 item via seam P2-9 createItemTx (FIX-P3-CREATEITEMTX-1 / FIX-P3-PURITYNAME-1)
+      if (hasDesign && hasCategory) {
+        const createdItem = itemService.createItemTx(
+          tx,
+          {
+            designId: line.designId!,
+            categoryId: line.categoryId!,
+            grossWeightMg,
+            purityPercent: purityPct, // FIX-P3-PURITYNAME-1 (v5.80)
+            stoneWeightMg: Math.round(line.stoneWeightMg ?? 0),
+            beadsWeightMg: Math.round(line.beadsWeightMg ?? 0),
+            wastagePercent: line.wastagePercent ?? 0,
+            purityKarat:
+              line.purityKarat ??
+              (purityPct > 0 ? Math.round((purityPct / 100) * 24 * 10) / 10 : 22),
+            primaryStoneId: line.primaryStoneId ?? null,
+            huid: line.huid ?? null,
+            location: line.location ?? null,
+            hsnCode: line.hsnCode?.trim() || validatedDesign.defaultHsn || '7113',
+            metalSource: 'SUPPLIER_PURCHASE',
+            purchaseRatePaise: ratePerGramPaise > 0 ? ratePerGramPaise : null,
+            purchaseInvoiceId: purchaseInvoice.id,
+          },
+          input.firmId,
+          input.supplierInvoiceDate.slice(0, 10)
+        );
+
         purchaseInvoiceRepository.updateItemCreatedItemId(tx, insertedItem.id, createdItem.id);
         insertedItem.createdItemId = createdItem.id;
-
         createdStockItemIds.push(createdItem.id);
+      }
+
+      // STEP 36.7(b): Record fine stock IN (PURCHASE_RECEIPT) and back-link movement id
+      if (isToFineStock && (line.metalType === 'GOLD' || line.metalType === 'SILVER')) {
+        const movementId = fineStockService.recordInTx(tx, {
+          firmId: input.firmId,
+          metal: line.metalType,
+          fineWeightMg: lineFineWeightMg,
+          movementType: 'PURCHASE_RECEIPT',
+          movementDate: input.supplierInvoiceDate,
+          refType: 'PURCHASE_INVOICE',
+          refId: purchaseInvoice.id,
+        });
+
+        purchaseInvoiceRepository.updateItemFineStockMovementId(tx, insertedItem.id, movementId);
+        insertedItem.fineStockMovementId = movementId;
+      }
+
+      // STEP 36.7(a): Record FULFILLED booking event & audit
+      if (line.bookingId) {
+        const event = metalBookingRepository.insertEvent(tx, {
+          firmId: input.firmId,
+          bookingId: line.bookingId,
+          type: 'FULFILLED',
+          fineWeightMg: lineFineWeightMg,
+          purchaseInvoiceId: purchaseInvoice.id,
+          eventDate: input.supplierInvoiceDate,
+          createdAt: timestamp,
+        });
+
+        auditRepository.log(tx, {
+          eventType: 'METAL_BOOKING_FULFILLED',
+          firmId: input.firmId,
+          entityId: line.bookingId,
+          deviceId,
+          payload: {
+            eventId: event.id,
+            bookingId: line.bookingId,
+            fineWeightMg: lineFineWeightMg,
+            purchaseInvoiceId: purchaseInvoice.id,
+          },
+        });
       }
 
       insertedLineItems.push(insertedItem);
     }
 
-    // Step 37: Insert CREDIT ledger entry for supplier:
-    // partyType=SUPPLIER, type=CREDIT, amountPaise=totalAmountPaise, linkedEntityType=INVOICE
+    // Step 37: Supplier CREDIT ledger entry (increases supplier payable)
     ledgerRepository.insert(tx, {
       firmId: input.firmId,
       fyId,
       partyId: input.supplierId,
       partyType: 'SUPPLIER',
       type: 'CREDIT',
-      amountPaise: totalAmountPaise,
+      amountPaise: headerTotalPaise,
       linkedEntityType: 'INVOICE',
       linkedEntityId: purchaseInvoice.id,
       description: `Purchase Invoice ${invoiceNumber}`,
-      notes: input.notes ?? null,
-      createdAt: now(),
+      createdAt: timestamp,
     });
 
-    // Step 38: auditRepo.log: eventType = PURCHASE_INVOICE_POSTED, deviceId: getDeviceId() (v5.4 GAP 1 FIX)
+    // Step 38: Canonical audit event
     auditRepository.log(tx, {
       eventType: 'PURCHASE_INVOICE_POSTED',
       firmId: input.firmId,
@@ -342,55 +373,47 @@ export async function postPurchaseInvoice(
       payload: {
         invoiceNumber,
         supplierId: input.supplierId,
-        totalAmountPaise,
+        totalAmountPaise: headerTotalPaise,
         itemCount: input.items.length,
         autoCreatedItemCount: createdStockItemIds.length,
       },
     });
 
-    // Invalidate MMKV balance cache for this supplier
-    accountingTruthService.invalidateCache(input.firmId, 'SUPPLIER', input.supplierId);
-
-    // Step 39: Return posted purchase invoice, line items, and created stock item IDs
     return {
       invoice: purchaseInvoice,
       items: insertedLineItems,
       createdStockItemIds,
     };
   });
+
+  // Post-commit MMKV cache invalidation (NEVER inside safeTransaction callback)
+  accountingTruthService.invalidateCache(input.firmId, 'SUPPLIER', input.supplierId);
+
+  // Step 39: Return posted purchase invoice, line items, and created stock item IDs
+  return result;
 }
 
-/**
- * Fetches a purchase invoice with its line items.
- */
-export async function getPurchaseInvoiceById(
-  id: string
-): Promise<{ invoice: PurchaseInvoice; items: PurchaseInvoiceItem[] } | null> {
-  const invoice = await purchaseInvoiceRepository.getById(id);
+export function getPurchaseInvoiceById(
+  id: string,
+  firmId?: string
+): { invoice: PurchaseInvoice; items: PurchaseInvoiceItem[] } | null {
+  const invoice = purchaseInvoiceRepository.getById(id, firmId);
   if (!invoice) return null;
-  const items = await purchaseInvoiceRepository.getItemsByInvoiceId(id);
+  const items = purchaseInvoiceRepository.getItemsByInvoiceId(id);
   return { invoice, items };
 }
 
-/**
- * Lists purchase invoices for a firm, optionally filtered by supplier.
- */
-export async function listPurchaseInvoices(
+export function listPurchaseInvoices(
   firmId: string,
   supplierId?: string
-): Promise<PurchaseInvoice[]> {
+): PurchaseInvoice[] {
   if (supplierId) {
     return purchaseInvoiceRepository.listBySupplier(firmId, supplierId);
   }
   return purchaseInvoiceRepository.listByFirm(firmId);
 }
 
-/**
- * Fetches line items for a purchase invoice.
- */
-export async function getPurchaseInvoiceItems(
-  invoiceId: string
-): Promise<PurchaseInvoiceItem[]> {
+export function getPurchaseInvoiceItems(invoiceId: string): PurchaseInvoiceItem[] {
   return purchaseInvoiceRepository.getItemsByInvoiceId(invoiceId);
 }
 

@@ -1,9 +1,6 @@
-// app/settings/invoice.tsx — Phase 3 Invoice & Print Settings Screen
-// Strictly adheres to STEP 4 Specification & FIX-INVOICE-PRINT-1 (v5.19):
-// Supported Paper Sizes: A4 | A5 (Default: A5)
-// Orientations: Portrait | Landscape (Default: Landscape)
-// Terms & Conditions toggle + Multiline text editor with character counter.
-// Document prefix configuration (SALE, PURCHASE, CN, DN, EST).
+// app/settings/invoice.tsx — Phase 3 Invoice & Print Settings Screen (v5.80)
+// STEP 4: FIX-INVOICE-PRINT-1 (A4/A5, Portrait/Landscape, T&C toggle + empty-text guard)
+// & FIX-NUMBERING-PREFIX-1 (all 8 docTypes with 1–4 char editable prefixes via setDocPrefix()).
 
 import React, { useState, useEffect, useCallback } from 'react';
 import {
@@ -23,10 +20,11 @@ import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { GlassCard, GlassButton, HeaderPill } from '@/components/ui/Glass';
+import { GlassCard, HeaderPill } from '@/components/ui/Glass';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { getThemeColors } from '@/constants/theme';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { invoicePrintSettingsService } from '@/services/phase3/invoicePrintSettingsService';
 import { invoiceNumberService } from '@/services/phase3/invoiceNumberService';
 import { fyService } from '@/services/phase1/fyService';
@@ -39,14 +37,35 @@ import {
   AlertTriangle,
   FileSpreadsheet,
   ArrowLeft,
-  Sparkles,
 } from 'lucide-react-native';
 
 const CANVAS_HINTS: Record<string, string> = {
-  'A5_LANDSCAPE': 'A5 Landscape — 210mm × 148mm (Default Jeweller Book Layout)',
-  'A5_PORTRAIT': 'A5 Portrait — 148mm × 210mm (Narrow Receipts Layout)',
-  'A4_PORTRAIT': 'A4 Portrait — 210mm × 297mm (Standard Full Page Layout)',
-  'A4_LANDSCAPE': 'A4 Landscape — 297mm × 210mm (Wide Multi-Item Table Layout)',
+  A5_LANDSCAPE: 'A5 Landscape — 210mm × 148mm (Default Jeweller Book Layout)',
+  A5_PORTRAIT: 'A5 Portrait — 148mm × 210mm (Narrow Receipt Layout)',
+  A4_PORTRAIT: 'A4 Portrait — 210mm × 297mm (Standard Full Page Layout)',
+  A4_LANDSCAPE: 'A4 Landscape — 297mm × 210mm (Wide Multi-Item Table Layout)',
+};
+
+const DOC_TYPES: readonly DocType[] = [
+  'SALE',
+  'PURCHASE',
+  'REC',
+  'CN',
+  'DN',
+  'EST',
+  'BKG',
+  'RFV',
+];
+
+const DEFAULT_PREFIXES: Record<DocType, string> = {
+  SALE: 'SALE',
+  PURCHASE: 'PUR',
+  REC: 'REC',
+  CN: 'CN',
+  DN: 'DN',
+  EST: 'EST',
+  BKG: 'BKG',
+  RFV: 'RFV',
 };
 
 export default function InvoiceSettingsScreen() {
@@ -71,15 +90,16 @@ export default function InvoiceSettingsScreen() {
   const [termsText, setTermsText] = useState('');
   const [showEmptyWarning, setShowEmptyWarning] = useState(false);
 
-  // Prefix Management
+  // Prefix Management (all 8 Phase 3 v5.80 DocTypes)
   const [activeFyId, setActiveFyId] = useState<string>('');
-  const [prefixes, setPrefixes] = useState<Record<DocType, string>>({
-    SALE: 'VJ',
-    PURCHASE: 'VJ',
-    CN: 'VJ-CN',
-    DN: 'VJ-DN',
-    EST: 'EST',
+  const [fyCodeLabel, setFyCodeLabel] = useState<string>('25-26');
+  const [savedPrefixes, setSavedPrefixes] = useState<Record<DocType, string>>({
+    ...DEFAULT_PREFIXES,
   });
+  const [draftPrefixes, setDraftPrefixes] = useState<Record<DocType, string>>({
+    ...DEFAULT_PREFIXES,
+  });
+  const [savingPrefixType, setSavingPrefixType] = useState<DocType | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -88,24 +108,24 @@ export default function InvoiceSettingsScreen() {
     if (!activeFirmId) return;
     setIsLoading(true);
     try {
-      // 1. Load Print Settings
       const settings = await invoicePrintSettingsService.getPrintSettings(activeFirmId);
       setPaperSize(settings.paperSize || 'A5');
       setOrientation(settings.orientation || 'LANDSCAPE');
-      setShowTerms(settings.showTermsAndConditions || false);
+      setShowTerms(Boolean(settings.showTermsAndConditions));
       setTermsText(settings.termsAndConditionsText || '');
 
-      // 2. Load Active FY and Prefixes
       const fy = await fyService.getActiveFY(activeFirmId);
+      const nextPrefixes: Record<DocType, string> = { ...DEFAULT_PREFIXES };
       if (fy) {
         setActiveFyId(fy.id);
-        const configs = await invoiceNumberService.getConfigs(activeFirmId, fy.id);
-        const pMap: Record<DocType, string> = { ...prefixes };
-        configs.forEach((c) => {
-          pMap[c.docType] = c.prefix;
-        });
-        setPrefixes(pMap);
+        setFyCodeLabel(invoiceNumberService.fyShortCode(fy.id));
+        const configs = invoiceNumberService.getConfigs(activeFirmId, fy.id);
+        for (const c of configs) {
+          nextPrefixes[c.docType] = c.prefix;
+        }
       }
+      setSavedPrefixes(nextPrefixes);
+      setDraftPrefixes(nextPrefixes);
     } catch (err) {
       console.warn('[InvoiceSettings] Failed to load settings:', err);
     } finally {
@@ -114,7 +134,7 @@ export default function InvoiceSettingsScreen() {
   }, [activeFirmId]);
 
   useEffect(() => {
-    loadSettings();
+    void loadSettings();
   }, [loadSettings]);
 
   const handleTermsToggle = (val: boolean) => {
@@ -142,16 +162,12 @@ export default function InvoiceSettingsScreen() {
     }
   };
 
-  const handleSave = async () => {
+  const handleSavePrintSettings = async () => {
     if (!activeFirmId) return;
 
     if (showTerms && termsText.trim().length === 0) {
       setShowEmptyWarning(true);
       setShowTerms(false);
-      Alert.alert(
-        'Validation Required',
-        'Please enter your Terms and Conditions text before enabling this option.'
-      );
       return;
     }
 
@@ -169,16 +185,41 @@ export default function InvoiceSettingsScreen() {
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert('Saved', 'Invoice print settings updated successfully.');
-    } catch (err: any) {
+    } catch (err) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Alert.alert('Save Failed', err?.message || 'Could not save invoice print settings.');
+      Alert.alert('Save Failed', getUserFriendlyErrorMessage(err));
     } finally {
       setIsSaving(false);
     }
   };
 
-  const canvasKey = `${paperSize}_${orientation}`;
-  const canvasHint = CANVAS_HINTS[canvasKey] || 'Custom Layout';
+  const handleSavePrefix = async (docType: DocType) => {
+    if (!activeFirmId) return;
+    const candidate = draftPrefixes[docType].trim().toUpperCase();
+    if (candidate === savedPrefixes[docType]) return;
+
+    setSavingPrefixType(docType);
+    try {
+      const updated = await invoiceNumberService.setDocPrefix(
+        activeFirmId,
+        docType,
+        candidate,
+        activeFyId || undefined
+      );
+      setSavedPrefixes((prev) => ({ ...prev, [docType]: updated.prefix }));
+      setDraftPrefixes((prev) => ({ ...prev, [docType]: updated.prefix }));
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert('Prefix Updated', `${docType} prefix updated to ${updated.prefix}.`);
+    } catch (err) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      setDraftPrefixes((prev) => ({ ...prev, [docType]: savedPrefixes[docType] }));
+      Alert.alert('Cannot Update Prefix', getUserFriendlyErrorMessage(err));
+    } finally {
+      setSavingPrefixType(null);
+    }
+  };
+
+  const canvasHint = CANVAS_HINTS[`${paperSize}_${orientation}`] || 'Custom Layout';
   const charCount = termsText.length;
 
   return (
@@ -193,6 +234,7 @@ export default function InvoiceSettingsScreen() {
             { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 40 },
           ]}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
         >
           {/* Header */}
           <View style={styles.headerRow}>
@@ -203,7 +245,10 @@ export default function InvoiceSettingsScreen() {
               <ArrowLeft size={20} color={colors.text} />
             </TouchableOpacity>
             <View style={{ flex: 1, marginLeft: 12 }}>
-              <HeaderPill label="PRINT & INVOICE" icon={<Printer size={12} color={colors.primary} />} />
+              <HeaderPill
+                label="PRINT & INVOICE"
+                icon={<Printer size={12} color={colors.primary} />}
+              />
               <Text style={[styles.screenTitle, { color: colors.text }]}>Invoice Settings</Text>
             </View>
           </View>
@@ -219,14 +264,11 @@ export default function InvoiceSettingsScreen() {
                 <View style={styles.sectionHeader}>
                   <Printer size={20} color={colors.primary} style={{ marginRight: 8 }} />
                   <Text style={[styles.sectionTitle, { color: colors.text }]}>
-                    Paper Size & Orientation
+                    Paper Size &amp; Orientation
                   </Text>
                 </View>
 
-                {/* Paper Size Segmented Control */}
-                <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>
-                  Paper Size
-                </Text>
+                <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Paper Size</Text>
                 <View style={[styles.segmentedRow, { borderColor: colors.border }]}>
                   <TouchableOpacity
                     onPress={() => setPaperSize('A5')}
@@ -241,7 +283,7 @@ export default function InvoiceSettingsScreen() {
                         { color: paperSize === 'A5' ? '#FFFFFF' : colors.text },
                       ]}
                     >
-                      A5 (Jeweller Book Default)
+                      A5 (Default)
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -257,12 +299,11 @@ export default function InvoiceSettingsScreen() {
                         { color: paperSize === 'A4' ? '#FFFFFF' : colors.text },
                       ]}
                     >
-                      A4 (Standard Sheet)
+                      A4 (Standard)
                     </Text>
                   </TouchableOpacity>
                 </View>
 
-                {/* Orientation Segmented Control */}
                 <Text style={[styles.inputLabel, { color: colors.textSecondary, marginTop: 14 }]}>
                   Orientation
                 </Text>
@@ -280,7 +321,7 @@ export default function InvoiceSettingsScreen() {
                         { color: orientation === 'LANDSCAPE' ? '#FFFFFF' : colors.text },
                       ]}
                     >
-                      Landscape (Horizontal)
+                      Landscape
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -296,35 +337,33 @@ export default function InvoiceSettingsScreen() {
                         { color: orientation === 'PORTRAIT' ? '#FFFFFF' : colors.text },
                       ]}
                     >
-                      Portrait (Vertical)
+                      Portrait
                     </Text>
                   </TouchableOpacity>
                 </View>
 
-                {/* Canvas Hint */}
                 <View style={[styles.hintBox, { backgroundColor: `${colors.primary}10` }]}>
                   <FileSpreadsheet size={16} color={colors.primary} style={{ marginRight: 8 }} />
                   <Text style={[styles.hintText, { color: colors.text }]}>{canvasHint}</Text>
                 </View>
               </GlassCard>
 
-              {/* SECTION: Terms and Conditions */}
+              {/* SECTION: Terms & Conditions */}
               <GlassCard style={styles.sectionCard}>
                 <View style={styles.sectionHeader}>
                   <FileText size={20} color={colors.primary} style={{ marginRight: 8 }} />
                   <Text style={[styles.sectionTitle, { color: colors.text }]}>
-                    Terms & Conditions
+                    Terms &amp; Conditions
                   </Text>
                 </View>
 
-                {/* Toggle Switch */}
                 <View style={styles.toggleRow}>
                   <View style={{ flex: 1, paddingRight: 12 }}>
                     <Text style={[styles.toggleTitle, { color: colors.text }]}>
-                      Print Terms & Conditions on invoice
+                      Print Terms &amp; Conditions on invoice
                     </Text>
                     <Text style={[styles.toggleSubtitle, { color: colors.textSecondary }]}>
-                      Appears in Section 12 after the signature block
+                      Appears in Section 12 after the signature row
                     </Text>
                   </View>
                   <Switch
@@ -335,7 +374,6 @@ export default function InvoiceSettingsScreen() {
                   />
                 </View>
 
-                {/* Inline Warning for Empty Text */}
                 {showEmptyWarning && (
                   <View style={styles.warningBox}>
                     <AlertTriangle size={16} color="#DC2626" style={{ marginRight: 8 }} />
@@ -345,9 +383,8 @@ export default function InvoiceSettingsScreen() {
                   </View>
                 )}
 
-                {/* Text Area */}
                 <Text style={[styles.inputLabel, { color: colors.textSecondary, marginTop: 14 }]}>
-                  Custom Terms Text (Multilingual / Multiline)
+                  Custom Terms Text
                 </Text>
                 <View
                   style={[
@@ -357,7 +394,7 @@ export default function InvoiceSettingsScreen() {
                 >
                   <TextInput
                     style={[styles.textArea, { color: colors.text }]}
-                    placeholder="Enter your terms and conditions here (e.g., Goods once sold will not be taken back without original bill)..."
+                    placeholder="Enter your terms and conditions here..."
                     placeholderTextColor={colors.textSecondary}
                     multiline
                     value={termsText}
@@ -374,56 +411,8 @@ export default function InvoiceSettingsScreen() {
                 </Text>
               </GlassCard>
 
-              {/* SECTION: Numbering Formats */}
-              <GlassCard style={styles.sectionCard}>
-                <View style={styles.sectionHeader}>
-                  <Sliders size={20} color={colors.primary} style={{ marginRight: 8 }} />
-                  <Text style={[styles.sectionTitle, { color: colors.text }]}>
-                    Document Number Formats
-                  </Text>
-                </View>
-                <Text style={[styles.prefixInfo, { color: colors.textSecondary }]}>
-                  Invoice format is strictly [PREFIX]/[FY]/[SEQUENCE]. Sequences reset per financial
-                  year and never go backward.
-                </Text>
-
-                <View style={styles.prefixTable}>
-                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
-                    <Text style={[styles.prefixColType, { color: colors.textSecondary }]}>Doc Type</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.textSecondary }]}>Prefix</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.textSecondary }]}>Example</Text>
-                  </View>
-                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
-                    <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>SALE</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.primary, fontWeight: '700' }]}>{prefixes.SALE}</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.text }]}>{prefixes.SALE}/24-25/0001</Text>
-                  </View>
-                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
-                    <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>PURCHASE</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.primary, fontWeight: '700' }]}>{prefixes.PURCHASE}</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.text }]}>{prefixes.PURCHASE}/24-25/0001</Text>
-                  </View>
-                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
-                    <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>CN</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.primary, fontWeight: '700' }]}>{prefixes.CN}</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.text }]}>{prefixes.CN}/24-25/0001</Text>
-                  </View>
-                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
-                    <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>DN</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.primary, fontWeight: '700' }]}>{prefixes.DN}</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.text }]}>{prefixes.DN}/24-25/0001</Text>
-                  </View>
-                  <View style={styles.prefixRow}>
-                    <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>EST</Text>
-                    <Text style={[styles.prefixColPrefix, { color: colors.primary, fontWeight: '700' }]}>{prefixes.EST}</Text>
-                    <Text style={[styles.prefixColExample, { color: colors.text }]}>{prefixes.EST}/24-25/0001</Text>
-                  </View>
-                </View>
-              </GlassCard>
-
-              {/* Save Button */}
               <TouchableOpacity
-                onPress={handleSave}
+                onPress={handleSavePrintSettings}
                 disabled={isSaving}
                 style={[
                   styles.saveBtn,
@@ -440,6 +429,102 @@ export default function InvoiceSettingsScreen() {
                   </>
                 )}
               </TouchableOpacity>
+
+              {/* SECTION: Document Prefixes (All 8 DocTypes — FIX-NUMBERING-PREFIX-1) */}
+              <GlassCard style={[styles.sectionCard, { marginTop: 16 }]}>
+                <View style={styles.sectionHeader}>
+                  <Sliders size={20} color={colors.primary} style={{ marginRight: 8 }} />
+                  <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                    Document Number Prefixes
+                  </Text>
+                </View>
+                <Text style={[styles.prefixInfo, { color: colors.textSecondary }]}>
+                  Format: [PREFIX]/[FY]/[SEQUENCE] (max 16 chars per GST Rule 46). Prefixes must be
+                  1–4 letters/digits and lock automatically once the first document of that type is
+                  created.
+                </Text>
+
+                <View style={styles.prefixTable}>
+                  <View style={[styles.prefixRow, { borderBottomColor: colors.border }]}>
+                    <Text style={[styles.prefixColType, { color: colors.textSecondary }]}>
+                      Type
+                    </Text>
+                    <Text style={[styles.prefixColPrefix, { color: colors.textSecondary }]}>
+                      Prefix
+                    </Text>
+                    <Text style={[styles.prefixColExample, { color: colors.textSecondary }]}>
+                      Preview
+                    </Text>
+                    <Text style={[styles.prefixColAction, { color: colors.textSecondary }]}>
+                      Save
+                    </Text>
+                  </View>
+
+                  {DOC_TYPES.map((dt, idx) => {
+                    const draft = draftPrefixes[dt];
+                    const isDirty = draft.trim().toUpperCase() !== savedPrefixes[dt];
+                    const isUpdating = savingPrefixType === dt;
+                    return (
+                      <View
+                        key={dt}
+                        style={[
+                          styles.prefixRow,
+                          idx < DOC_TYPES.length - 1 && { borderBottomColor: colors.border },
+                          idx === DOC_TYPES.length - 1 && { borderBottomWidth: 0 },
+                        ]}
+                      >
+                        <Text style={[styles.prefixColType, { color: colors.text, fontWeight: '700' }]}>
+                          {dt}
+                        </Text>
+                        <View style={styles.prefixColPrefix}>
+                          <TextInput
+                            value={draft}
+                            onChangeText={(t) =>
+                              setDraftPrefixes((prev) => ({
+                                ...prev,
+                                [dt]: t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4),
+                              }))
+                            }
+                            maxLength={4}
+                            autoCapitalize="characters"
+                            style={[
+                              styles.prefixInput,
+                              {
+                                color: colors.primary,
+                                borderColor: isDirty ? colors.primary : colors.border,
+                                backgroundColor: colors.background,
+                              },
+                            ]}
+                          />
+                        </View>
+                        <Text
+                          style={[styles.prefixColExample, { color: colors.text }]}
+                          numberOfLines={1}
+                        >
+                          {(draft || DEFAULT_PREFIXES[dt])}/{fyCodeLabel}/0001
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => handleSavePrefix(dt)}
+                          disabled={!isDirty || isUpdating}
+                          style={[
+                            styles.prefixSaveBtn,
+                            {
+                              backgroundColor: isDirty ? colors.primary : `${colors.border}`,
+                              opacity: isDirty ? 1 : 0.45,
+                            },
+                          ]}
+                        >
+                          {isUpdating ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                          ) : (
+                            <Text style={styles.prefixSaveText}>Set</Text>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })}
+                </View>
+              </GlassCard>
             </>
           )}
         </ScrollView>
@@ -584,16 +669,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   prefixColType: {
-    width: 90,
-    fontSize: 12,
+    width: 68,
+    fontSize: 11.5,
   },
   prefixColPrefix: {
-    width: 80,
+    width: 66,
+    paddingRight: 6,
+  },
+  prefixInput: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
     fontSize: 12,
+    fontWeight: '700',
+    textAlign: 'center',
   },
   prefixColExample: {
     flex: 1,
-    fontSize: 12,
+    fontSize: 11.5,
+  },
+  prefixColAction: {
+    width: 44,
+    fontSize: 11.5,
+    textAlign: 'center',
+  },
+  prefixSaveBtn: {
+    width: 44,
+    height: 28,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  prefixSaveText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
   },
   saveBtn: {
     flexDirection: 'row',
@@ -601,7 +712,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 14,
     borderRadius: 12,
-    marginTop: 8,
+    marginTop: 4,
   },
   saveBtnText: {
     color: '#FFFFFF',

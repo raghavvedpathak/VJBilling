@@ -1,25 +1,37 @@
-// repositories/phase3/invoiceNumberRepository.ts — Phase 3 Invoice Number Sequence Data Access Layer
-// Adheres strictly to STEP 4 Specification & Phase 3 Contracts:
-// Sequence store ownership (v4.9 / v5.4 GAP 5): Phase 3 owns invoice_number_config.
-// Document types: SALE | PURCHASE | CN | DN | EST (v5.23 FIX-V523-3).
-// Resets per FY. Never goes backward.
-// v5.4 GAP 7 FIX: createdAt & updatedAt timestamps.
+// repositories/phase3/invoiceNumberRepository.ts — Phase 3 Invoice Number Sequence Repository (v5.80)
+// STEP 4: Sole Phase 3 document sequence store (8 docTypes: SALE|PURCHASE|REC|CN|DN|EST|BKG|RFV).
+// All tx-scoped operations are strictly SYNCHRONOUS (FIX-P3-SYNCTX-1).
+// Plain-word default prefixes & docType-aware uniqueness (FIX-NUMBERING-PREFIX-1 / FEAT-RATEBOOK-1).
 
-import { eq, and } from 'drizzle-orm';
+import { eq, and, desc, isNotNull } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 import db, { db as dbNamed } from '@/db/client';
-import { invoiceNumberConfig } from '@/db/schema/phase3_money_truth';
-import { firms } from '@/db/schema/phase1_core';
 import {
-  DocType,
-  InvoiceNumberConfig,
-  NewInvoiceNumberConfig,
-} from '@/types/phase3/phase3.types';
+  invoiceNumberConfig,
+  saleInvoices,
+  purchaseInvoices,
+  payments,
+  creditNotes,
+  debitNotes,
+  estimateInvoices,
+  metalBookings,
+} from '@/db/schema/phase3_money_truth';
+import { ERR } from '@/constants/errorCodes';
+import { DocType, InvoiceNumberConfig } from '@/types/phase3/phase3.types';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
+export const DEFAULT_DOC_PREFIX: Readonly<Record<DocType, string>> = {
+  SALE: 'SALE',
+  PURCHASE: 'PUR',
+  REC: 'REC',
+  CN: 'CN',
+  DN: 'DN',
+  EST: 'EST',
+  BKG: 'BKG',
+  RFV: 'RFV',
+};
 
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -29,64 +41,40 @@ function getDb(customTx?: any): DbOrTx {
 
 export const invoiceNumberRepository = {
   /**
-   * Derives default prefix according to Step 4 contract:
-   * - SALE: Firm's firmCode (e.g. 'VJ')
-   * - PURCHASE: Same as SALE prefix (e.g. 'VJ')
-   * - CN: Defaults to SALE prefix + '-CN' (e.g. 'VJ-CN')
-   * - DN: Defaults to SALE prefix + '-DN' (e.g. 'VJ-DN')
-   * - EST: 'EST' (v5.23 FIX-V523-3)
+   * FIX-NUMBERING-PREFIX-1 (v5.55) + FIX-V520-10:
+   * Returns the prefix of the firm's most recent invoice_number_config row for this docType,
+   * else the built-in plain-word default (SALE, PUR, REC, CN, DN, EST, BKG, RFV).
    */
   getDefaultPrefix(tx: any, firmId: string, docType: DocType): string {
-    if (docType === 'EST') {
-      return 'EST';
-    }
-
     const conn = getDb(tx);
-    let basePrefix = 'VJ';
+    const recent = conn
+      .select({ prefix: invoiceNumberConfig.prefix })
+      .from(invoiceNumberConfig)
+      .where(
+        and(
+          eq(invoiceNumberConfig.firmId, firmId),
+          eq(invoiceNumberConfig.docType, docType)
+        )
+      )
+      .orderBy(desc(invoiceNumberConfig.updatedAt))
+      .limit(1)
+      .get();
 
-    try {
-      const firmRow = conn
-        .select({ firmCode: firms.firmCode })
-        .from(firms)
-        .where(eq(firms.id, firmId))
-        .limit(1)
-        .all();
-
-      if (firmRow && firmRow.length > 0 && firmRow[0].firmCode) {
-        basePrefix = firmRow[0].firmCode.trim() || 'VJ';
-      }
-    } catch {
-      // Fallback default
-      basePrefix = 'VJ';
-    }
-
-    switch (docType) {
-      case 'CN':
-        return `${basePrefix}-CN`;
-      case 'DN':
-        return `${basePrefix}-DN`;
-      case 'SALE':
-      case 'PURCHASE':
-      default:
-        return basePrefix;
-    }
+    return recent?.prefix || DEFAULT_DOC_PREFIX[docType];
   },
 
   /**
-   * FIX-V520-10 (v5.20): lockForUpdate() implementation contract:
-   * SQLite WAL mode serialises all writes — no explicit SELECT FOR UPDATE needed.
-   * SELECT inside active write tx achieves same row-lock effect.
-   * If no row exists (first invoice of a new FY): auto-bootstrap config row
-   * with lastSequence=0, prefix from getDefaultPrefix(). MUST NOT throw on missing row.
+   * FIX-V520-10 (v5.20): Synchronous row lock inside active write safeTransaction().
+   * Auto-bootstraps missing (firmId, fyId, docType) config row with lastSequence = 0.
    */
-  async lockForUpdate(
+  lockForUpdate(
     tx: any,
     firmId: string,
     fyId: string,
     docType: DocType
-  ): Promise<InvoiceNumberConfig> {
+  ): InvoiceNumberConfig {
     if (!tx) {
-      throw new Error('TRANSACTION_REQUIRED: lockForUpdate must be executed within an active transaction');
+      throw new Error('TRANSACTION_REQUIRED: lockForUpdate must run inside safeTransaction()');
     }
     const conn = getDb(tx);
 
@@ -100,22 +88,19 @@ export const invoiceNumberRepository = {
           eq(invoiceNumberConfig.docType, docType)
         )
       )
-      .limit(1)
-      .all();
+      .get();
 
-    if (existing && existing.length > 0) {
-      return existing[0] as InvoiceNumberConfig;
+    if (existing) {
+      return existing as InvoiceNumberConfig;
     }
 
-    // Auto-bootstrap row for new FY / docType
-    const defaultPrefix = this.getDefaultPrefix(tx, firmId, docType);
     const timestamp = now();
     const newConfig: InvoiceNumberConfig = {
       id: Crypto.randomUUID(),
       firmId,
       fyId,
       docType,
-      prefix: defaultPrefix,
+      prefix: this.getDefaultPrefix(tx, firmId, docType),
       lastSequence: 0,
       allowManualOverride: 1,
       createdAt: timestamp,
@@ -127,46 +112,14 @@ export const invoiceNumberRepository = {
   },
 
   /**
-   * Atomically increments lastSequence and updates updatedAt timestamp (v5.4 GAP 7 FIX).
+   * Atomically increments lastSequence and updates updatedAt (v5.4 GAP 7).
    */
-  async incrementSequence(tx: any, configId: string, nextSeq: number): Promise<void> {
+  incrementSequence(tx: any, configId: string, nextSeq: number): void {
     const conn = getDb(tx);
-    const timestamp = now();
     conn
       .update(invoiceNumberConfig)
       .set({
         lastSequence: nextSeq,
-        updatedAt: timestamp,
-      })
-      .where(eq(invoiceNumberConfig.id, configId))
-      .run();
-  },
-
-  /**
-   * Updates prefix. Cannot change if invoices already exist for that prefix (lastSequence > 0).
-   */
-  async updatePrefix(tx: any, configId: string, newPrefix: string): Promise<void> {
-    const conn = getDb(tx);
-    const existing = conn
-      .select()
-      .from(invoiceNumberConfig)
-      .where(eq(invoiceNumberConfig.id, configId))
-      .limit(1)
-      .all();
-
-    if (!existing || existing.length === 0) {
-      throw new Error('INVOICE_CONFIG_NOT_FOUND');
-    }
-
-    const config = existing[0] as InvoiceNumberConfig;
-    if (config.lastSequence > 0) {
-      throw new Error('INVOICE_PREFIX_LOCKED: Cannot change prefix after invoices have been generated');
-    }
-
-    conn
-      .update(invoiceNumberConfig)
-      .set({
-        prefix: newPrefix.trim(),
         updatedAt: now(),
       })
       .where(eq(invoiceNumberConfig.id, configId))
@@ -174,33 +127,274 @@ export const invoiceNumberRepository = {
   },
 
   /**
-   * Fetches config by firmId, fyId, and docType.
+   * FIX-NUMBERING-PREFIX-1 (v5.55) + FEAT-RATEBOOK-1 (v5.70):
+   * DocType-aware duplicate number check across all 8 Phase 3 document tables.
    */
-  async getByFirmAndDocType(
+  numberExists(tx: any, firmId: string, docType: DocType, number: string): boolean {
+    if (!firmId || !number) return false;
+    const conn = getDb(tx);
+
+    switch (docType) {
+      case 'SALE':
+        return Boolean(
+          conn
+            .select({ id: saleInvoices.id })
+            .from(saleInvoices)
+            .where(
+              and(eq(saleInvoices.firmId, firmId), eq(saleInvoices.invoiceNumber, number))
+            )
+            .get()
+        );
+      case 'PURCHASE':
+        return Boolean(
+          conn
+            .select({ id: purchaseInvoices.id })
+            .from(purchaseInvoices)
+            .where(
+              and(
+                eq(purchaseInvoices.firmId, firmId),
+                eq(purchaseInvoices.invoiceNumber, number)
+              )
+            )
+            .get()
+        );
+      case 'REC':
+        return Boolean(
+          conn
+            .select({ id: payments.id })
+            .from(payments)
+            .where(and(eq(payments.firmId, firmId), eq(payments.receiptNumber, number)))
+            .get()
+        );
+      case 'CN':
+        return Boolean(
+          conn
+            .select({ id: creditNotes.id })
+            .from(creditNotes)
+            .where(and(eq(creditNotes.firmId, firmId), eq(creditNotes.cnNumber, number)))
+            .get()
+        );
+      case 'DN':
+        return Boolean(
+          conn
+            .select({ id: debitNotes.id })
+            .from(debitNotes)
+            .where(and(eq(debitNotes.firmId, firmId), eq(debitNotes.dnNumber, number)))
+            .get()
+        );
+      case 'EST':
+        return Boolean(
+          conn
+            .select({ id: estimateInvoices.id })
+            .from(estimateInvoices)
+            .where(
+              and(
+                eq(estimateInvoices.firmId, firmId),
+                eq(estimateInvoices.estimateNumber, number)
+              )
+            )
+            .get()
+        );
+      case 'BKG':
+        return Boolean(
+          conn
+            .select({ id: metalBookings.id })
+            .from(metalBookings)
+            .where(
+              and(eq(metalBookings.firmId, firmId), eq(metalBookings.bookingNumber, number))
+            )
+            .get()
+        );
+      case 'RFV':
+        return Boolean(
+          conn
+            .select({ id: payments.id })
+            .from(payments)
+            .where(
+              and(eq(payments.firmId, firmId), eq(payments.refundVoucherNumber, number))
+            )
+            .get()
+        );
+    }
+  },
+
+  /**
+   * FIX-NUMBERING-PREFIX-1 (v5.55):
+   * Returns true if any numbered document of docType already exists for this firm (locks prefix edits).
+   */
+  hasAnyDocumentForDocType(tx: any, firmId: string, docType: DocType): boolean {
+    const conn = getDb(tx);
+
+    switch (docType) {
+      case 'SALE':
+        return Boolean(
+          conn
+            .select({ id: saleInvoices.id })
+            .from(saleInvoices)
+            .where(
+              and(eq(saleInvoices.firmId, firmId), isNotNull(saleInvoices.invoiceNumber))
+            )
+            .get()
+        );
+      case 'PURCHASE':
+        return Boolean(
+          conn
+            .select({ id: purchaseInvoices.id })
+            .from(purchaseInvoices)
+            .where(
+              and(
+                eq(purchaseInvoices.firmId, firmId),
+                isNotNull(purchaseInvoices.invoiceNumber)
+              )
+            )
+            .get()
+        );
+      case 'REC':
+        return Boolean(
+          conn
+            .select({ id: payments.id })
+            .from(payments)
+            .where(and(eq(payments.firmId, firmId), isNotNull(payments.receiptNumber)))
+            .get()
+        );
+      case 'CN':
+        return Boolean(
+          conn
+            .select({ id: creditNotes.id })
+            .from(creditNotes)
+            .where(eq(creditNotes.firmId, firmId))
+            .get()
+        );
+      case 'DN':
+        return Boolean(
+          conn
+            .select({ id: debitNotes.id })
+            .from(debitNotes)
+            .where(eq(debitNotes.firmId, firmId))
+            .get()
+        );
+      case 'EST':
+        return Boolean(
+          conn
+            .select({ id: estimateInvoices.id })
+            .from(estimateInvoices)
+            .where(
+              and(
+                eq(estimateInvoices.firmId, firmId),
+                isNotNull(estimateInvoices.estimateNumber)
+              )
+            )
+            .get()
+        );
+      case 'BKG':
+        return Boolean(
+          conn
+            .select({ id: metalBookings.id })
+            .from(metalBookings)
+            .where(eq(metalBookings.firmId, firmId))
+            .get()
+        );
+      case 'RFV':
+        return Boolean(
+          conn
+            .select({ id: payments.id })
+            .from(payments)
+            .where(
+              and(eq(payments.firmId, firmId), isNotNull(payments.refundVoucherNumber))
+            )
+            .get()
+        );
+    }
+  },
+
+  /**
+   * Upserts the document prefix for (firmId, fyId, docType), bootstrapping with lastSequence = 0 if absent.
+   */
+  upsertPrefix(
+    tx: any,
+    firmId: string,
+    fyId: string,
+    docType: DocType,
+    newPrefix: string
+  ): { config: InvoiceNumberConfig; oldPrefix: string } {
+    const conn = getDb(tx);
+    const existing = this.getByFirmAndDocType(tx, firmId, fyId, docType);
+    const oldPrefix = existing?.prefix ?? this.getDefaultPrefix(tx, firmId, docType);
+    const timestamp = now();
+
+    if (existing) {
+      conn
+        .update(invoiceNumberConfig)
+        .set({ prefix: newPrefix, updatedAt: timestamp })
+        .where(eq(invoiceNumberConfig.id, existing.id))
+        .run();
+      return {
+        config: { ...existing, prefix: newPrefix, updatedAt: timestamp },
+        oldPrefix,
+      };
+    }
+
+    const created: InvoiceNumberConfig = {
+      id: Crypto.randomUUID(),
+      firmId,
+      fyId,
+      docType,
+      prefix: newPrefix,
+      lastSequence: 0,
+      allowManualOverride: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    conn.insert(invoiceNumberConfig).values(created).run();
+    return { config: created, oldPrefix };
+  },
+
+  /**
+   * Updates prefix on an existing config row (guards against locked sequence).
+   */
+  updatePrefix(tx: any, configId: string, newPrefix: string): void {
+    const conn = getDb(tx);
+    const existing = conn
+      .select()
+      .from(invoiceNumberConfig)
+      .where(eq(invoiceNumberConfig.id, configId))
+      .get() as InvoiceNumberConfig | undefined;
+
+    if (!existing) {
+      throw new Error(ERR.INVOICE_PREFIX_INVALID);
+    }
+    if (
+      existing.lastSequence > 0 ||
+      this.hasAnyDocumentForDocType(tx, existing.firmId, existing.docType)
+    ) {
+      throw new Error(ERR.INVOICE_PREFIX_LOCKED);
+    }
+
+    conn
+      .update(invoiceNumberConfig)
+      .set({ prefix: newPrefix.trim(), updatedAt: now() })
+      .where(eq(invoiceNumberConfig.id, configId))
+      .run();
+  },
+
+  /**
+   * Fetches config by (firmId, fyId, docType).
+   * Supports (firmId, fyId, docType) and (tx, firmId, fyId, docType).
+   */
+  getByFirmAndDocType(
     txOrFirmId: any,
     firmIdOrFyId: string,
     fyIdOrDocType: string,
     docTypeArg?: DocType
-  ): Promise<InvoiceNumberConfig | null> {
-    let tx: any;
-    let firmId: string;
-    let fyId: string;
-    let docType: DocType;
-
-    if (typeof txOrFirmId === 'string') {
-      tx = undefined;
-      firmId = txOrFirmId;
-      fyId = firmIdOrFyId;
-      docType = fyIdOrDocType as DocType;
-    } else {
-      tx = txOrFirmId;
-      firmId = firmIdOrFyId;
-      fyId = fyIdOrDocType;
-      docType = docTypeArg as DocType;
-    }
+  ): InvoiceNumberConfig | null {
+    const isStringFirst = typeof txOrFirmId === 'string';
+    const tx = isStringFirst ? undefined : txOrFirmId;
+    const firmId = isStringFirst ? txOrFirmId : firmIdOrFyId;
+    const fyId = isStringFirst ? firmIdOrFyId : fyIdOrDocType;
+    const docType = (isStringFirst ? fyIdOrDocType : docTypeArg) as DocType;
 
     const conn = getDb(tx);
-    const rows = conn
+    const row = conn
       .select()
       .from(invoiceNumberConfig)
       .where(
@@ -210,20 +404,15 @@ export const invoiceNumberRepository = {
           eq(invoiceNumberConfig.docType, docType)
         )
       )
-      .limit(1)
-      .all();
+      .get();
 
-    return (rows[0] as InvoiceNumberConfig) || null;
+    return (row as InvoiceNumberConfig) || null;
   },
 
   /**
    * Retrieves all sequence configs for a firm and FY.
    */
-  async getConfigsByFirmAndFy(
-    tx: any,
-    firmId: string,
-    fyId: string
-  ): Promise<InvoiceNumberConfig[]> {
+  getConfigsByFirmAndFy(tx: any, firmId: string, fyId: string): InvoiceNumberConfig[] {
     const conn = getDb(tx);
     return conn
       .select()

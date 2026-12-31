@@ -1,7 +1,8 @@
 // services/phase4/goldIntelligenceVerifyService.ts
 // Phase 4: Gold Intelligence — Verify-My-Data Implementation (Step 12)
 // Aligned with P3-FIX-4 (rounding threshold delta > 1mg), P3-FIX-1 (MELT_OUTPUT guard & terminal state),
-// REVIEW-4 (REVERSED exclusion), and DOMAIN-FIX-1 v1.7 (MELT_OUTPUT source requirement).
+// REVIEW-4 (REVERSED exclusion), DOMAIN-FIX-1 v1.7 (MELT_OUTPUT source requirement),
+// and Phase 3 v5.80 LABOUR_IN_METAL enum (with backward-compatible LABOUR_IN_GOLD support).
 
 import db, { expoDb } from '@/db/client';
 import { firms } from '@/db/schema';
@@ -40,7 +41,6 @@ export const goldIntelligenceVerifyService = {
   async runGoldIntelligenceChecks(firmId?: string): Promise<VerifyFinding[]> {
     const findings: VerifyFinding[] = [];
 
-    // Resolve firms to scan
     let allFirmIds: string[] = [];
     try {
       if (firmId) {
@@ -78,9 +78,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 2: OldMetalLot with metalSource=MELT_OUTPUT in refinery (CRITICAL — P3-FIX-1)
@@ -100,9 +98,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 3: OldMetalLot SENT_TO_MELT in CLOSED batch with no output lot (CRITICAL)
@@ -124,11 +120,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
-
-      // Note on Check 4: OldMetalLot SENT_TO_MELT with mb.status='CREATED' is HEALTHY (in-progress, not an orphan).
+      } catch {}
 
       // =======================================================================
       // CHECK 5: Refinery batch SENT but no RECEIVED after 30 days (WARNING)
@@ -148,9 +140,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 6: Refinery batch RECEIVED but not CLOSED (WARNING)
@@ -169,9 +159,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 7: Karigar issue ISSUED but no return after 30 days (WARNING — REVIEW-4)
@@ -191,12 +179,11 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
-      // CHECK 8: Karigar metal balance negative (CRITICAL — impossibility)
+      // CHECK 8: Karigar metal balance negative (Phase 4 v1.x check; supports LABOUR_IN_METAL + legacy LABOUR_IN_GOLD)
+      // Note: Will be retired when Phase 4 upgrades to v1.35+ karigar credit balance (FIX-P3-KCREDIT-1).
       // =======================================================================
       try {
         const sql8 = `
@@ -204,7 +191,8 @@ export const goldIntelligenceVerifyService = {
           type='METAL_OUT' THEN weight_mg WHEN
           type='METAL_OUT_REVERSAL' THEN -weight_mg WHEN
           type='METAL_IN' THEN -weight_mg WHEN
-          type='LABOUR_IN_GOLD' THEN -weight_mg ELSE 0 END) as
+          type IN ('LABOUR_IN_METAL','LABOUR_IN_GOLD') THEN -weight_mg WHEN
+          type IN ('METAL_CREDIT_PAID_FINE','METAL_CREDIT_PAID_CASH') THEN weight_mg ELSE 0 END) as
           balance FROM karigar_ledger WHERE firm_id=? GROUP BY
           karigar_id HAVING balance < 0
         `;
@@ -217,9 +205,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 9: Melt batch CREATED but not CLOSED after 7 days (WARNING)
@@ -239,9 +225,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 10: Fine balance negative (CRITICAL)
@@ -256,9 +240,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 11: Refinery batch lot shares sum differs by > 1mg (WARNING — P3-FIX-4)
@@ -280,32 +262,28 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
-      // CHECK 12: KarigarIssue CLOSED but no LABOUR_IN_GOLD entry (WARNING)
+      // CHECK 12: KarigarIssue CLOSED but no LABOUR_IN_METAL / LABOUR_IN_GOLD entry (WARNING)
       // =======================================================================
       try {
         const sql12 = `
           SELECT ki.id FROM karigar_issues ki WHERE ki.firm_id=?
           AND ki.status='CLOSED' AND NOT EXISTS (SELECT 1 FROM
           karigar_ledger kl WHERE kl.karigar_id=ki.karigar_id AND
-          kl.type='LABOUR_IN_GOLD')
+          kl.type IN ('LABOUR_IN_METAL','LABOUR_IN_GOLD'))
         `;
         const missingLabourGoldIssues = queryAllRaw(sql12, [fid]);
         for (const row of missingLabourGoldIssues) {
           findings.push({
             severity: 'WARNING',
             check: ERR.KARIGAR_ISSUE_CLOSED_NO_LABOUR_IN_GOLD,
-            detail: `Karigar issue ${row.id} is CLOSED but has no LABOUR_IN_GOLD entry recorded.`,
+            detail: `Karigar issue ${row.id} is CLOSED but has no LABOUR_IN_METAL entry recorded.`,
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
 
       // =======================================================================
       // CHECK 13: KarigarIssue linked to old_metal_lot where metalSource != 'MELT_OUTPUT' (CRITICAL — DOMAIN-FIX-1 v1.7)
@@ -325,9 +303,7 @@ export const goldIntelligenceVerifyService = {
             firmId: fid,
           });
         }
-      } catch {
-        // Fallback if table unavailable in isolated environments
-      }
+      } catch {}
     }
 
     return findings;

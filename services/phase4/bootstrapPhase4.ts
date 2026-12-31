@@ -1,5 +1,5 @@
 // services/phase4/bootstrapPhase4.ts
-// Phase 4 FY Close Hook Registration (GAP-FY-HOOK-TYPE v1.8)
+// Phase 4 FY Close Hook Registration (GAP-FY-HOOK-TYPE v1.8, aligned with Phase 3 v5.80)
 //
 // HOOK REGISTRATION ORDER IN bootstrapDatabase() IS MANDATORY:
 // 1. Phase 4 registers karigar + refinery balance hook (reads from karigar_ledger, refinery_batches)
@@ -24,7 +24,8 @@ export function registerPhase4FYCloseHook(force: boolean = false): void {
   }
 
   registerFYCloseHook((tx, firmId, _fyId): FYCloseHookResult => {
-    const k = karigarLedgerRepository.getMetalBalance(firmId, tx);
+    const byMetal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, undefined, tx);
+    const k = byMetal.GOLD + byMetal.SILVER;
     const batches = refineryBatchRepository.listBatches(tx, firmId);
     const r = batches
       .filter((b: any) => b.status === 'SENT' || b.status === 'RECEIVED')

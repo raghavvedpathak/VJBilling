@@ -257,13 +257,16 @@ export async function createBackup(
       sequenceCounters: payload.sequenceCounters ?? [],
       bisLogos: payload.bisLogos ?? [],
 
-      // Phase 3
+      // Phase 3 (all Phase 3 v5.80 tables including rate_engine_config & bookings)
       customers: payload.customers ?? [],
       suppliers: payload.suppliers ?? [],
-      karigar: payload.karigar ?? [],
+      karigar: payload.karigars ?? payload.karigar ?? [],
       karigar_ledger: payload.karigar_ledger ?? payload.karigarLedger ?? [],
       bank_accounts: payload.bank_accounts ?? payload.bankAccounts ?? [],
       invoice_number_config: payload.invoice_number_config ?? payload.invoiceNumberConfig ?? [],
+      rate_engine_config: payload.rate_engine_config ?? payload.rateEngineConfig ?? [],
+      metal_bookings: payload.metal_bookings ?? payload.metalBookings ?? [],
+      metal_booking_events: payload.metal_booking_events ?? payload.metalBookingEvents ?? [],
       tax_groups: payload.tax_groups ?? payload.taxGroups ?? [],
       tax_rates: payload.tax_rates ?? payload.taxRates ?? [],
       tax_group_components: payload.tax_group_components ?? payload.taxGroupComponents ?? [],

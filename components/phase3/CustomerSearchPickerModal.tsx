@@ -19,7 +19,6 @@ import {
   ScrollView,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
-import { GlassButton } from '@/components/ui/Glass';
 import { customerService } from '@/services/phase3/customerService';
 import { Customer } from '@/types/phase3/phase3.types';
 import {
@@ -30,11 +29,8 @@ import {
   Phone,
   MapPin,
   Building2,
-  CheckCircle2,
-  Zap,
   Users,
   ChevronRight,
-  Sparkles,
   ArrowLeft,
   Check,
 } from 'lucide-react-native';
@@ -103,7 +99,6 @@ export function CustomerSearchPickerModal({
   const [query, setQuery] = useState('');
   const [allCustomers, setAllCustomers] = useState<Customer[]>([]);
   const [isLoadingCustomers, setIsLoadingCustomers] = useState(false);
-  const [isSearching, setIsSearching] = useState(false);
   const [showQuickAdd, setShowQuickAdd] = useState(false);
 
   // Quick Add Form States
@@ -165,36 +160,14 @@ export function CustomerSearchPickerModal({
     onClose();
   };
 
-  // 1-Tap Counter Walk-in / Cash Customer Fast Select
-  const handleSelectWalkIn = async () => {
+  // Open Quick-Add form (FIX-P3-CUSTREQ-1: every sale requires a named customer; no shared placeholder)
+  const handleOpenQuickAdd = () => {
     try {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
-
-    const walkIn = allCustomers.find(
-      (c) =>
-        c.name.toLowerCase() === 'walk-in customer' ||
-        c.name.toLowerCase() === 'counter cash' ||
-        c.name.toLowerCase() === 'cash customer'
-    );
-
-    if (walkIn) {
-      handleSelect(walkIn);
-      return;
-    }
-
-    // Auto-provision standard walk-in customer for this firm
-    setIsLoadingCustomers(true);
-    try {
-      const created = await customerService.createCustomer({
-        firmId,
-        name: 'Walk-in Customer',
-      });
-      handleSelect(created);
-    } catch (err: any) {
-      Alert.alert('Error', getUserFriendlyErrorMessage(err));
-    } finally {
-      setIsLoadingCustomers(false);
+    setShowQuickAdd(true);
+    if (query.trim().length > 0) {
+      setNewName(query.trim());
     }
   };
 
@@ -208,16 +181,16 @@ export function CustomerSearchPickerModal({
       const created = await customerService.createCustomer({
         firmId,
         name: newName.trim(),
-        mobile: newMobile.trim() || undefined,
-        gstin: newGstin.trim() || undefined,
-        address: newAddress.trim() || undefined,
+        mobile: newMobile.trim() || null,
+        gstin: newGstin.trim().toUpperCase() || null,
+        address: newAddress.trim() || null,
       });
       try {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       } catch {}
       onSelectCustomer(created);
       onClose();
-    } catch (err: any) {
+    } catch (err) {
       Alert.alert('Customer Error', getUserFriendlyErrorMessage(err));
     } finally {
       setIsSubmitting(false);
@@ -300,7 +273,7 @@ export function CustomerSearchPickerModal({
                 <Text style={[s.modalSubtitle, { color: colors.textSecondary }]} numberOfLines={1}>
                   {showQuickAdd
                     ? 'Enter name, phone and optional GST details'
-                    : 'Search existing accounts or select counter walk-in'}
+                    : 'Search existing accounts or register a new customer'}
                 </Text>
               </View>
             </View>
@@ -342,7 +315,6 @@ export function CustomerSearchPickerModal({
                       <X size={16} color={colors.textSecondary} />
                     </TouchableOpacity>
                   )}
-                  {isSearching && <ActivityIndicator size="small" color="#059669" />}
                 </View>
 
                 <TouchableOpacity
@@ -362,7 +334,7 @@ export function CustomerSearchPickerModal({
                 </TouchableOpacity>
               </View>
 
-              {/* Top Action Tile: 1-Tap Counter Walk-in (Only shown when not deeply filtering) */}
+              {/* Quick-Add Customer Prompt (FIX-P3-CUSTREQ-1: named customer required per sale) */}
               {query.trim().length === 0 && (
                 <TouchableOpacity
                   style={[
@@ -373,22 +345,17 @@ export function CustomerSearchPickerModal({
                     },
                   ]}
                   activeOpacity={0.8}
-                  onPress={handleSelectWalkIn}
+                  onPress={handleOpenQuickAdd}
                 >
                   <View style={s.walkInIconBox}>
-                    <Zap size={18} color="#FFFFFF" />
+                    <UserPlus size={18} color="#FFFFFF" />
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Text style={[s.walkInTitle, { color: colors.text }]}>
-                        Counter Walk-in / Cash Customer
-                      </Text>
-                      <View style={s.walkInTag}>
-                        <Text style={s.walkInTagText}>FAST BILL</Text>
-                      </View>
-                    </View>
+                    <Text style={[s.walkInTitle, { color: colors.text }]}>
+                      Quick-Add Walk-in Customer
+                    </Text>
                     <Text style={[s.walkInSubtitle, { color: colors.textSecondary }]}>
-                      Standard retail sale without registering a permanent party
+                      Save buyer name (plus optional mobile, address, GSTIN) before billing
                     </Text>
                   </View>
                   <ChevronRight size={18} color="#059669" />

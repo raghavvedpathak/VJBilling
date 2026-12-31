@@ -1,5 +1,8 @@
-// components/SettleMetalModal.tsx — Step 3 / v4.7 Metal-to-Money Settlement Modal
-// Settle outstanding fine metal balance as money at a shop-owner-entered bhav rate.
+// components/phase3/SettleMetalModal.tsx — Step 3B / 3C Karigar Settlement & Mixed Payment Modal (v5.80)
+// FIX-P3-KMETAL-1 (v5.75): Separate GOLD and SILVER balances (never combined).
+// FIX-P3-KCREDIT-1 (v5.74): Negative balance displayed as "Karigar credit" (cannot be settled as money).
+// FIX-P3-CASHREG-1 (v5.73): Requires moneyMode + bankAccountId (for BANK/UPI) when cash/labour > 0.
+// FIX-P3-MGINPUT-1 (v5.79): Grams converted via Math.round(grams * 1000) before calling services.
 
 import React, { useState, useEffect } from 'react';
 import {
@@ -16,27 +19,41 @@ import {
   Platform,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
-import { Karigar } from '@/types/phase3/phase3.types';
+import {
+  BankAccount,
+  Karigar,
+  KarigarLedgerEntry,
+  MetalType,
+  PaymentMode,
+} from '@/types/phase3/phase3.types';
 import { karigarMasterService } from '@/services/phase3/karigarMasterService';
+import { bankAccountService } from '@/services/phase3/bankAccountService';
 import { getThemeColors } from '@/constants/theme';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { getCurrencySymbol } from '@/utils/currency';
 import { X, Scale, Coins, CheckCircle2 } from 'lucide-react-native';
 
-interface SettleMetalModalProps {
+export interface SettleMetalModalProps {
   visible: boolean;
   onClose: () => void;
   karigar: Karigar | null;
-  currentMetalBalanceMg: number;
+  fineBalances: { GOLD: number; SILVER: number };
   onSuccess: () => void;
+}
+
+const PAYMENT_MODES: readonly PaymentMode[] = ['CASH', 'BANK', 'UPI'];
+
+function formatFineLabel(mg: number): string {
+  const grams = (Math.abs(mg) / 1000).toFixed(3);
+  return mg < 0 ? `Karigar credit: ${grams} g` : `${grams} g`;
 }
 
 export function SettleMetalModal({
   visible,
   onClose,
   karigar,
-  currentMetalBalanceMg,
+  fineBalances,
   onSuccess,
 }: SettleMetalModalProps) {
   const currencySymbol = getCurrencySymbol();
@@ -55,45 +72,65 @@ export function SettleMetalModal({
   const [settleGramsText, setSettleGramsText] = useState('');
   const [ratePerGramRupees, setRatePerGramRupees] = useState('');
   const [cashRupeesText, setCashRupeesText] = useState('');
+  const [moneyMode, setMoneyMode] = useState<PaymentMode>('CASH');
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string | null>(null);
   const [refId, setRefId] = useState('');
-  const [metalOutEntries, setMetalOutEntries] = useState<any[]>([]);
+  const [metalOutEntries, setMetalOutEntries] = useState<KarigarLedgerEntry[]>([]);
   const [isLoadingEntries, setIsLoadingEntries] = useState(false);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
-    if (visible && karigar) {
-      // Default to settling entire outstanding fine metal balance
-      const defaultGrams = Math.max(0, currentMetalBalanceMg / 1000);
-      setSettleGramsText(defaultGrams > 0 ? defaultGrams.toFixed(3) : '');
-      setRatePerGramRupees('');
-      setCashRupeesText('');
-      setNotes('');
-      setIsLoadingEntries(true);
+    if (!visible || !karigar) return;
 
-      karigarMasterService
-        .getKarigarLedgerEntries(karigar.firmId, karigar.id)
-        .then((entries) => {
-          const issues = entries.filter((e) => e.type === 'METAL_OUT');
-          setMetalOutEntries(issues);
-          if (issues.length > 0) {
-            setRefId(issues[issues.length - 1].id);
-          } else {
-            setRefId('');
-          }
-        })
-        .catch((err) => {
-          console.warn('[SettleMetalModal] Error loading METAL_OUT entries:', err);
-        })
-        .finally(() => {
-          setIsLoadingEntries(false);
-        });
-    }
-  }, [visible, karigar, currentMetalBalanceMg]);
+    setSettleGramsText('');
+    setRatePerGramRupees('');
+    setCashRupeesText('');
+    setMoneyMode('CASH');
+    setNotes('');
+    setIsLoadingEntries(true);
+
+    Promise.all([
+      karigarMasterService.getKarigarLedgerEntries(karigar.firmId, karigar.id),
+      bankAccountService.listBankAccounts(karigar.firmId),
+    ])
+      .then(([entries, banks]) => {
+        const issues = entries.filter(
+          (e) => e.type === 'METAL_OUT' && (e.metal === 'GOLD' || e.metal === 'SILVER')
+        );
+        setMetalOutEntries(issues);
+        if (issues.length > 0) {
+          const latest = issues[issues.length - 1];
+          setRefId(latest.id);
+          const metalKey = latest.metal as MetalType;
+          const avail = Math.max(0, fineBalances[metalKey] ?? 0);
+          setSettleGramsText(avail > 0 ? (avail / 1000).toFixed(3) : '');
+        } else {
+          setRefId('');
+        }
+
+        setBankAccounts(banks);
+        const defaultBank = banks.find((b) => b.isDefault === 1) ?? banks[0] ?? null;
+        setSelectedBankAccountId(defaultBank?.id ?? null);
+      })
+      .catch((err) => {
+        console.warn('[SettleMetalModal] Error loading modal data:', err);
+      })
+      .finally(() => {
+        setIsLoadingEntries(false);
+      });
+  }, [visible, karigar, fineBalances.GOLD, fineBalances.SILVER]);
 
   if (!karigar) return null;
 
-  const currentFineGrams = (currentMetalBalanceMg / 1000).toFixed(3);
+  const selectedEntry = metalOutEntries.find((m) => m.id === refId.trim()) ?? null;
+  const selectedMetal: MetalType =
+    selectedEntry?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
+  const selectedMetalBalanceMg = fineBalances[selectedMetal] ?? 0;
+  const maxSettleableMg = Math.max(0, selectedMetalBalanceMg);
+  const maxSettleableGrams = (maxSettleableMg / 1000).toFixed(3);
+
   const settleGrams = parseFloat(settleGramsText) || 0;
   const settleMg = Math.round(settleGrams * 1000);
   const rateRupees = parseFloat(ratePerGramRupees) || 0;
@@ -109,50 +146,63 @@ export function SettleMetalModal({
 
   const hasMetal = settleMg > 0;
   const hasCash = cashPaise > 0;
-  const isExceeding = settleMg > currentMetalBalanceMg;
-  const isValidMetal = !hasMetal || (ratePaise > 0 && !isExceeding && refId.trim().length > 0);
-  const isValid = (hasMetal || hasCash) && isValidMetal;
+  const isExceeding = hasMetal && settleMg > maxSettleableMg;
+  const isValidMetal =
+    !hasMetal || (Boolean(selectedEntry) && ratePaise > 0 && !isExceeding);
+  const isValidBank =
+    !hasCash || moneyMode === 'CASH' || Boolean(selectedBankAccountId);
+  const isValid = (hasMetal || hasCash) && isValidMetal && isValidBank;
 
   const handleSettle = async () => {
     if (!isValid) return;
 
     setIsSubmitting(true);
     try {
-      const isMixed = hasMetal && hasCash;
+      const paymentDate = new Date().toISOString().slice(0, 10);
       await karigarMasterService.recordKarigarMixedPayment({
         firmId: karigar.firmId,
         karigarId: karigar.id,
-        paymentDate: new Date().toISOString(),
+        paymentDate,
         fineWeightMg: settleMg,
-        ratePaisePerGram: hasMetal ? ratePaise : 0,
         moneyAmountPaise: cashPaise,
-        linkedMetalEntryId: hasMetal ? refId.trim() : undefined,
-        linkedJobWorkId: refId.trim() || undefined,
-        notes: notes.trim() || undefined,
+        ...(hasMetal
+          ? {
+              ratePaisePerGram: ratePaise,
+              linkedMetalEntryId: refId.trim(),
+            }
+          : {}),
+        ...(hasCash
+          ? {
+              moneyMode,
+              bankAccountId: moneyMode === 'CASH' ? null : selectedBankAccountId,
+            }
+          : {}),
+        ...(refId.trim() ? { linkedJobWorkId: refId.trim() } : {}),
+        ...(notes.trim() ? { notes: notes.trim() } : {}),
       });
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      if (isMixed) {
+      if (hasMetal && hasCash) {
         Alert.alert(
           'Mixed Payment Recorded',
-          `Successfully settled ${(settleMg / 1000).toFixed(3)}g fine metal (${currencySymbol}${totalRupees}) and recorded ${currencySymbol}${cashRupees.toLocaleString('en-IN')} cash labour payment.`
+          `Settled ${(settleMg / 1000).toFixed(3)} g fine ${selectedMetal} (${currencySymbol}${totalRupees}) and paid ${currencySymbol}${cashRupees.toLocaleString('en-IN')} (${moneyMode}).`
         );
       } else if (hasMetal) {
         Alert.alert(
           'Settlement Complete',
-          `Successfully settled ${(settleMg / 1000).toFixed(3)}g fine metal into ${currencySymbol}${totalRupees} payable cash.`
+          `Settled ${(settleMg / 1000).toFixed(3)} g fine ${selectedMetal} into ${currencySymbol}${totalRupees}.`
         );
       } else {
         Alert.alert(
           'Labour Payment Complete',
-          `Successfully recorded ${currencySymbol}${cashRupees.toLocaleString('en-IN')} cash labour payment.`
+          `Recorded ${currencySymbol}${cashRupees.toLocaleString('en-IN')} (${moneyMode}) labour payment.`
         );
       }
       onSuccess();
       onClose();
-    } catch (err: any) {
+    } catch (err) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Alert.alert('Payment Failed', getUserFriendlyErrorMessage(err?.message));
+      Alert.alert('Payment Failed', getUserFriendlyErrorMessage(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -164,46 +214,125 @@ export function SettleMetalModal({
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.modalOverlay}
       >
-        <View style={[styles.modalCard, { backgroundColor: themeColors.surface, borderColor: themeColors.border }]}>
+        <View
+          style={[
+            styles.modalCard,
+            { backgroundColor: themeColors.surface, borderColor: themeColors.border },
+          ]}
+        >
           {/* Header */}
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.modalTitle, { color: themeColors.text }]}>Settle Metal as Money</Text>
+              <Text style={[styles.modalTitle, { color: themeColors.text }]}>
+                Settle Metal / Pay Labour
+              </Text>
               <Text style={[styles.modalSubtitle, { color: themeColors.textSecondary }]}>
                 {karigar.name} {karigar.speciality ? `• ${karigar.speciality}` : ''}
               </Text>
             </View>
-            <TouchableOpacity onPress={onClose} style={[styles.closeBtn, { backgroundColor: themeColors.border }]}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={[styles.closeBtn, { backgroundColor: themeColors.border }]}
+            >
               <X size={20} color={themeColors.text} />
             </TouchableOpacity>
           </View>
 
           <ScrollView style={styles.body} keyboardShouldPersistTaps="handled">
-            {/* Outstanding Summary Banner */}
-            <View style={[styles.balanceBanner, { backgroundColor: '#F59E0B15', borderColor: '#F59E0B40' }]}>
+            {/* Separate GOLD & SILVER Outstanding Banners (FIX-P3-KMETAL-1) */}
+            <View
+              style={[
+                styles.balanceBanner,
+                { backgroundColor: '#F59E0B15', borderColor: '#F59E0B40' },
+              ]}
+            >
               <Scale size={20} color="#F59E0B" />
               <View style={{ marginLeft: 12, flex: 1 }}>
-                <Text style={styles.bannerLabel}>Outstanding Fine Metal</Text>
-                <Text style={styles.bannerValue}>{currentFineGrams} g Fine Gold</Text>
+                <Text style={styles.bannerLabel}>Outstanding Fine Metal (Per Metal)</Text>
+                <Text style={styles.bannerValue}>GOLD: {formatFineLabel(fineBalances.GOLD)}</Text>
+                <Text style={styles.bannerSubValue}>
+                  SILVER: {formatFineLabel(fineBalances.SILVER)}
+                </Text>
               </View>
+            </View>
+
+            {/* Linked METAL_OUT Entry Selector */}
+            <View style={styles.inputGroup}>
+              <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
+                Linked Metal Issue (METAL_OUT Voucher) {hasMetal ? '*' : '(Optional)'}
+              </Text>
+              {isLoadingEntries ? (
+                <ActivityIndicator size="small" color={themeColors.primary} style={{ marginVertical: 8 }} />
+              ) : metalOutEntries.length > 0 ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 6 }}>
+                  {metalOutEntries.map((m) => {
+                    const isSelected = refId === m.id;
+                    return (
+                      <TouchableOpacity
+                        key={m.id}
+                        onPress={() => {
+                          setRefId(m.id);
+                          const mKey = m.metal === 'SILVER' ? 'SILVER' : 'GOLD';
+                          const avail = Math.max(0, fineBalances[mKey] ?? 0);
+                          setSettleGramsText(avail > 0 ? (avail / 1000).toFixed(3) : '');
+                        }}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 8,
+                          marginRight: 8,
+                          borderWidth: 1,
+                          borderColor: isSelected ? themeColors.primary : themeColors.border,
+                          backgroundColor: isSelected
+                            ? `${themeColors.primary}20`
+                            : themeColors.background,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: isSelected ? '700' : '400',
+                            color: isSelected ? themeColors.primary : themeColors.text,
+                          }}
+                        >
+                          {m.metal} {(m.weightMg / 1000).toFixed(2)}g ({m.purityPct}%) —{' '}
+                          {m.id.slice(0, 8)}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              ) : (
+                <Text style={styles.helperWarning}>
+                  No METAL_OUT issue entries found for this karigar. You can still record a labour
+                  payment below.
+                </Text>
+              )}
             </View>
 
             {/* Settle Weight Input */}
             <View style={styles.inputGroup}>
               <View style={styles.labelRow}>
-                <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
-                  Fine Weight to Settle (Grams)
+                <Text style={[styles.inputLabel, { color: themeColors.textSecondary, marginBottom: 0 }]}>
+                  Fine {selectedMetal} Weight to Settle (Grams)
                 </Text>
                 <TouchableOpacity
-                  onPress={() => {
-                    const maxG = Math.max(0, currentMetalBalanceMg / 1000);
-                    setSettleGramsText(maxG.toFixed(3));
-                  }}
+                  onPress={() => setSettleGramsText(maxSettleableGrams)}
                 >
-                  <Text style={[styles.maxLink, { color: themeColors.primary }]}>Max ({currentFineGrams}g)</Text>
+                  <Text style={[styles.maxLink, { color: themeColors.primary }]}>
+                    Max ({maxSettleableGrams}g)
+                  </Text>
                 </TouchableOpacity>
               </View>
-              <View style={[styles.inputBox, { backgroundColor: themeColors.background, borderColor: isExceeding ? '#EF4444' : themeColors.border }]}>
+              <View
+                style={[
+                  styles.inputBox,
+                  {
+                    backgroundColor: themeColors.background,
+                    borderColor: isExceeding ? '#EF4444' : themeColors.border,
+                  },
+                ]}
+              >
                 <TextInput
                   style={[styles.textInput, { color: themeColors.text }]}
                   placeholder="0.000"
@@ -216,7 +345,9 @@ export function SettleMetalModal({
               </View>
               {isExceeding && (
                 <Text style={styles.errorText}>
-                  Exceeds outstanding fine balance of {currentFineGrams}g
+                  {selectedMetalBalanceMg <= 0
+                    ? `No positive ${selectedMetal} balance to settle (use Pay Karigar Metal Credit for credits).`
+                    : `Exceeds outstanding ${selectedMetal} balance of ${maxSettleableGrams}g`}
                 </Text>
               )}
             </View>
@@ -226,8 +357,15 @@ export function SettleMetalModal({
               <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
                 Agreed Bhav Rate ({currencySymbol} per Gram)
               </Text>
-              <View style={[styles.inputBox, { backgroundColor: themeColors.background, borderColor: themeColors.border }]}>
-                <Text style={[styles.currencyPrefix, { color: themeColors.textSecondary }]}>{currencySymbol}</Text>
+              <View
+                style={[
+                  styles.inputBox,
+                  { backgroundColor: themeColors.background, borderColor: themeColors.border },
+                ]}
+              >
+                <Text style={[styles.currencyPrefix, { color: themeColors.textSecondary }]}>
+                  {currencySymbol}
+                </Text>
                 <TextInput
                   style={[styles.textInput, { color: themeColors.text }]}
                   placeholder="e.g. 7200"
@@ -241,78 +379,46 @@ export function SettleMetalModal({
             </View>
 
             {/* Calculated Payable Box */}
-            <View style={[styles.calculatedCard, { backgroundColor: '#10B98115', borderColor: '#10B98140' }]}>
-              <Coins size={22} color="#10B981" />
-              <View style={{ marginLeft: 12, flex: 1 }}>
-                <Text style={styles.calculatedLabel}>Converted Money Payable</Text>
-                <Text style={styles.calculatedAmount}>{currencySymbol} {totalRupees}</Text>
-                <Text style={styles.calculatedSub}>
-                  ({(settleMg / 1000).toFixed(3)}g × {currencySymbol}{rateRupees.toLocaleString('en-IN')}/g)
-                </Text>
-              </View>
-            </View>
-
-            {/* Linked METAL_OUT Entry Reference */}
-            <View style={styles.inputGroup}>
-              <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
-                Linked Metal Issue (METAL_OUT Voucher ID) *
-              </Text>
-              {metalOutEntries.length > 0 ? (
-                <View style={{ marginBottom: 6 }}>
-                  <Text style={{ fontSize: 12, color: themeColors.textSecondary, marginBottom: 4 }}>
-                    Available Metal Issues:
+            {hasMetal && (
+              <View
+                style={[
+                  styles.calculatedCard,
+                  { backgroundColor: '#10B98115', borderColor: '#10B98140' },
+                ]}
+              >
+                <Coins size={22} color="#10B981" />
+                <View style={{ marginLeft: 12, flex: 1 }}>
+                  <Text style={styles.calculatedLabel}>
+                    Converted {selectedMetal} Settlement Value
                   </Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row' }}>
-                    {metalOutEntries.map((m) => {
-                      const isSelected = refId === m.id;
-                      return (
-                        <TouchableOpacity
-                          key={m.id}
-                          onPress={() => setRefId(m.id)}
-                          style={{
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                            borderRadius: 8,
-                            marginRight: 8,
-                            borderWidth: 1,
-                            borderColor: isSelected ? themeColors.primary : themeColors.border,
-                            backgroundColor: isSelected ? `${themeColors.primary}20` : themeColors.background,
-                          }}
-                        >
-                          <Text style={{ fontSize: 12, fontWeight: isSelected ? '700' : '400', color: isSelected ? themeColors.primary : themeColors.text }}>
-                            {(m.weightMg / 1000).toFixed(2)}g ({m.purityPct}%) — {m.id.slice(0, 8)}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </ScrollView>
+                  <Text style={styles.calculatedAmount}>
+                    {currencySymbol} {totalRupees}
+                  </Text>
+                  <Text style={styles.calculatedSub}>
+                    ({(settleMg / 1000).toFixed(3)}g × {currencySymbol}
+                    {rateRupees.toLocaleString('en-IN')}/g)
+                  </Text>
                 </View>
-              ) : (
-                <Text style={{ fontSize: 12, color: '#EF4444', marginBottom: 4 }}>
-                  No METAL_OUT issue entries found for this karigar.
-                </Text>
-              )}
-              <View style={[styles.inputBox, { backgroundColor: themeColors.background, borderColor: themeColors.border }]}>
-                <TextInput
-                  style={[styles.textInput, { color: themeColors.text }]}
-                  placeholder="ID of METAL_OUT issue entry"
-                  placeholderTextColor={themeColors.textSecondary}
-                  value={refId}
-                  onChangeText={setRefId}
-                />
               </View>
-            </View>
+            )}
 
             {/* Additional Cash / Labour Payment (Step 3C) */}
             <View style={styles.inputGroup}>
               <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
-                Additional Cash / Labour Payment (Optional)
+                Labour Payment Amount (Optional)
               </Text>
-              <View style={[styles.inputBox, { backgroundColor: themeColors.background, borderColor: themeColors.border }]}>
-                <Text style={[styles.currencyPrefix, { color: themeColors.textSecondary }]}>{currencySymbol}</Text>
+              <View
+                style={[
+                  styles.inputBox,
+                  { backgroundColor: themeColors.background, borderColor: themeColors.border },
+                ]}
+              >
+                <Text style={[styles.currencyPrefix, { color: themeColors.textSecondary }]}>
+                  {currencySymbol}
+                </Text>
                 <TextInput
                   style={[styles.textInput, { color: themeColors.text }]}
-                  placeholder="e.g. 2000 (for mixed or cash-only payment)"
+                  placeholder="e.g. 2000 (mixed or labour-only payment)"
                   placeholderTextColor={themeColors.textSecondary}
                   keyboardType="numeric"
                   value={cashRupeesText}
@@ -321,14 +427,106 @@ export function SettleMetalModal({
               </View>
             </View>
 
+            {/* Payment Mode & Bank Selector (FIX-P3-CASHREG-1) */}
+            {hasCash && (
+              <View style={styles.inputGroup}>
+                <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
+                  Payment Mode *
+                </Text>
+                <View style={styles.modeRow}>
+                  {PAYMENT_MODES.map((m) => {
+                    const selected = moneyMode === m;
+                    return (
+                      <TouchableOpacity
+                        key={m}
+                        onPress={() => setMoneyMode(m)}
+                        style={[
+                          styles.modePill,
+                          {
+                            borderColor: selected ? themeColors.primary : themeColors.border,
+                            backgroundColor: selected
+                              ? `${themeColors.primary}20`
+                              : themeColors.background,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: selected ? '800' : '600',
+                            color: selected ? themeColors.primary : themeColors.text,
+                          }}
+                        >
+                          {m}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                {(moneyMode === 'BANK' || moneyMode === 'UPI') && (
+                  <View style={{ marginTop: 8 }}>
+                    {bankAccounts.length === 0 ? (
+                      <Text style={styles.errorText}>
+                        Add a firm bank account in Settings before selecting {moneyMode}.
+                      </Text>
+                    ) : (
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                        {bankAccounts.map((b) => {
+                          const selected = selectedBankAccountId === b.id;
+                          return (
+                            <TouchableOpacity
+                              key={b.id}
+                              onPress={() => setSelectedBankAccountId(b.id)}
+                              style={[
+                                styles.bankPill,
+                                {
+                                  borderColor: selected ? themeColors.primary : themeColors.border,
+                                  backgroundColor: selected
+                                    ? `${themeColors.primary}20`
+                                    : themeColors.background,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: selected ? '700' : '500',
+                                  color: selected ? themeColors.primary : themeColors.text,
+                                }}
+                              >
+                                {b.bankName} (••••{b.accountNumber.slice(-4)})
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                    )}
+                  </View>
+                )}
+              </View>
+            )}
+
             {/* Notes */}
             <View style={styles.inputGroup}>
               <Text style={[styles.inputLabel, { color: themeColors.textSecondary }]}>
                 Notes (Optional)
               </Text>
-              <View style={[styles.inputBox, { backgroundColor: themeColors.background, borderColor: themeColors.border, height: 72 }]}>
+              <View
+                style={[
+                  styles.inputBox,
+                  {
+                    backgroundColor: themeColors.background,
+                    borderColor: themeColors.border,
+                    height: 72,
+                  },
+                ]}
+              >
                 <TextInput
-                  style={[styles.textInput, { color: themeColors.text, height: 60, textAlignVertical: 'top' }]}
+                  style={[
+                    styles.textInput,
+                    { color: themeColors.text, height: 60, textAlignVertical: 'top' },
+                  ]}
                   placeholder="Payment / settlement notes..."
                   placeholderTextColor={themeColors.textSecondary}
                   multiline
@@ -366,8 +564,8 @@ export function SettleMetalModal({
                     {hasMetal && hasCash
                       ? 'Confirm Mixed Payment'
                       : hasMetal
-                      ? 'Confirm Settlement'
-                      : 'Confirm Labour Payment'}
+                        ? 'Confirm Settlement'
+                        : 'Confirm Labour Payment'}
                   </Text>
                 </>
               )}
@@ -431,10 +629,21 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   bannerValue: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
     color: '#B45309',
     marginTop: 2,
+  },
+  bannerSubValue: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#92400E',
+    marginTop: 1,
+  },
+  helperWarning: {
+    fontSize: 12,
+    color: '#B45309',
+    marginBottom: 4,
   },
   inputGroup: {
     marginBottom: 14,
@@ -504,6 +713,24 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#065F46',
     marginTop: 2,
+  },
+  modeRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  modePill: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  bankPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    marginRight: 8,
   },
   footer: {
     flexDirection: 'row',

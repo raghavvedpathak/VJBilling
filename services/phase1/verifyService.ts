@@ -1,5 +1,6 @@
 // services/phase1/verifyService.ts — Phase 1 v8.0 & Phase 2–4 Canonical Implementation
-// Implements G63, FIX-VSEC-2, FIX-V740-7 (rowid continuity check), FIX-V742-1 (Safe Mode clear guard), FIX-V743-3 (no duplicate Safe Mode activation)
+// Implements G63, FIX-VSEC-2, FIX-V740-7 (rowid continuity check), FIX-V742-1 (Safe Mode clear guard),
+// FIX-V743-3 (no duplicate Safe Mode activation), and INFO finding severity (Phase 2 & Phase 3 FIX-P3-REFUNDSAFE-1).
 
 import { db } from '@/db/client';
 import { eq, lt, and, isNotNull, notInArray, sql } from 'drizzle-orm';
@@ -17,16 +18,16 @@ import { verifyStore } from '@/store/phase1/verifyStore';
 import { clearVerifyCache, writeVerifyCache } from '@/utils/verifyCache';
 import { now } from '@/utils/now';
 import { SCHEMA_VERSION } from '@/constants';
-import { ERR } from '@/constants/errorCodes';
 import { inventoryVerifyService } from '@/services/phase2/inventoryVerifyService';
 import { inventoryVerifyRepository } from '@/repositories/phase2/inventoryVerifyRepository';
 import { billingVerifyService } from '@/services/phase3/billingVerifyService';
 import { goldIntelligenceVerifyService } from '@/services/phase4/goldIntelligenceVerifyService';
 
 export type VerifyStatus = 'HEALTHY' | 'WARNING' | 'CRITICAL';
+export type VerifySeverity = 'INFO' | VerifyStatus;
 
 export interface VerifyFinding {
-  severity: VerifyStatus;
+  severity: VerifySeverity;
   check: string;
   detail: string;
   firmId?: string;
@@ -191,7 +192,7 @@ export const verifyService = {
       if (!settingsRow || settingsRow.length === 0) {
         findings.push({
           severity: 'WARNING',
-          check: ERR.MISSING_SETTINGS || 'MISSING_SETTINGS',
+          check: 'MISSING_SETTINGS',
           detail: 'App settings row (id=1) is missing. Default configuration required.',
         });
       }
@@ -204,7 +205,7 @@ export const verifyService = {
         for (const dup of dupHuids) {
           findings.push({
             severity: 'CRITICAL',
-            check: ERR.DUPLICATE_HUID || 'DUPLICATE_HUID',
+            check: 'DUPLICATE_HUID',
             detail: `Duplicate HUID detected: '${dup.huid}' appears on ${dup.count} items across the database.`,
           });
         }
@@ -257,7 +258,7 @@ export const verifyService = {
                 ? 'CRITICAL'
                 : issue.severity === 'WARNING'
                   ? 'WARNING'
-                  : 'HEALTHY',
+                  : 'INFO',
             check: issue.code,
             detail: issue.message,
             firmId: fid,
@@ -281,7 +282,8 @@ export const verifyService = {
     // =========================================================================
     // 3. GLOBAL SAFE MODE RESOLUTION & FIRM FILTERING (FIX-V742-1, FIX-V743-3)
     // =========================================================================
-    // Per FIX-V743-3, Safe Mode is global: any CRITICAL finding activates Safe Mode
+    // Per FIX-V743-3, Safe Mode is global: any CRITICAL finding activates Safe Mode.
+    // INFO findings never trigger WARNING or CRITICAL and never activate Safe Mode.
     const globalStatus: VerifyStatus = findings.some((f) => f.severity === 'CRITICAL')
       ? 'CRITICAL'
       : findings.some((f) => f.severity === 'WARNING')
@@ -289,12 +291,10 @@ export const verifyService = {
         : 'HEALTHY';
 
     if (globalStatus === 'CRITICAL') {
-      // FIX-V743-3: Guard against duplicate SAFE_MODE_ACTIVATED audit rows when already active
       if (!safeModeStore.getState().isActive) {
         await safeModeService.activate('VERIFY_CRITICAL_ISSUE');
       }
     } else if (safeModeStore.getState().isActive) {
-      // PATH 1 (FIX-V742-1): Clear Safe Mode on HEALTHY or WARNING, and ONLY when Safe Mode is currently active
       await safeModeService.clear();
     }
 

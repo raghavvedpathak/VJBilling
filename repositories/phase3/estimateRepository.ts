@@ -1,7 +1,7 @@
-// repositories/phase3/estimateRepository.ts — Phase 3 Estimate Data Access Layer
-// Implements STEP 7B Domain Model (v4.2 / v5.5 / v5.10 / v5.21 / v5.23):
-// Status Lifecycle: DRAFT -> SAVED -> CONVERTED -> EXPIRED
-// Zero Financial & Stock Impact Guarantee
+// repositories/phase3/estimateRepository.ts — Phase 3 Estimate Data Access Layer (v5.80)
+// STEP 7B: DRAFT -> SAVED -> CONVERTED -> EXPIRED.
+// Strictly SYNCHRONOUS (FIX-P3-SYNCTX-1). Supports FIX-ESTIMATE-COLUMNS-1,
+// FIX-P3-ESTIMATE-SVC-1, and FIX-P3-DISCARD-1 (reopenByConvertedInvoiceId).
 
 import { eq, and, desc } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
@@ -18,9 +18,7 @@ import type {
 import { now } from '@/utils/now';
 import { ERR } from '@/constants/errorCodes';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -30,106 +28,136 @@ function getDb(customTx?: any): DbOrTx {
 
 export const estimateRepository = {
   /**
-   * Creates a new draft estimate.
+   * Creates a new DRAFT estimate with all v5.80 columns.
    */
-  async createDraft(
+  createDraft(
     data: Omit<NewEstimateInvoice, 'id' | 'status' | 'estimateNumber' | 'createdAt' | 'updatedAt'>,
     customTx?: any
-  ): Promise<EstimateInvoice> {
+  ): EstimateInvoice {
     const conn = getDb(customTx);
     const id = Crypto.randomUUID();
     const timestamp = now();
 
     const record: NewEstimateInvoice = {
-      ...data,
       id,
-      status: 'DRAFT',
-      estimateNumber: null,
-      netPayablePaise: data.netPayablePaise ?? 0,
-      makingChargesPaise: data.makingChargesPaise ?? 0,
-      makingChargesMode: data.makingChargesMode ?? 'FLAT',
-      isManualRate: data.isManualRate ?? 0,
-      notes: data.notes ?? null,
+      firmId: data.firmId,
+      fyId: data.fyId,
       customerId: data.customerId ?? null,
+      estimateNumber: null,
+      estimateDate: data.estimateDate,
+      status: 'DRAFT',
+      metalRatePaisePerGram: data.metalRatePaisePerGram,
+      silverRatePaisePerGram: data.silverRatePaisePerGram ?? null,
+      isManualRate: data.isManualRate ?? 0,
+      makingChargesMode: data.makingChargesMode ?? 'FLAT',
+      makingChargesPaise: data.makingChargesPaise ?? 0,
+      makingRatePerGramPaise: data.makingRatePerGramPaise ?? 0,
+      discountPaise: data.discountPaise ?? 0,
+      taxGroupId: data.taxGroupId ?? null,
+      netPayablePaise: data.netPayablePaise ?? 0,
+      notes: data.notes ?? null,
       convertedInvoiceId: null,
       createdAt: timestamp,
       updatedAt: timestamp,
     };
 
     conn.insert(estimateInvoices).values(record).run();
-    const created = await this.getById(id, data.firmId, conn);
-    return created!;
+    return this.getById(id, data.firmId, conn)!;
   },
 
   /**
-   * Adds an item to an estimate.
+   * Adds a line item (SERIALIZED_ITEM or LOOSE_LOT) to an estimate.
    */
-  async addItem(
-    itemData: Omit<NewEstimateItem, 'id'>,
-    customTx?: any
-  ): Promise<EstimateItem> {
+  addItem(itemData: Omit<NewEstimateItem, 'id'>, customTx?: any): EstimateItem {
     const conn = getDb(customTx);
     const id = Crypto.randomUUID();
 
     const record: NewEstimateItem = {
-      ...itemData,
       id,
-      itemName: itemData.itemName || 'Jewellery Item',
-      stoneWeightMg: itemData.stoneWeightMg ?? 0,
+      estimateId: itemData.estimateId,
+      stockLotId: itemData.stockLotId,
+      sku: itemData.sku ?? null,
+      itemName: itemData.itemName,
+      metal: itemData.metal,
+      purityPct: itemData.purityPct,
+      grossWeightMg: itemData.grossWeightMg ?? null,
+      netWeightMg: itemData.netWeightMg ?? null,
+      fineWeightMg: itemData.fineWeightMg ?? null,
+      hsnCode: itemData.hsnCode ?? null,
+      stoneAmountPaise: itemData.stoneAmountPaise ?? 0,
+      lineType: itemData.lineType ?? 'SERIALIZED_ITEM',
+      qtySold: itemData.qtySold ?? null,
+      weightSoldMg: itemData.weightSoldMg ?? null,
       metalValuePaise: itemData.metalValuePaise ?? 0,
       makingChargesPaise: itemData.makingChargesPaise ?? 0,
       lineTotalPaise: itemData.lineTotalPaise ?? 0,
     };
 
     conn.insert(estimateItems).values(record).run();
-    const created = await this.getItemById(id, conn);
-    return created!;
+    return this.getItemById(id, conn)!;
   },
 
   /**
-   * Removes an item from an estimate.
+   * Updates fields on an estimate line item (e.g. stoneAmountPaise, computed totals).
    */
-  async removeItem(itemId: string, customTx?: any): Promise<void> {
+  updateItem(
+    estimateId: string,
+    itemId: string,
+    updates: Partial<Omit<NewEstimateItem, 'id' | 'estimateId'>>,
+    customTx?: any
+  ): EstimateItem | null {
+    const conn = getDb(customTx);
+    conn
+      .update(estimateItems)
+      .set(updates)
+      .where(and(eq(estimateItems.estimateId, estimateId), eq(estimateItems.id, itemId)))
+      .run();
+    return this.getItemById(itemId, conn);
+  },
+
+  /**
+   * Removes a line item from an estimate.
+   */
+  removeItem(itemId: string, customTx?: any): void {
     const conn = getDb(customTx);
     conn.delete(estimateItems).where(eq(estimateItems.id, itemId)).run();
   },
 
   /**
-   * Gets an estimate by ID, optionally verifying firmId.
+   * Gets an estimate by ID, optionally scoped to firmId.
    */
-  async getById(estimateId: string, firmId?: string, customTx?: any): Promise<EstimateInvoice | null> {
+  getById(estimateId: string, firmId?: string, customTx?: any): EstimateInvoice | null {
+    if (!estimateId) return null;
     const conn = getDb(customTx);
     const conditions = [eq(estimateInvoices.id, estimateId)];
-    if (firmId) {
-      conditions.push(eq(estimateInvoices.firmId, firmId));
-    }
-    const rows = conn
+    if (firmId) conditions.push(eq(estimateInvoices.firmId, firmId));
+
+    const row = conn
       .select()
       .from(estimateInvoices)
       .where(and(...conditions))
-      .limit(1)
-      .all();
-    return (rows[0] as EstimateInvoice) || null;
+      .get();
+    return (row as EstimateInvoice) || null;
   },
 
   /**
    * Gets an estimate line item by ID.
    */
-  async getItemById(itemId: string, customTx?: any): Promise<EstimateItem | null> {
+  getItemById(itemId: string, customTx?: any): EstimateItem | null {
+    if (!itemId) return null;
     const conn = getDb(customTx);
-    const rows = conn
+    const row = conn
       .select()
       .from(estimateItems)
       .where(eq(estimateItems.id, itemId))
-      .limit(1)
-      .all();
-    return (rows[0] as EstimateItem) || null;
+      .get();
+    return (row as EstimateItem) || null;
   },
 
   /**
    * Gets all line items for an estimate.
    */
-  async getItemsByEstimateId(estimateId: string, customTx?: any): Promise<EstimateItem[]> {
+  getItemsByEstimateId(estimateId: string, customTx?: any): EstimateItem[] {
     const conn = getDb(customTx);
     return conn
       .select()
@@ -139,140 +167,151 @@ export const estimateRepository = {
   },
 
   /**
-   * Gets an estimate with all attached items.
+   * Gets an estimate with all attached line items.
    */
-  async getWithItems(estimateId: string, firmId?: string, customTx?: any): Promise<EstimateWithItems | null> {
-    const estimate = await this.getById(estimateId, firmId, customTx);
+  getWithItems(estimateId: string, firmId?: string, customTx?: any): EstimateWithItems | null {
+    const estimate = this.getById(estimateId, firmId, customTx);
     if (!estimate) return null;
-    const items = await this.getItemsByEstimateId(estimateId, customTx);
-    return {
-      ...estimate,
-      items,
-    };
+    const items = this.getItemsByEstimateId(estimateId, customTx);
+    return { ...estimate, items };
   },
 
   /**
-   * Updates fields of a draft estimate.
-   * Throws if estimate is not in DRAFT status.
+   * Updates editable fields on a DRAFT estimate. Throws ESTIMATE_NOT_DRAFT otherwise.
    */
-  async updateDraft(
+  updateDraft(
     estimateId: string,
     updates: Partial<Omit<NewEstimateInvoice, 'id' | 'firmId' | 'status' | 'createdAt'>>,
     customTx?: any
-  ): Promise<EstimateInvoice> {
+  ): EstimateInvoice {
     const conn = getDb(customTx);
-    const current = await this.getById(estimateId, undefined, conn);
-    if (!current) {
-      throw new Error(ERR.ESTIMATE_NOT_FOUND);
-    }
-    if (current.status !== 'DRAFT') {
-      throw new Error('ESTIMATE_NOT_DRAFT: Only DRAFT estimates can be updated');
-    }
+    const current = this.getById(estimateId, undefined, conn);
+    if (!current) throw new Error(ERR.ESTIMATE_NOT_FOUND);
+    if (current.status !== 'DRAFT') throw new Error(ERR.ESTIMATE_NOT_DRAFT);
 
     conn
       .update(estimateInvoices)
-      .set({
-        ...updates,
-        updatedAt: now(),
-      })
+      .set({ ...updates, updatedAt: now() })
       .where(eq(estimateInvoices.id, estimateId))
       .run();
 
-    return (await this.getById(estimateId, undefined, conn))!;
+    return this.getById(estimateId, undefined, conn)!;
   },
 
   /**
-   * Transitions estimate from DRAFT -> SAVED and sets estimateNumber.
+   * Transitions estimate DRAFT -> SAVED with assigned estimateNumber and estimated netPayablePaise.
    */
-  async saveEstimate(
+  saveEstimate(
     estimateId: string,
     estimateNumber: string,
+    netPayablePaise?: number,
     customTx?: any
-  ): Promise<EstimateInvoice> {
+  ): EstimateInvoice {
     const conn = getDb(customTx);
-    const current = await this.getById(estimateId, undefined, conn);
-    if (!current) {
-      throw new Error(ERR.ESTIMATE_NOT_FOUND);
-    }
-    if (current.status !== 'DRAFT') {
-      throw new Error('ESTIMATE_NOT_DRAFT: Only DRAFT estimates can be saved');
-    }
+    const current = this.getById(estimateId, undefined, conn);
+    if (!current) throw new Error(ERR.ESTIMATE_NOT_FOUND);
+    if (current.status !== 'DRAFT') throw new Error(ERR.ESTIMATE_NOT_DRAFT);
 
-    const timestamp = now();
     conn
       .update(estimateInvoices)
       .set({
         status: 'SAVED',
         estimateNumber,
-        updatedAt: timestamp,
+        ...(netPayablePaise !== undefined ? { netPayablePaise } : {}),
+        updatedAt: now(),
       })
       .where(eq(estimateInvoices.id, estimateId))
       .run();
 
-    return (await this.getById(estimateId, undefined, conn))!;
+    return this.getById(estimateId, undefined, conn)!;
   },
 
   /**
-   * Transitions estimate to CONVERTED and links convertedInvoiceId.
+   * Transitions estimate SAVED -> CONVERTED and links convertedInvoiceId.
    */
-  async markConverted(
+  markConverted(
     estimateId: string,
+    firmId: string,
     convertedInvoiceId: string,
     customTx?: any
-  ): Promise<EstimateInvoice> {
+  ): EstimateInvoice {
     const conn = getDb(customTx);
-    const current = await this.getById(estimateId, undefined, conn);
-    if (!current) {
-      throw new Error(ERR.ESTIMATE_NOT_FOUND);
-    }
+    const current = this.getById(estimateId, firmId, conn);
+    if (!current) throw new Error(ERR.ESTIMATE_NOT_FOUND);
 
-    const timestamp = now();
     conn
       .update(estimateInvoices)
       .set({
         status: 'CONVERTED',
         convertedInvoiceId,
-        updatedAt: timestamp,
+        updatedAt: now(),
       })
-      .where(eq(estimateInvoices.id, estimateId))
+      .where(and(eq(estimateInvoices.id, estimateId), eq(estimateInvoices.firmId, firmId)))
       .run();
 
-    return (await this.getById(estimateId, undefined, conn))!;
+    return this.getById(estimateId, firmId, conn)!;
+  },
+
+  /**
+   * FIX-P3-DISCARD-1 (v5.68 ADDENDUM 1):
+   * Reopens a CONVERTED estimate back to SAVED with convertedInvoiceId = NULL when its
+   * converted draft invoice is discarded. Returns true if an estimate was reopened.
+   */
+  reopenByConvertedInvoiceId(tx: any, invoiceId: string, firmId: string): boolean {
+    const conn = getDb(tx);
+    const linked = conn
+      .select({ id: estimateInvoices.id })
+      .from(estimateInvoices)
+      .where(
+        and(
+          eq(estimateInvoices.firmId, firmId),
+          eq(estimateInvoices.convertedInvoiceId, invoiceId)
+        )
+      )
+      .get();
+
+    if (!linked) return false;
+
+    conn
+      .update(estimateInvoices)
+      .set({
+        status: 'SAVED',
+        convertedInvoiceId: null,
+        updatedAt: now(),
+      })
+      .where(
+        and(eq(estimateInvoices.id, linked.id), eq(estimateInvoices.firmId, firmId))
+      )
+      .run();
+
+    return true;
   },
 
   /**
    * Transitions estimate to EXPIRED.
    */
-  async markExpired(estimateId: string, customTx?: any): Promise<EstimateInvoice> {
+  markExpired(estimateId: string, customTx?: any): EstimateInvoice {
     const conn = getDb(customTx);
-    const current = await this.getById(estimateId, undefined, conn);
-    if (!current) {
-      throw new Error(ERR.ESTIMATE_NOT_FOUND);
-    }
+    const current = this.getById(estimateId, undefined, conn);
+    if (!current) throw new Error(ERR.ESTIMATE_NOT_FOUND);
 
-    const timestamp = now();
     conn
       .update(estimateInvoices)
-      .set({
-        status: 'EXPIRED',
-        updatedAt: timestamp,
-      })
+      .set({ status: 'EXPIRED', updatedAt: now() })
       .where(eq(estimateInvoices.id, estimateId))
       .run();
 
-    return (await this.getById(estimateId, undefined, conn))!;
+    return this.getById(estimateId, undefined, conn)!;
   },
 
   /**
-   * Deletes a draft estimate and cascading items.
+   * Deletes a DRAFT estimate and its items.
    */
-  async deleteDraft(estimateId: string, customTx?: any): Promise<void> {
+  deleteDraft(estimateId: string, customTx?: any): void {
     const conn = getDb(customTx);
-    const current = await this.getById(estimateId, undefined, conn);
-    if (!current) return;
-    if (current.status !== 'DRAFT') {
-      throw new Error('ESTIMATE_NOT_DRAFT: Cannot delete a SAVED or CONVERTED estimate');
-    }
+    const current = this.getById(estimateId, undefined, conn);
+    if (!current) throw new Error(ERR.ESTIMATE_NOT_FOUND);
+    if (current.status !== 'DRAFT') throw new Error(ERR.ESTIMATE_NOT_DRAFT);
 
     conn.delete(estimateItems).where(eq(estimateItems.estimateId, estimateId)).run();
     conn.delete(estimateInvoices).where(eq(estimateInvoices.id, estimateId)).run();
@@ -281,29 +320,20 @@ export const estimateRepository = {
   /**
    * Lists estimates for a firm, optionally filtered by status.
    */
-  async listByFirm(
+  listByFirm(
     firmId: string,
     status?: EstimateStatus,
     customTx?: any
-  ): Promise<EstimateInvoice[]> {
+  ): EstimateInvoice[] {
     const conn = getDb(customTx);
-    if (status) {
-      return conn
-        .select()
-        .from(estimateInvoices)
-        .where(
-          and(
-            eq(estimateInvoices.firmId, firmId),
-            eq(estimateInvoices.status, status)
-          )
-        )
-        .orderBy(desc(estimateInvoices.createdAt))
-        .all() as EstimateInvoice[];
-    }
+    const condition = status
+      ? and(eq(estimateInvoices.firmId, firmId), eq(estimateInvoices.status, status))
+      : eq(estimateInvoices.firmId, firmId);
+
     return conn
       .select()
       .from(estimateInvoices)
-      .where(eq(estimateInvoices.firmId, firmId))
+      .where(condition)
       .orderBy(desc(estimateInvoices.createdAt))
       .all() as EstimateInvoice[];
   },

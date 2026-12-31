@@ -1,8 +1,8 @@
 // app/billing/index.tsx — Phase 3 Canonical Screen (Billing & Money Truth Hub)
 // Central hub for Sales Invoicing, Payments, Parties & Ledgers, and Tax Configuration
 
-import React, { useState, useCallback, useEffect } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, StyleSheet, useWindowDimensions } from 'react-native';
+import React, { useState, useCallback } from 'react';
+import { View, Text, ScrollView, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
@@ -11,10 +11,10 @@ import { GlassCard, HeaderPill, MenuTile } from '@/components/ui/Glass';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { rateEngineService } from '@/services/phase3/rateEngineService';
-import { customerRepository } from '@/repositories/phase3/customerRepository';
-import { supplierRepository } from '@/repositories/phase3/supplierRepository';
-import { karigarMasterRepository } from '@/repositories/phase3/karigarMasterRepository';
-import { formatRupees, getCurrencySymbol } from '@/utils/currency';
+import { customerService } from '@/services/phase3/customerService';
+import { supplierService } from '@/services/phase3/supplierService';
+import { karigarMasterService } from '@/services/phase3/karigarMasterService';
+import { formatRupees } from '@/utils/currency';
 import { getThemeColors } from '@/constants/theme';
 import {
   FileText,
@@ -24,10 +24,8 @@ import {
   Hammer,
   ChevronRight,
   ShieldCheck,
-  TrendingUp,
   Coins,
   Receipt,
-  Plus,
   ArrowUpRight,
   SlidersHorizontal,
   Edit2,
@@ -87,9 +85,6 @@ const BhavBullionBadge = ({ label, isGold }: { label: string; isGold: boolean })
 export default function BillingHubScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
-  const isTablet = width >= 768;
-  const currencySymbol = getCurrencySymbol();
   const { activeFirmId } = useFirmStore();
   const activeTheme = appSettingsStore((s: any) => s.theme);
   const rawColors = getThemeColors(activeTheme);
@@ -115,9 +110,9 @@ export default function BillingHubScreen() {
     try {
       const [rates, custs, supps, karigs] = await Promise.all([
         rateEngineService.getCurrentRates(activeFirmId),
-        customerRepository.listByFirm(activeFirmId),
-        supplierRepository.listByFirm(activeFirmId),
-        karigarMasterRepository.listByFirm(activeFirmId),
+        customerService.listCustomers(activeFirmId),
+        supplierService.listSuppliers(activeFirmId),
+        karigarMasterService.listKarigars(activeFirmId),
       ]);
 
       if (rates) {
@@ -136,10 +131,6 @@ export default function BillingHubScreen() {
       console.warn('[BillingHubScreen] Error loading hub data:', e);
     }
   }, [activeFirmId]);
-
-  useEffect(() => {
-    loadHubData();
-  }, [loadHubData]);
 
   useFocusEffect(
     useCallback(() => {
@@ -854,44 +845,11 @@ const s = StyleSheet.create({
     color: '#FFFFFF',
     letterSpacing: 0.5,
   },
-  heroCardInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 16,
-    padding: 16,
-    borderRadius: 20,
-  },
-  heroIconBox: {
-    width: 52,
-    height: 52,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#059669',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-  },
-  heroTitle: {
-    fontSize: 19,
-    fontWeight: '900',
-  },
-  heroSubtitle: {
-    fontSize: 12,
-    fontWeight: '600',
-    marginTop: 2,
-    lineHeight: 16,
-  },
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     marginBottom: 2,
-  },
-  chevronBox: {
-    padding: 8,
-    borderRadius: 999,
-    borderWidth: 1,
   },
   menuGrid: {
     flexDirection: 'row',

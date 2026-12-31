@@ -22,7 +22,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { GlassCard, GlassButton, HeaderPill } from '@/components/ui/Glass';
+import { GlassCard, HeaderPill } from '@/components/ui/Glass';
 import { FixedGlassBar, fixedBarStyles } from '@/components/ui/FixedGlassBar';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
@@ -41,7 +41,6 @@ import {
   Phone,
   MapPin,
   Landmark,
-  CreditCard,
   Edit2,
   Archive,
   X,
@@ -126,12 +125,15 @@ export default function KarigarsMasterScreen() {
           const bal = await karigarMasterService.getKarigarBalances(activeFirmId, k.id);
           balMap[k.id] = bal;
         } catch {
-          balMap[k.id] = { metalBalanceMg: 0, moneyBalancePaise: 0 };
+          balMap[k.id] = {
+            fineOutstandingMg: { GOLD: 0, SILVER: 0 },
+            moneyOutstandingPaise: 0,
+          };
         }
       }
       setBalances(balMap);
     } catch (err: any) {
-      Alert.alert('Load Failed', getUserFriendlyErrorMessage(err?.message));
+      Alert.alert('Load Failed', getUserFriendlyErrorMessage(err));
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -209,12 +211,12 @@ export default function KarigarsMasterScreen() {
         await karigarMasterService.createKarigar({
           firmId: activeFirmId,
           name: name.trim(),
-          mobile: mobile.trim() || undefined,
-          address: address.trim() || undefined,
-          speciality: speciality.trim() || undefined,
-          bankName: bankName.trim() || undefined,
-          bankAccount: bankAccount.trim() || undefined,
-          ifsc: ifsc.trim().toUpperCase() || undefined,
+          mobile: mobile.trim() || null,
+          address: address.trim() || null,
+          speciality: speciality.trim() || null,
+          bankName: bankName.trim() || null,
+          bankAccount: bankAccount.trim() || null,
+          ifsc: ifsc.trim().toUpperCase() || null,
         });
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         Alert.alert('Created', 'New Karigar added successfully.');
@@ -223,7 +225,7 @@ export default function KarigarsMasterScreen() {
       loadKarigars();
     } catch (err: any) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Alert.alert('Save Failed', getUserFriendlyErrorMessage(err?.message));
+      Alert.alert('Save Failed', getUserFriendlyErrorMessage(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -241,11 +243,11 @@ export default function KarigarsMasterScreen() {
           style: 'destructive',
           onPress: async () => {
             try {
-              await karigarMasterService.archiveKarigar(activeFirmId, k.id);
+              await karigarMasterService.deactivateKarigar(activeFirmId, k.id);
               Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               loadKarigars();
             } catch (err: any) {
-              Alert.alert('Archive Failed', getUserFriendlyErrorMessage(err?.message));
+              Alert.alert('Archive Failed', getUserFriendlyErrorMessage(err));
             }
           },
         },
@@ -254,13 +256,22 @@ export default function KarigarsMasterScreen() {
   };
 
   const renderKarigarItem = ({ item }: { item: Karigar }) => {
-    const bal = balances[item.id] || { metalBalanceMg: 0, moneyBalancePaise: 0 };
-    const fineGrams = (bal.metalBalanceMg / 1000).toFixed(3);
-    const moneyRupees = (bal.moneyBalancePaise / 100).toLocaleString('en-IN', {
+    const bal: KarigarBalanceSummary = balances[item.id] ?? {
+      fineOutstandingMg: { GOLD: 0, SILVER: 0 },
+      moneyOutstandingPaise: 0,
+    };
+    const goldMg = bal.fineOutstandingMg.GOLD;
+    const silverMg = bal.fineOutstandingMg.SILVER;
+    const formatMetalLine = (label: 'GOLD' | 'SILVER', mg: number) => {
+      const grams = (Math.abs(mg) / 1000).toFixed(3);
+      return mg < 0 ? `${label}: Karigar credit ${grams} g` : `${label}: ${grams} g`;
+    };
+    const moneyRupees = (Math.abs(bal.moneyOutstandingPaise) / 100).toLocaleString('en-IN', {
       maximumFractionDigits: 2,
       minimumFractionDigits: 2,
     });
-    const hasMetalOutstanding = bal.metalBalanceMg > 0;
+    const hasPositiveMetal = goldMg > 0 || silverMg > 0;
+    const canSettleOrPay = hasPositiveMetal || bal.moneyOutstandingPaise > 0;
 
     return (
       <GlassCard style={styles.karigarCard}>
@@ -305,8 +316,11 @@ export default function KarigarsMasterScreen() {
               <Scale size={14} color="#F59E0B" />
               <Text style={styles.balanceLabel}>Metal Outstanding</Text>
             </View>
-            <Text style={[styles.metalValue, { color: hasMetalOutstanding ? '#D97706' : colors.text }]}>
-              {fineGrams} g Fine
+            <Text style={[styles.metalValue, { fontSize: 13, color: goldMg > 0 ? '#D97706' : goldMg < 0 ? '#059669' : colors.text }]}>
+              {formatMetalLine('GOLD', goldMg)}
+            </Text>
+            <Text style={[styles.metalValue, { fontSize: 12.5, color: silverMg > 0 ? '#475569' : silverMg < 0 ? '#059669' : colors.textSecondary }]}>
+              {formatMetalLine('SILVER', silverMg)}
             </Text>
           </View>
 
@@ -318,8 +332,8 @@ export default function KarigarsMasterScreen() {
               <Coins size={14} color="#10B981" />
               <Text style={styles.balanceLabel}>Labour Payable</Text>
             </View>
-            <Text style={[styles.moneyValue, { color: bal.moneyBalancePaise > 0 ? '#059669' : colors.text }]}>
-              {currencySymbol} {moneyRupees}
+            <Text style={[styles.moneyValue, { color: bal.moneyOutstandingPaise > 0 ? '#059669' : bal.moneyOutstandingPaise < 0 ? '#DC2626' : colors.text }]}>
+              {bal.moneyOutstandingPaise < 0 ? `Karigar owes ${currencySymbol} ${moneyRupees}` : `${currencySymbol} ${moneyRupees}`}
             </Text>
           </View>
         </View>
@@ -374,22 +388,22 @@ export default function KarigarsMasterScreen() {
               style={[
                 styles.settleBtn,
                 {
-                  backgroundColor: hasMetalOutstanding ? 'rgba(245, 158, 11, 0.14)' : colors.border + '25',
-                  borderColor: hasMetalOutstanding ? 'rgba(245, 158, 11, 0.35)' : colors.border + '50',
+                  backgroundColor: canSettleOrPay ? 'rgba(245, 158, 11, 0.14)' : colors.border + '25',
+                  borderColor: canSettleOrPay ? 'rgba(245, 158, 11, 0.35)' : colors.border + '50',
                 },
               ]}
-              disabled={!hasMetalOutstanding}
+              disabled={!canSettleOrPay}
               onPress={() => {
                 try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
                 openSettleModal(item);
               }}
               activeOpacity={0.8}
             >
-              <ArrowRightLeft size={12} color={hasMetalOutstanding ? '#D97706' : colors.textSecondary} />
+              <ArrowRightLeft size={12} color={canSettleOrPay ? '#D97706' : colors.textSecondary} />
               <Text
                 style={[
                   styles.settleBtnText,
-                  { color: hasMetalOutstanding ? '#D97706' : colors.textSecondary },
+                  { color: canSettleOrPay ? '#D97706' : colors.textSecondary },
                 ]}
               >
                 Settle
@@ -506,7 +520,11 @@ export default function KarigarsMasterScreen() {
           visible={settleModalVisible}
           onClose={() => setSettleModalVisible(false)}
           karigar={settlingKarigar}
-          currentMetalBalanceMg={settlingKarigar ? balances[settlingKarigar.id]?.metalBalanceMg || 0 : 0}
+          fineBalances={
+            settlingKarigar
+              ? (balances[settlingKarigar.id]?.fineOutstandingMg ?? { GOLD: 0, SILVER: 0 })
+              : { GOLD: 0, SILVER: 0 }
+          }
           onSuccess={loadKarigars}
         />
 

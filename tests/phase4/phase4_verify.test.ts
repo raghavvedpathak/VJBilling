@@ -253,7 +253,11 @@ describe('Phase 4: Verify-My-Data (Step 12)', () => {
         type TEXT NOT NULL,
         weight_mg INTEGER NOT NULL DEFAULT 0,
         purity_pct REAL NOT NULL DEFAULT 0,
+        metal TEXT,
         amount_paise INTEGER NOT NULL DEFAULT 0,
+        money_mode TEXT,
+        bank_account_id TEXT,
+        payment_date TEXT,
         rate_paise_per_gram INTEGER NOT NULL DEFAULT 0,
         is_manual_rate INTEGER NOT NULL DEFAULT 0,
         linked_entity_id TEXT,
@@ -469,8 +473,8 @@ describe('Phase 4: Verify-My-Data (Step 12)', () => {
   test('Check 8: flags karigar with negative metal balance as CRITICAL', async () => {
     // Karigar returns metal without having been issued metal
     sqlite.prepare(`
-      INSERT INTO karigar_ledger (id, firm_id, karigar_id, type, weight_mg, purity_pct, created_at)
-      VALUES ('kl-neg', ?, 'k-negative', 'METAL_IN', 5000, 100, datetime('now'))
+      INSERT INTO karigar_ledger (id, firm_id, karigar_id, type, metal, weight_mg, purity_pct, created_at)
+      VALUES ('kl-neg', ?, 'k-negative', 'METAL_IN', 'GOLD', 5000, 100, datetime('now'))
     `).run(firmId);
 
     const findings = await goldIntelligenceVerifyService.runGoldIntelligenceChecks(firmId);

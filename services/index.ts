@@ -103,6 +103,7 @@ export * from './phase3/estimateService';
 export { invoicePostService, postInvoice } from './phase3/invoicePostService';
 export * from './phase3/paymentService';
 export * from './phase3/supplierPaymentService';
+export * from './phase3/metalBookingService';
 export * from './phase3/billingVerifyService';
 export * from './phase3/creditNoteService';
 export * from './phase3/debitNoteService';

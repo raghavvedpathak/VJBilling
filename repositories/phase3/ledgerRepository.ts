@@ -1,8 +1,7 @@
-// repositories/phase3/ledgerRepository.ts — Phase 3 Monetary Ledger Data Access Layer
-// Implements STEP 10 — LEDGER DERIVATION: Single Source of Monetary Truth
-// NON-NEGOTIABLE CONSTITUTIONAL RULE: Ledger is strictly APPEND-ONLY.
-// Balance is always dynamically derived, never stored as a table column.
-// NO update, delete, or remove methods exist in this repository.
+// repositories/phase3/ledgerRepository.ts — Phase 3 Monetary Ledger Repository (v5.80)
+// STEP 10: Strictly APPEND-ONLY — no update or delete methods exist.
+// Balances are always dynamically derived across all FYs, never stored as a column.
+// Uses canonical schema columns only (type, amountPaise, linkedEntityType, linkedEntityId, description, createdAt).
 
 import { eq, and, sql, desc, asc, gte, lte } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
@@ -12,15 +11,13 @@ import {
   LedgerEntry,
   NewLedgerEntry,
   LedgerPartyType,
-  LedgerEntryType,
+  LedgerLinkedEntityType,
   LedgerStatement,
   LedgerStatementLine,
 } from '@/types/phase3/phase3.types';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -30,84 +27,36 @@ function getDb(customTx?: any): DbOrTx {
 
 export const ledgerRepository = {
   /**
-   * Inserts a single ledger row inside transaction.
-   * Strictly APPEND-ONLY: Inserts new rows; never modifies or deletes existing rows.
-   * Normalizes canonical Step 10 fields and backward-compatibility columns.
+   * Inserts a single canonical ledger row inside safeTransaction() (APPEND-ONLY).
+   * Supports (tx, data) and (data, tx?).
    */
   insert(arg1: any, arg2?: any): LedgerEntry {
-    let tx: any = undefined;
-    let data: NewLedgerEntry;
-
-    if (arg2 !== undefined) {
-      tx = arg1;
-      data = arg2;
-    } else if (arg1 && typeof arg1 === 'object' && ('partyId' in arg1 || 'type' in arg1 || 'amountPaise' in arg1)) {
-      data = arg1;
-    } else {
-      tx = arg1;
-      data = arg2;
-    }
+    const isDataFirst =
+      arg1 && typeof arg1 === 'object' && 'partyId' in arg1 && 'amountPaise' in arg1;
+    const data: NewLedgerEntry = isDataFirst ? arg1 : arg2;
+    const tx = isDataFirst ? arg2 : arg1;
 
     const conn = getDb(tx);
-    const id = data.id ?? Crypto.randomUUID();
-    const createdAt = data.createdAt ?? now();
-
-    // Determine entry type and amount
-    let type: LedgerEntryType = 'DEBIT';
-    let amountPaise = 0;
-
-    const rawType = (data as any).type || (data as any).entryType;
-    if (rawType) {
-      type = rawType;
-      amountPaise = data.amountPaise ?? (type === 'DEBIT' ? data.debitPaise ?? 0 : data.creditPaise ?? 0);
-    } else if (data.debitPaise !== undefined || data.creditPaise !== undefined) {
-      if ((data.debitPaise ?? 0) >= (data.creditPaise ?? 0)) {
-        type = 'DEBIT';
-        amountPaise = data.debitPaise ?? 0;
-      } else {
-        type = 'CREDIT';
-        amountPaise = data.creditPaise ?? 0;
-      }
-    } else if (data.amountPaise !== undefined) {
-      type = 'DEBIT';
-      amountPaise = data.amountPaise;
-    }
-
-    const debitPaise = type === 'DEBIT' ? amountPaise : 0;
-    const creditPaise = type === 'CREDIT' ? amountPaise : 0;
-    const description = data.description ?? data.notes ?? null;
-    const notes = data.notes ?? data.description ?? null;
-    const linkedEntityType = data.linkedEntityType ?? data.referenceType ?? null;
-    const referenceType = data.referenceType ?? data.linkedEntityType ?? null;
-    const linkedEntityId = data.linkedEntityId ?? data.referenceId ?? null;
-    const referenceId = data.referenceId ?? data.linkedEntityId ?? null;
-
-    const record = {
-      id,
+    const record: LedgerEntry = {
+      id: data.id ?? Crypto.randomUUID(),
       firmId: data.firmId,
-      fyId: data.fyId ?? null,
+      fyId: data.fyId,
       partyId: data.partyId,
       partyType: data.partyType,
-      type,
-      amountPaise,
-      linkedEntityType,
-      linkedEntityId,
-      description,
-      createdAt,
-      // Backward compatibility columns
-      debitPaise,
-      creditPaise,
-      referenceType,
-      referenceId,
-      notes,
+      type: data.type,
+      amountPaise: data.amountPaise,
+      linkedEntityType: data.linkedEntityType,
+      linkedEntityId: data.linkedEntityId,
+      description: data.description ?? null,
+      createdAt: data.createdAt ?? now(),
     };
 
     conn.insert(ledgerEntries).values(record).run();
-    return record as LedgerEntry;
+    return record;
   },
 
   /**
-   * Fetches ledger entries for a party in chronological or reverse order.
+   * Fetches ledger entries for a party across all FYs.
    */
   getByParty(
     tx: any,
@@ -117,7 +66,8 @@ export const ledgerRepository = {
     order: 'ASC' | 'DESC' = 'DESC'
   ): LedgerEntry[] {
     const conn = getDb(tx);
-    const orderClause = order === 'ASC' ? asc(ledgerEntries.createdAt) : desc(ledgerEntries.createdAt);
+    const orderClause =
+      order === 'ASC' ? asc(ledgerEntries.createdAt) : desc(ledgerEntries.createdAt);
 
     return conn
       .select()
@@ -134,10 +84,9 @@ export const ledgerRepository = {
   },
 
   /**
-   * Computes party balance from ledger on the fly:
-   * Balance is ALWAYS dynamically derived; NEVER stored as a column.
-   * For CUSTOMER: SUM(DEBIT) - SUM(CREDIT) (positive = customer owes shop / receivable)
-   * For SUPPLIER: SUM(CREDIT) - SUM(DEBIT) (positive = shop owes supplier / payable)
+   * Dynamically derives party balance across ALL FYs:
+   * - CUSTOMER: SUM(DEBIT) - SUM(CREDIT) (positive = receivable)
+   * - SUPPLIER: SUM(CREDIT) - SUM(DEBIT) (positive = payable)
    */
   getBalance(
     tx: any,
@@ -146,16 +95,10 @@ export const ledgerRepository = {
     partyType: LedgerPartyType
   ): number {
     const conn = getDb(tx);
-    const res = conn
+    const row = conn
       .select({
-        totalDebit: sql<number>`COALESCE(SUM(CASE 
-          WHEN ${ledgerEntries.type} = 'DEBIT' THEN ${ledgerEntries.amountPaise}
-          WHEN ${ledgerEntries.debitPaise} > 0 THEN ${ledgerEntries.debitPaise}
-          ELSE 0 END), 0)`,
-        totalCredit: sql<number>`COALESCE(SUM(CASE 
-          WHEN ${ledgerEntries.type} = 'CREDIT' THEN ${ledgerEntries.amountPaise}
-          WHEN ${ledgerEntries.creditPaise} > 0 THEN ${ledgerEntries.creditPaise}
-          ELSE 0 END), 0)`,
+        totalDebit: sql<number>`COALESCE(SUM(CASE WHEN ${ledgerEntries.type} = 'DEBIT' THEN ${ledgerEntries.amountPaise} ELSE 0 END), 0)`,
+        totalCredit: sql<number>`COALESCE(SUM(CASE WHEN ${ledgerEntries.type} = 'CREDIT' THEN ${ledgerEntries.amountPaise} ELSE 0 END), 0)`,
       })
       .from(ledgerEntries)
       .where(
@@ -165,55 +108,41 @@ export const ledgerRepository = {
           eq(ledgerEntries.partyType, partyType)
         )
       )
-      .all();
+      .get();
 
-    const row = res[0] || { totalDebit: 0, totalCredit: 0 };
-    const debit = Number(row.totalDebit) || 0;
-    const credit = Number(row.totalCredit) || 0;
-
+    const debit = Number(row?.totalDebit ?? 0);
+    const credit = Number(row?.totalCredit ?? 0);
     return partyType === 'CUSTOMER' ? debit - credit : credit - debit;
   },
 
   /**
-   * Convenience alias to compute customer balance.
+   * Convenience helper for customer balance.
    * Supports (firmId, customerId, tx?) and (tx, firmId, customerId).
    */
   getCustomerBalance(arg1: any, arg2: any, arg3?: any): number {
-    let tx: any = undefined;
-    let firmId: string;
-    let customerId: string;
-
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
-      firmId = arg1;
-      customerId = arg2;
-      tx = arg3;
-    } else {
-      tx = arg1;
-      firmId = arg2;
-      customerId = arg3;
+      return this.getBalance(arg3, arg1, arg2, 'CUSTOMER');
     }
-    return this.getBalance(tx, firmId, customerId, 'CUSTOMER');
+    return this.getBalance(arg1, arg2, arg3, 'CUSTOMER');
   },
 
   /**
-   * Fetches entries linked to a specific transaction (e.g. invoice, payment, credit note).
+   * Fetches entries linked to a specific document (invoice, payment, credit note, debit note, SMP).
    */
   getByLinkedEntity(
     tx: any,
     firmId: string,
     linkedEntityId: string,
-    linkedEntityType?: string
+    linkedEntityType?: LedgerLinkedEntityType
   ): LedgerEntry[] {
     const conn = getDb(tx);
     const conditions = [
       eq(ledgerEntries.firmId, firmId),
-      sql`(${ledgerEntries.linkedEntityId} = ${linkedEntityId} OR ${ledgerEntries.referenceId} = ${linkedEntityId})`,
+      eq(ledgerEntries.linkedEntityId, linkedEntityId),
     ];
 
     if (linkedEntityType) {
-      conditions.push(
-        sql`(${ledgerEntries.linkedEntityType} = ${linkedEntityType} OR ${ledgerEntries.referenceType} = ${linkedEntityType})`
-      );
+      conditions.push(eq(ledgerEntries.linkedEntityType, linkedEntityType));
     }
 
     return conn
@@ -225,7 +154,7 @@ export const ledgerRepository = {
   },
 
   /**
-   * Generates a complete party statement with running derived balances.
+   * Generates a party ledger statement with derived opening, running, and closing balances.
    */
   getStatement(
     tx: any,
@@ -237,19 +166,12 @@ export const ledgerRepository = {
   ): LedgerStatement {
     const conn = getDb(tx);
 
-    // 1. Calculate opening balance before startDate
     let openingBalancePaise = 0;
     if (startDate) {
-      const openRes = conn
+      const openRow = conn
         .select({
-          totalDebit: sql<number>`COALESCE(SUM(CASE 
-            WHEN ${ledgerEntries.type} = 'DEBIT' THEN ${ledgerEntries.amountPaise}
-            WHEN ${ledgerEntries.debitPaise} > 0 THEN ${ledgerEntries.debitPaise}
-            ELSE 0 END), 0)`,
-          totalCredit: sql<number>`COALESCE(SUM(CASE 
-            WHEN ${ledgerEntries.type} = 'CREDIT' THEN ${ledgerEntries.amountPaise}
-            WHEN ${ledgerEntries.creditPaise} > 0 THEN ${ledgerEntries.creditPaise}
-            ELSE 0 END), 0)`,
+          totalDebit: sql<number>`COALESCE(SUM(CASE WHEN ${ledgerEntries.type} = 'DEBIT' THEN ${ledgerEntries.amountPaise} ELSE 0 END), 0)`,
+          totalCredit: sql<number>`COALESCE(SUM(CASE WHEN ${ledgerEntries.type} = 'CREDIT' THEN ${ledgerEntries.amountPaise} ELSE 0 END), 0)`,
         })
         .from(ledgerEntries)
         .where(
@@ -260,15 +182,14 @@ export const ledgerRepository = {
             sql`${ledgerEntries.createdAt} < ${startDate}`
           )
         )
-        .all();
+        .get();
 
-      const openRow = openRes[0] || { totalDebit: 0, totalCredit: 0 };
-      const openDebit = Number(openRow.totalDebit) || 0;
-      const openCredit = Number(openRow.totalCredit) || 0;
-      openingBalancePaise = partyType === 'CUSTOMER' ? openDebit - openCredit : openCredit - openDebit;
+      const openDebit = Number(openRow?.totalDebit ?? 0);
+      const openCredit = Number(openRow?.totalCredit ?? 0);
+      openingBalancePaise =
+        partyType === 'CUSTOMER' ? openDebit - openCredit : openCredit - openDebit;
     }
 
-    // 2. Fetch period entries ordered chronologically
     const periodConditions = [
       eq(ledgerEntries.firmId, firmId),
       eq(ledgerEntries.partyId, partyId),
@@ -284,14 +205,13 @@ export const ledgerRepository = {
       .orderBy(asc(ledgerEntries.createdAt))
       .all() as LedgerEntry[];
 
-    // 3. Compute running balance sequentially on the fly
     let runningBalance = openingBalancePaise;
     let totalDebitPaise = 0;
     let totalCreditPaise = 0;
 
-    const statementLines: LedgerStatementLine[] = rows.map((entry) => {
-      const isDebit = entry.type === 'DEBIT' || (entry.debitPaise ?? 0) > 0;
-      const amount = entry.amountPaise || (isDebit ? entry.debitPaise ?? 0 : entry.creditPaise ?? 0);
+    const entries: LedgerStatementLine[] = rows.map((entry) => {
+      const isDebit = entry.type === 'DEBIT';
+      const amount = entry.amountPaise;
 
       if (partyType === 'CUSTOMER') {
         if (isDebit) {
@@ -301,21 +221,15 @@ export const ledgerRepository = {
           runningBalance -= amount;
           totalCreditPaise += amount;
         }
+      } else if (!isDebit) {
+        runningBalance += amount;
+        totalCreditPaise += amount;
       } else {
-        // SUPPLIER
-        if (!isDebit) {
-          runningBalance += amount;
-          totalCreditPaise += amount;
-        } else {
-          runningBalance -= amount;
-          totalDebitPaise += amount;
-        }
+        runningBalance -= amount;
+        totalDebitPaise += amount;
       }
 
-      return {
-        ...entry,
-        runningBalancePaise: runningBalance,
-      };
+      return { ...entry, runningBalancePaise: runningBalance };
     });
 
     return {
@@ -326,7 +240,7 @@ export const ledgerRepository = {
       closingBalancePaise: runningBalance,
       totalDebitPaise,
       totalCreditPaise,
-      entries: statementLines,
+      entries,
     };
   },
 };

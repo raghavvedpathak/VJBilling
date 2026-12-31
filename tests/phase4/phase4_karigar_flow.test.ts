@@ -189,7 +189,11 @@ describe('Phase 4: Karigar Flow Services (Step 9)', () => {
         type TEXT NOT NULL,
         weight_mg INTEGER NOT NULL DEFAULT 0,
         purity_pct REAL NOT NULL DEFAULT 0,
+        metal TEXT,
         amount_paise INTEGER NOT NULL DEFAULT 0,
+        money_mode TEXT,
+        bank_account_id TEXT,
+        payment_date TEXT,
         rate_paise_per_gram INTEGER NOT NULL DEFAULT 0,
         is_manual_rate INTEGER NOT NULL DEFAULT 0,
         linked_entity_id TEXT,
@@ -225,19 +229,24 @@ describe('Phase 4: Karigar Flow Services (Step 9)', () => {
       id: karigar1,
       firmId,
       name: 'Ramesh Goldsmith',
-      allowedWastagePct: 2.0, // 2% allowed wastage
-      wastageType: 'PERCENT',
-    } as any);
+    });
+    sqlite
+      .prepare(
+        `UPDATE karigar SET allowed_wastage_pct = ?, wastage_type = ?, wastage_fixed_mg = ? WHERE id = ?`
+      )
+      .run(2.0, 'PERCENT', null, karigar1);
 
     karigarFixed = 'k-fixed-1';
     karigarMasterRepository.insert(db as any, {
       id: karigarFixed,
       firmId,
       name: 'Suresh Master',
-      allowedWastagePct: 0.0,
-      wastageType: 'FIXED_MG',
-      wastageFixedMg: 150, // 150 mg allowed wastage
-    } as any);
+    });
+    sqlite
+      .prepare(
+        `UPDATE karigar SET allowed_wastage_pct = ?, wastage_type = ?, wastage_fixed_mg = ? WHERE id = ?`
+      )
+      .run(0.0, 'FIXED_MG', 150, karigarFixed);
   });
 
   describe('issueGoldToKarigar()', () => {
@@ -309,7 +318,7 @@ describe('Phase 4: Karigar Flow Services (Step 9)', () => {
       expect(entries[0].linkedEntityId).toBe(issue.id);
 
       // Verify karigar balance reflects issued metal
-      const balance = karigarLedgerRepository.getMetalBalance(firmId, karigar1);
+      const balance = karigarLedgerRepository.getMetalBalanceByMetal(firmId, karigar1).GOLD;
       expect(balance).toBe(18320);
     });
 
@@ -592,7 +601,7 @@ describe('Phase 4: Karigar Flow Services (Step 9)', () => {
       await karigarFlowService.recordLabourInGold(closedIssue.id, 250, firmId);
 
       const entries = karigarLedgerRepository.getEntriesByKarigar(firmId, karigar1);
-      const labourEntry = entries.find((e) => e.type === 'LABOUR_IN_GOLD');
+      const labourEntry = entries.find((e) => e.type === 'LABOUR_IN_METAL');
       expect(labourEntry).toBeDefined();
       expect(labourEntry?.weightMg).toBe(250); // fine mg
       expect(labourEntry?.purityPct).toBe(0); // D2, P3-FIX-5 no-multiply rule
@@ -690,7 +699,7 @@ describe('Phase 4: Karigar Flow Services (Step 9)', () => {
       expect(revEntry?.purityPct).toBe(91.6);
 
       // Karigar balance should now be 0
-      const balance = karigarLedgerRepository.getMetalBalance(firmId, karigar1);
+      const balance = karigarLedgerRepository.getMetalBalanceByMetal(firmId, karigar1).GOLD;
       expect(balance).toBe(0);
 
       // 4. Check ItemEvent appended

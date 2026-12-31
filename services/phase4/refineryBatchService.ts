@@ -362,7 +362,7 @@ export const refineryBatchService = {
 
       const batchLot = refineryBatchRepository.getBatchLotByLotId(tx, batchId, lotId);
       if (!batchLot) {
-        throw new Error(ERR.ITEM_NOT_FOUND);
+        throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
       }
       if (batchLot.settled === 1) {
         throw new Error(ERR.REFINERY_LOT_ALREADY_SETTLED);

@@ -2,13 +2,11 @@
 import { eq, and, sql } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 import db, { db as dbNamed } from '@/db/client';
-import { taxGroups } from '@/db/schema';
+import { taxGroups, saleInvoiceItems } from '@/db/schema';
 import { now } from '@/utils/now';
 import { TaxGroup, NewTaxGroup } from '@/types/phase3/phase3.types';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -70,6 +68,19 @@ export const taxGroupRepository = {
     return res?.count || 0;
   },
 
+  /**
+   * FIX-GST-WHOLEVALUE-1 (v5.55): Single tax_group_id reference check on sale_invoice_items.
+   */
+  isReferencedByInvoice(taxGroupId: string, customTx?: any): boolean {
+    const conn = getDb(customTx);
+    const res = conn
+      .select({ count: sql<number>`count(*)` })
+      .from(saleInvoiceItems)
+      .where(eq(saleInvoiceItems.taxGroupId, taxGroupId))
+      .get();
+    return (res?.count || 0) > 0;
+  },
+
   insert(data: NewTaxGroup, customTx?: any): TaxGroup {
     const conn = getDb(customTx);
     const id = data.id || Crypto.randomUUID();
@@ -88,15 +99,19 @@ export const taxGroupRepository = {
     return row as TaxGroup;
   },
 
-  updateName(id: string, name: string, customTx?: any): void {
+  updateName(id: string, name: string, firmId?: string, customTx?: any): void {
     const conn = getDb(customTx);
+    const whereClause = firmId
+      ? and(eq(taxGroups.id, id), eq(taxGroups.firmId, firmId))
+      : eq(taxGroups.id, id);
+
     conn
       .update(taxGroups)
       .set({
         groupName: name.trim(),
         updatedAt: now(),
       })
-      .where(eq(taxGroups.id, id))
+      .where(whereClause)
       .run();
   },
 

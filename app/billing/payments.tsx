@@ -19,18 +19,15 @@ import {
 } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import {
-  ArrowLeft,
   CreditCard,
   User,
   Truck,
   Receipt,
   Check,
-  AlertCircle,
   Link,
   Unlink,
   CheckCircle2,
   Building2,
-  Phone,
   Banknote,
   Coins,
 } from 'lucide-react-native';
@@ -42,12 +39,13 @@ import { SupplierSearchPickerModal } from '@/components/phase3/SupplierSearchPic
 import { paymentService } from '@/services/phase3/paymentService';
 import { supplierPaymentService } from '@/services/phase3/supplierPaymentService';
 import { accountingTruthService } from '@/services/phase3/accountingTruthService';
-import { customerRepository } from '@/repositories/phase3/customerRepository';
-import { supplierRepository } from '@/repositories/phase3/supplierRepository';
-import { formatPaiseToRupees, rupeesToPaise, getCurrencySymbol } from '@/utils/currency';
+import { customerService } from '@/services/phase3/customerService';
+import { supplierService } from '@/services/phase3/supplierService';
+import { bankAccountService } from '@/services/phase3/bankAccountService';
+import { rupeesToPaise, getCurrencySymbol } from '@/utils/currency';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
-import { COLORS } from '@/constants/theme';
 import type {
+  BankAccount,
   Customer,
   Supplier,
   PaymentMode,
@@ -68,7 +66,7 @@ export default function PaymentsScreen() {
     amount?: string;
   }>();
 
-  const { firm, activeFY, isLoading: sessionLoading } = useSession();
+  const { firm } = useSession();
 
   // Party state
   const [partyType, setPartyType] = useState<PaymentPartyType>(
@@ -127,17 +125,25 @@ export default function PaymentsScreen() {
 
   const firmId = firm?.id;
 
-  // Load initial party if route params provided
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+
+  // Load firm bank accounts & optional initial party through service layer
   useEffect(() => {
     if (!firmId) return;
 
+    void bankAccountService.listBankAccounts(firmId).then((accounts) => {
+      setBankAccounts(accounts);
+    });
+
     if (searchParams.partyId) {
       if (searchParams.partyType === 'SUPPLIER') {
-        const sup = supplierRepository.findById(firmId, searchParams.partyId);
-        if (sup) setSupplier(sup);
+        void supplierService.getSupplierById(firmId, searchParams.partyId).then((sup) => {
+          if (sup) setSupplier(sup);
+        });
       } else {
-        const cust = customerRepository.findById(firmId, searchParams.partyId);
-        if (cust) setCustomer(cust);
+        void customerService.getCustomerById(firmId, searchParams.partyId).then((cust) => {
+          if (cust) setCustomer(cust);
+        });
       }
     }
   }, [firmId, searchParams.partyId, searchParams.partyType]);
@@ -185,11 +191,14 @@ export default function PaymentsScreen() {
     return outstandingInvoices.find((inv) => inv.invoiceId === linkedInvoiceId) || null;
   }, [linkedInvoiceId, outstandingInvoices]);
 
-  // Handle Mode Change (v4.9 rule: bankAccountId must be null for cash)
+  // Handle Mode Change (v4.9 rule: bankAccountId must be null for cash; auto-select default bank otherwise)
   const handleModeChange = (newMode: PaymentMode) => {
     setMode(newMode);
     if (newMode === 'CASH') {
       setBankAccountId('');
+    } else if (!bankAccountId && bankAccounts.length > 0) {
+      const def = bankAccounts.find((b) => b.isDefault === 1) ?? bankAccounts[0];
+      setBankAccountId(def.id);
     }
   };
 
@@ -247,7 +256,7 @@ export default function PaymentsScreen() {
           metalPurityPct: parseFloat(metalPurityPct || '0'),
           metalRatePaisePerGram: rupeesToPaise(parseFloat(metalRateRupeesPerGram || '0')) || 0,
           moneyAmountPaise: moneyPaise,
-          moneyMode: moneyPaise > 0 ? mode : undefined,
+          moneyMode: moneyPaise > 0 ? mode : null,
           bankAccountId: moneyPaise > 0 && mode !== 'CASH' ? bankAccountId.trim() : null,
           linkedPurchaseInvoiceId: linkedInvoiceId || null,
           notes: notes.trim() || null,
@@ -358,6 +367,8 @@ export default function PaymentsScreen() {
   const resetForm = () => {
     setSuccessResult(null);
     setAmountRupees('');
+    setMetalWeightGrams('');
+    setMetalRateRupeesPerGram('');
     setNotes('');
     setReason('');
     setLinkedInvoiceId(null);
@@ -365,6 +376,11 @@ export default function PaymentsScreen() {
       setBankAccountId('');
     }
   };
+
+  const submitTotalRupees =
+    (partyType === 'SUPPLIER' && supplierPayType === 'METAL_OR_MIXED'
+      ? calculatedMetal.metalValuePaise / 100
+      : 0) + (parseFloat(amountRupees || '0') || 0);
 
   return (
     <TwoToneWrapper
@@ -715,13 +731,33 @@ export default function PaymentsScreen() {
               <Text style={styles.inputLabel}>
                 Bank Account <Text style={styles.required}>*</Text>
               </Text>
-              <TextInput
-                style={styles.textInput}
-                placeholder="Bank Account Name or A/C Number"
-                placeholderTextColor="#94A3B8"
-                value={bankAccountId}
-                onChangeText={setBankAccountId}
-              />
+              {bankAccounts.length > 0 ? (
+                <View style={styles.bankChipsRow}>
+                  {bankAccounts.map((b) => (
+                    <TouchableOpacity
+                      key={b.id}
+                      style={[
+                        styles.bankChip,
+                        bankAccountId === b.id && styles.bankChipActive,
+                      ]}
+                      onPress={() => setBankAccountId(b.id)}
+                    >
+                      <Text
+                        style={[
+                          styles.bankChipText,
+                          bankAccountId === b.id && styles.bankChipTextActive,
+                        ]}
+                      >
+                        {b.bankName} ({b.accountNumber.slice(-4)})
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : (
+                <Text style={styles.fieldNote}>
+                  Add a bank account in Settings before recording BANK/UPI payments.
+                </Text>
+              )}
               <Text style={styles.fieldNote}>
                 Required for Bank and UPI payments.
               </Text>
@@ -785,7 +821,7 @@ export default function PaymentsScreen() {
                 <Check size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
                 <Text style={styles.submitButtonText}>
                   Record {partyType === 'CUSTOMER' ? 'Receipt' : 'Payment'} ({currencySymbol}
-                  {amountRupees ? parseFloat(amountRupees || '0').toFixed(2) : '0.00'})
+                  {submitTotalRupees.toFixed(2)})
                 </Text>
               </>
             )}
@@ -880,6 +916,15 @@ export default function PaymentsScreen() {
                     {currencySymbol}{(successResult.result.payment.amountPaise / 100).toFixed(2)}
                   </Text>
                 </View>
+
+                {successResult.result.payment.receiptNumber && (
+                  <View style={styles.receiptRow}>
+                    <Text style={styles.receiptLabel}>Receipt No:</Text>
+                    <Text style={styles.receiptValueBold}>
+                      {successResult.result.payment.receiptNumber}
+                    </Text>
+                  </View>
+                )}
 
                 <View style={styles.receiptRow}>
                   <Text style={styles.receiptLabel}>Mode:</Text>
@@ -1269,6 +1314,32 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#64748B',
     marginTop: 4,
+  },
+  bankChipsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 4,
+  },
+  bankChip: {
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  bankChipActive: {
+    backgroundColor: '#2563EB',
+    borderColor: '#2563EB',
+  },
+  bankChipText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  bankChipTextActive: {
+    color: '#FFFFFF',
   },
   submitButton: {
     flexDirection: 'row',

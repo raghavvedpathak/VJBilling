@@ -179,12 +179,14 @@ export const metalFlowService = {
             (entry.weightMg * (entry.purityPct || 0)) / 100
           );
           break;
-        case 'LABOUR_IN_GOLD':
-          // ⚠️ P3-FIX-5: LABOUR_IN_GOLD.weightMg is already fine mg. purityPct stored = 0.
-          // Do NOT apply purityPct/100 multiplier. Formula: - SUM(LABOUR_IN_GOLD.weightMg).
+        case 'LABOUR_IN_METAL':
+          // P3-FIX-5: weightMg is already fine mg (purityPct = 0) — NO multiply
           karigarLabourGoldFineMg += entry.weightMg || 0;
           break;
         default:
+          if ((entry.type as string) === 'LABOUR_IN_GOLD') {
+            karigarLabourGoldFineMg += entry.weightMg || 0;
+          }
           break;
       }
     }
@@ -314,7 +316,7 @@ export const metalFlowService = {
     const karigars = conn
       .select()
       .from(karigar)
-      .where(and(eq(karigar.firmId, firmId), eq(karigar.isDeleted, 0)))
+      .where(eq(karigar.firmId, firmId))
       .all?.() ?? [];
 
     const ledgerEntries = conn
@@ -350,7 +352,7 @@ export const metalFlowService = {
           case 'METAL_OUT_REVERSAL':
             kBalanceMg -= Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
             break;
-          case 'LABOUR_IN_GOLD':
+          case 'LABOUR_IN_METAL':
             // P3-FIX-5: NO purity multiplier — already fine mg
             kBalanceMg -= entry.weightMg || 0;
             break;
@@ -358,7 +360,14 @@ export const metalFlowService = {
             // Decision D2: NO purity multiplier — already fine mg
             kBalanceMg -= entry.weightMg || 0;
             break;
+          case 'METAL_CREDIT_PAID_FINE':
+          case 'METAL_CREDIT_PAID_CASH':
+            kBalanceMg += entry.weightMg || 0;
+            break;
           default:
+            if ((entry.type as string) === 'LABOUR_IN_GOLD') {
+              kBalanceMg -= entry.weightMg || 0;
+            }
             break;
         }
       }
@@ -450,14 +459,21 @@ export const metalFlowService = {
         case 'METAL_IN':
           returned += Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
           break;
-        case 'LABOUR_IN_GOLD':
-          // ⚠️ D2 & P3-FIX-5: purityPct stored = 0, weightMg is already fine mg — NO MULTIPLY!
+        case 'LABOUR_IN_METAL':
+          // D2 & P3-FIX-5: purityPct stored = 0, weightMg is already fine mg — NO MULTIPLY
           labourGold += entry.weightMg || 0;
           break;
         case 'METAL_SETTLED_AS_MONEY':
           settledAsMoney += entry.weightMg || 0;
           break;
+        case 'METAL_CREDIT_PAID_FINE':
+        case 'METAL_CREDIT_PAID_CASH':
+          issued += entry.weightMg || 0;
+          break;
         default:
+          if ((entry.type as string) === 'LABOUR_IN_GOLD') {
+            labourGold += entry.weightMg || 0;
+          }
           break;
       }
     }

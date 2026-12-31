@@ -1,231 +1,393 @@
-// services/phase3/creditNoteService.ts — Phase 3 Credit Note & Return Governance Service
-// Implements STEP 13 Specification (v5.1 / v5.4 GAP 6 / v5.14 / v5.18 / v5.20 / v5.25 / v4.5 / v4.6 / v4.8)
-// RETURNED status governance, createCreditNote() atomic transaction spec,
-// restoreItemFromSale() phantom-aware contract, approveReturnedItem().
+// services/phase3/creditNoteService.ts — Phase 3 Credit Note & Return Governance Service (v5.80)
+// STEP 13: Cumulative partial credit notes (FIX-PARTIALCN-STATUS-1), exact round-off tie-out
+// (FIX-CN-TIEOUT-1), note GST split (FIX-P3-NOTEGST-1), atomic old-metal voiding
+// (FIX-CN-OLDMETAL-CONSUMED-1 / FIX-CN-OLDMETAL-TX-1), serialized/loose/phantom return
+// (FIX-P3-CNRETURN-1 / FIX-CN-STEP8-1 / FIX-P3-RESTORE-PHASE2VOCAB-1), and supplier-return
+// origin rejection (FIX-P3-RETURNED-ALIGN-1 / FIX-P3-RETURNED-ORIGIN-1).
 
 import * as Crypto from 'expo-crypto';
-import db, { db as dbNamed } from '@/db/client';
+import { safeTransaction } from '@/db/safeTransaction';
 import { creditNoteRepository } from '@/repositories/phase3/creditNoteRepository';
 import { invoiceRepository } from '@/repositories/phase3/invoiceRepository';
 import { ledgerRepository } from '@/repositories/phase3/ledgerRepository';
 import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
-import { updateOldMetalLotStatus } from '@/services/phase2/oldMetalLotService';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
+import { fyService } from '@/services/phase1/fyService';
+import { oldMetalLotService } from '@/services/phase2/oldMetalLotService';
+import { looseStockService } from '@/services/phase2/looseStockService';
 import { generateInvoiceNumber } from '@/services/phase3/invoiceNumberService';
 import { accountingTruthService } from '@/services/phase3/accountingTruthService';
+import { parseDraftOldMetalLines } from '@/services/phase3/invoicePreviewService';
 import { sanitizeText } from '@/utils/sanitize';
 import { getDeviceId } from '@/utils/deviceId';
 import { now } from '@/utils/now';
 import { ERR } from '@/constants/errorCodes';
-import {
+import type {
   CreditNote,
   CreateCreditNoteInput,
-  RestoreItemFromSaleInput,
+  CreateCreditNoteResult,
   ApproveReturnedItemInput,
   SaleInvoiceItem,
 } from '@/types/phase3/phase3.types';
 
-function getSafeDeviceId(): string {
-  try {
-    return getDeviceId();
-  } catch {
-    return 'DEV-DEVICE-ID';
+/**
+ * SYNCHRONOUS Tx-core (FIX-P3-CNRETURN-1 v5.73, FIX-P3-RESTORE-PHASE2VOCAB-1 v5.60,
+ * FIX-P3-RESTORE-SCOPE-1 v5.60, FIX-V520-5 v5.20):
+ * Called ONLY by createCreditNote() Step 8 after the credit_notes row is inserted.
+ * No public wrapper — guards and safeTransaction belong to createCreditNote().
+ * Scope: SERIALIZED_ITEM lines only (stockLotId is items.id; loose lots use restoreToLooseLot).
+ */
+export function restoreItemFromSaleTx(
+  tx: any,
+  stockLotId: string,
+  creditNoteId: string,
+  firmId: string
+): void {
+  const deviceId = getDeviceId();
+  const timestamp = now();
+
+  // Step 24: Serialized items.id must exist, belong to firmId, and be SOLD or PHANTOM_SOLD
+  const item = itemRepository.getById(tx, firmId, stockLotId);
+  if (!item || item.firmId !== firmId) {
+    throw new Error(ERR.ITEM_NOT_SOLD);
   }
-}
-
-
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
-  if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
-    return customTx;
+  if (item.status !== 'SOLD' && item.status !== 'PHANTOM_SOLD') {
+    throw new Error(ERR.ITEM_NOT_SOLD);
   }
-  const fallback = dbNamed || db;
-  return (fallback as any)?.db ? (fallback as any).db : fallback;
+
+  // Step 25: Verify creditNote belongs to firmId and links to invoice containing this item
+  const creditNote = creditNoteRepository.findById(tx, firmId, creditNoteId);
+  if (!creditNote) {
+    throw new Error(ERR.CREDIT_NOTE_NOT_VALID);
+  }
+  const invoiceItems = invoiceRepository.getItemsByInvoiceId(creditNote.originalInvoiceId, tx);
+  const onInvoice = invoiceItems.some(
+    (itm) => itm.lineType !== 'LOOSE_LOT' && itm.stockLotId === stockLotId
+  );
+  if (!onInvoice) {
+    throw new Error(ERR.CREDIT_NOTE_NOT_VALID);
+  }
+
+  const prevStatus = item.status;
+  const nextStatus = prevStatus === 'PHANTOM_SOLD' ? 'PHANTOM_AVAILABLE' : 'RETURNED';
+
+  // Step 27: Phase 2 EXCEPTION 2 — direct updateStatus(tx, firmId, itemId, newStatus)
+  itemRepository.updateStatus(tx, firmId, stockLotId, nextStatus);
+
+  // Reconciled phantom return: clear BOTH reconciliation links & reset real item (Phase 2 EXCEPTION 3)
+  if (prevStatus === 'PHANTOM_SOLD' && item.phantomStockId) {
+    const realItemId = item.phantomStockId;
+    const realItem = itemRepository.getById(tx, firmId, realItemId);
+
+    // Mandatory guard (FIX-P3-RESTORE-PHASE2VOCAB-1): real item MUST be SOLD and back-linked to this phantom
+    if (
+      !realItem ||
+      realItem.firmId !== firmId ||
+      realItem.status !== 'SOLD' ||
+      realItem.phantomStockId !== stockLotId
+    ) {
+      throw new Error(ERR.CREDIT_NOTE_NOT_VALID);
+    }
+
+    // (a) Clear phantom side
+    itemRepository.update(tx, stockLotId, {
+      phantomStockId: null,
+      updatedAt: timestamp,
+    });
+
+    // (b) Reset real item SOLD -> AVAILABLE and clear back-reference
+    itemRepository.updateStatus(tx, firmId, realItemId, 'AVAILABLE');
+    itemRepository.update(tx, realItemId, {
+      phantomStockId: null,
+      updatedAt: timestamp,
+    });
+
+    // Second item_events row for the real item
+    itemEventRepository.insert(tx, {
+      id: Crypto.randomUUID(),
+      itemId: realItemId,
+      firmId,
+      eventType: 'ITEM_STATUS_CHANGED',
+      severity: 'INFO',
+      performedBy: deviceId,
+      oldValue: 'SOLD',
+      newValue: 'AVAILABLE',
+      reason: `Credit note ${creditNoteId} — reconciliation broken`,
+      timestamp,
+    });
+
+    // Phase3AuditPayload PHANTOM_RECONCILE_BROKEN event
+    auditRepository.log(tx, {
+      eventType: 'PHANTOM_RECONCILE_BROKEN',
+      firmId,
+      entityId: stockLotId,
+      deviceId,
+      payload: {
+        phantomItemId: stockLotId,
+        realItemId,
+        creditNoteId,
+      },
+    });
+  }
+
+  // Step 28: Phase 2 EXCEPTION 2 audit trail in item_events
+  itemEventRepository.insert(tx, {
+    id: Crypto.randomUUID(),
+    itemId: stockLotId,
+    firmId,
+    eventType: 'ITEM_STATUS_CHANGED',
+    severity: 'INFO',
+    performedBy: deviceId,
+    oldValue: prevStatus,
+    newValue: nextStatus,
+    reason: `Credit note ${creditNoteId}`,
+    timestamp,
+  });
+
+  // Step 29: Phase3AuditPayload ITEM_RETURNED event
+  auditRepository.log(tx, {
+    eventType: 'ITEM_RETURNED',
+    firmId,
+    entityId: stockLotId,
+    deviceId,
+    payload: {
+      stockLotId,
+      creditNoteId,
+    },
+  });
 }
 
 /**
- * Creates a Credit Note for an invoice reversal or partial return.
- * Executes the 12-step atomic transaction inside a single db.transaction().
+ * STEP 13 — createCreditNote():
+ * Wrapper: Dual guard -> sanitizeText(reason) -> resolveTransactionFyId(firmId, cnDate) ->
+ * ONE synchronous safeTransaction() -> post-commit MMKV cache invalidation.
  */
-export async function createCreditNote(input: CreateCreditNoteInput): Promise<CreditNote> {
+export async function createCreditNote(
+  input: CreateCreditNoteInput
+): Promise<CreateCreditNoteResult> {
   // Step 1: Dual guard
   await leaseService.assertNoActiveLease();
   safeModeService.assertNotInSafeMode();
 
-  if (!input.firmId) {
-    throw new Error('FIRM_ID_REQUIRED');
-  }
-  if (!input.originalInvoiceId) {
-    throw new Error('ORIGINAL_INVOICE_ID_REQUIRED');
-  }
+  if (!input.firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+  if (!input.originalInvoiceId) throw new Error(ERR.INVOICE_NOT_FOUND);
 
-  // Step 5 sanitize check upfront: reason = sanitizeText(input.reason)
-  // throw INVALID_TEXT_CONTENT if sanitizeText() rejects it (FIX-SANITIZE-1, v5.25)
-  if (!input.reason || typeof input.reason !== 'string' || input.reason.trim().length === 0) {
+  if (!input.reason || typeof input.reason !== 'string' || !input.reason.trim()) {
     throw new Error(ERR.INVALID_TEXT_CONTENT);
   }
   const sanitizedReason = sanitizeText(input.reason);
-  if (!sanitizedReason) {
+  if (!sanitizedReason || !sanitizedReason.trim()) {
     throw new Error(ERR.INVALID_TEXT_CONTENT);
   }
 
-  const deviceId = getSafeDeviceId();
-  const conn = getDb();
+  // Step 4 (wrapper): Resolve fyId from cnDate BEFORE opening synchronous transaction (FIX-CN-FYID-1)
+  const fyId = await fyService.resolveTransactionFyId(input.firmId, input.cnDate);
+  const deviceId = getDeviceId();
 
-  return conn.transaction(async (tx: any) => {
-    // Step 2: Load original invoice by originalInvoiceId — verify status === 'POSTED' and belongs to firmId
-    const invoice = await invoiceRepository.getWithItems(input.originalInvoiceId, tx);
-    if (!invoice || invoice.firmId !== input.firmId) {
-      throw new Error(ERR.INVOICE_NOT_FOUND);
-    }
-    if (invoice.status !== 'POSTED') {
-      throw new Error('INVOICE_NOT_POSTED: Only POSTED invoices can have credit notes issued');
-    }
+  const result = safeTransaction((tx) => {
+    // Step 2: Load original invoice & verify POSTED + firm ownership
+    const invoice = invoiceRepository.getWithItems(input.originalInvoiceId, input.firmId, tx);
+    if (!invoice) throw new Error(ERR.INVOICE_NOT_FOUND);
+    if (invoice.status !== 'POSTED') throw new Error(ERR.INVOICE_NOT_POSTED);
+    if (!invoice.customerId) throw new Error(ERR.CUSTOMER_REQUIRED);
 
-    // Step 3: Verify each returnedItemId belongs to the original invoice
-    if (!input.returnedItemIds || !Array.isArray(input.returnedItemIds) || input.returnedItemIds.length === 0) {
-      throw new Error('RETURNED_ITEMS_REQUIRED: At least one returned item must be specified');
+    // Step 3: Validate returnedItemIds (non-empty, on invoice, no duplicates, not previously credited)
+    if (!Array.isArray(input.returnedItemIds) || input.returnedItemIds.length === 0) {
+      throw new Error(ERR.CREDIT_NOTE_NO_ITEMS);
     }
 
-    const invoiceItems = invoice.items || [];
-    const invoiceItemMap = new Map<string, SaleInvoiceItem>();
+    const invoiceItems = invoice.items;
+    const itemMap = new Map<string, SaleInvoiceItem>();
     for (const itm of invoiceItems) {
-      invoiceItemMap.set(itm.id, itm);
+      itemMap.set(itm.id, itm);
     }
 
+    const alreadyReturned = creditNoteRepository.getCreditedLineIds(tx, input.firmId, invoice.id);
+    const seenInRequest = new Set<string>();
     const returnedItems: SaleInvoiceItem[] = [];
+
     for (const retId of input.returnedItemIds) {
-      const itm = invoiceItemMap.get(retId);
-      if (!itm) {
-        throw new Error(`${ERR.CREDIT_NOTE_NOT_VALID}: Item ${retId} does not belong to invoice ${input.originalInvoiceId}`);
+      const itm = itemMap.get(retId);
+      if (!itm) throw new Error(ERR.ITEM_NOT_ON_INVOICE);
+      if (alreadyReturned.has(retId) || seenInRequest.has(retId)) {
+        throw new Error(ERR.ITEM_ALREADY_RETURNED);
       }
+      seenInRequest.add(retId);
       returnedItems.push(itm);
     }
 
-    // Step 4: generateInvoiceNumber(tx, firmId, fyId, 'CN') → cnNumber
-    const cnNumber = await generateInvoiceNumber(tx, input.firmId, invoice.fyId, 'CN');
+    // Step 4 (tx): Allocate CN number using wrapper-resolved fyId
+    const cnNumber = generateInvoiceNumber(tx, input.firmId, fyId, 'CN');
 
-    // Step 5: Insert credit_notes row.
-    // FIX-V520-9 (v5.20) explicit computation rules:
-    // isPartial = returnedItemIds.length < invoice.items.length ? 1 : 0
-    // creditAmountPaise = sum(lineTotalPaise for returned items only)
-    const isPartial = input.returnedItemIds.length < invoiceItems.length ? 1 : 0;
-    const creditAmountPaise = returnedItems.reduce((sum, itm) => sum + (itm.lineTotalPaise || 0), 0);
-    const nowIso = now();
-    const cnDate = input.cnDate || nowIso;
+    // Step 5: Cumulative isPartial, exact round-off tie-out, and cumulative note GST split
+    const isPartial =
+      alreadyReturned.size + returnedItems.length < invoiceItems.length ? 1 : 0;
+
+    const returnedLinesTotal = returnedItems.reduce(
+      (sum, itm) => sum + (itm.lineTotalPaise ?? 0),
+      0
+    );
+    const creditAmountPaise =
+      returnedLinesTotal + (isPartial === 0 ? (invoice.roundOffPaise ?? 0) : 0);
+
+    // FIX-P3-NOTEGST-1 (v5.73): Taxable & cumulative CGST/SGST rounding split
+    const taxableValuePaise = returnedItems.reduce(
+      (sum, itm) => sum + ((itm.lineTotalPaise ?? 0) - (itm.lineGstPaise ?? 0)),
+      0
+    );
+    let priorGst = 0;
+    for (const lineId of alreadyReturned) {
+      priorGst += itemMap.get(lineId)?.lineGstPaise ?? 0;
+    }
+    const nowGst = returnedItems.reduce((sum, itm) => sum + (itm.lineGstPaise ?? 0), 0);
+    const cgstPaise = Math.round((priorGst + nowGst) / 2) - Math.round(priorGst / 2);
+    const sgstPaise = nowGst - cgstPaise;
+
+    // Step 10 vs Step 9 remainingOldMetalCreditPaise
+    const remainingOldMetalCreditPaise =
+      isPartial === 1 ? (invoice.oldMetalDeductionPaise ?? 0) : 0;
+
+    const timestamp = now();
     const creditNoteId = Crypto.randomUUID();
 
-    // Step 9 & 10 remainingOldMetalCreditPaise rule
-    let remainingOldMetalCreditPaise = 0;
-    if (isPartial === 1) {
-      // Step 10: PARTIAL CN: old metal CREDIT entry NOT reversed.
-      remainingOldMetalCreditPaise = invoice.oldMetalDeductionPaise || 0;
-    } else {
-      // Step 9: FULL CN: remainingOldMetalCreditPaise = 0
-      remainingOldMetalCreditPaise = 0;
-    }
-
-    creditNoteRepository.insert(tx, {
+    const creditNote = creditNoteRepository.insert(tx, {
       id: creditNoteId,
       firmId: input.firmId,
-      fyId: invoice.fyId,
+      fyId,
       originalInvoiceId: invoice.id,
       cnNumber,
-      cnDate,
-      reason: sanitizedReason,
+      cnDate: input.cnDate,
+      reason: sanitizedReason.trim(),
       returnedItemIds: JSON.stringify(input.returnedItemIds),
       creditAmountPaise,
+      taxableValuePaise,
+      cgstPaise,
+      sgstPaise,
       isPartial,
       remainingOldMetalCreditPaise,
       status: 'POSTED',
-      createdAt: nowIso,
+      createdAt: timestamp,
     });
 
-    // Step 6: Update sale_invoice.status → 'VOID'
-    await invoiceRepository.markVoid(invoice.id, tx);
+    // Step 6 (FIX-PARTIALCN-STATUS-1): VOID invoice ONLY on closing CN (isPartial === 0).
+    // Step 9A (FIX-P3-REFUNDVOID-1): VOID status automatically cancels any unpaid PENDING refund.
+    if (isPartial === 0) {
+      invoiceRepository.markVoid(invoice.id, tx);
+    }
 
-    // Step 7: Insert CREDIT ledger entry for creditAmountPaise, linkedEntityType=CREDIT_NOTE
+    // Step 7: Customer ledger CREDIT for creditAmountPaise
     ledgerRepository.insert(tx, {
-      firmId: invoice.firmId,
-      fyId: invoice.fyId,
+      firmId: input.firmId,
+      fyId,
       partyId: invoice.customerId,
       partyType: 'CUSTOMER',
       type: 'CREDIT',
       amountPaise: creditAmountPaise,
       linkedEntityType: 'CREDIT_NOTE',
       linkedEntityId: creditNoteId,
-      description: `Credit Note ${cnNumber} (Reversal of ${invoice.invoiceNumber})`,
-      createdAt: nowIso,
+      description: `Credit Note ${cnNumber} (Reversal of ${invoice.invoiceNumber ?? invoice.id})`,
+      createdAt: timestamp,
     });
-    accountingTruthService.invalidatePartyBalanceCache(input.firmId, invoice.customerId);
 
-    // Step 8: For each returned item (standard CN flow): stockLot.status → 'AVAILABLE' + StockLotEvent AVAILABLE
-    for (const itm of returnedItems) {
-      if (itm.stockLotId) {
-        const lot =
-          (await itemRepository.getById(tx, input.firmId, itm.stockLotId)) ||
-          (await itemRepository.getById(itm.stockLotId, input.firmId));
-        const currentStatus = lot?.status || 'SOLD';
+    // Step 8: Stock restoration per returned line (SERIALIZED_ITEM vs LOOSE_LOT)
+    const holdForInspection = Boolean(input.holdForInspection);
 
-        const nextStatus = currentStatus === 'PHANTOM_SOLD' ? 'PHANTOM_AVAILABLE' : 'AVAILABLE';
-        itemRepository.updateStatus(tx, input.firmId, itm.stockLotId, nextStatus);
+    for (const row of returnedItems) {
+      if (row.lineType === 'LOOSE_LOT') {
+        // Phase 2 P2-4: synchronous restoreToLooseLot inside this transaction
+        looseStockService.restoreToLooseLot(
+          tx,
+          row.stockLotId,
+          input.firmId,
+          row.qtySold!,
+          row.weightSoldMg!,
+          creditNoteId
+        );
+        continue;
+      }
 
+      const item = itemRepository.getById(tx, row.stockLotId);
+      if (!item || item.firmId !== input.firmId) {
+        throw new Error(ERR.ITEM_NOT_SOLD);
+      }
+
+      if (item.status === 'PHANTOM_SOLD') {
+        restoreItemFromSaleTx(tx, row.stockLotId, creditNoteId, input.firmId);
+      } else if (item.status === 'SOLD' && holdForInspection) {
+        restoreItemFromSaleTx(tx, row.stockLotId, creditNoteId, input.firmId);
+      } else if (item.status === 'SOLD') {
+        // Standard flow: Phase 2 EXCEPTION 3 (SOLD -> AVAILABLE + item_events)
+        itemRepository.updateStatus(tx, input.firmId, row.stockLotId, 'AVAILABLE');
         itemEventRepository.insert(tx, {
           id: Crypto.randomUUID(),
-          itemId: itm.stockLotId,
+          itemId: row.stockLotId,
           firmId: input.firmId,
           eventType: 'ITEM_STATUS_CHANGED',
           severity: 'INFO',
           performedBy: deviceId,
-          reason: 'CREDIT_NOTE',
-          oldValue: currentStatus,
-          newValue: nextStatus,
-          timestamp: nowIso,
+          oldValue: 'SOLD',
+          newValue: 'AVAILABLE',
+          reason: `Credit note ${creditNoteId}`,
+          timestamp,
         });
+      } else {
+        throw new Error(ERR.ITEM_NOT_SOLD);
       }
     }
 
-    // Step 9: If FULL CN (isPartial=false) AND invoice had old metal:
-    // insert DEBIT ledger entry for oldMetalPurchase.valuePaise.
-    // Then: const lot = await oldMetalLotRepository.findBySaleInvoiceId(firmId, invoice.id);
-    // if (lot) await updateOldMetalLotStatus(lot.id, firmId, 'VOIDED', 'Full credit note reversal')
-    // If no lot is found, do not throw — treat as already-reconciled.
-    // remainingOldMetalCreditPaise = 0
-    if (isPartial === 0 && (invoice.oldMetalDeductionPaise > 0)) {
-      const lot = await oldMetalLotRepository.findBySaleInvoiceId(input.firmId, invoice.id);
-      const oldMetalValuePaise = invoice.oldMetalDeductionPaise || (lot ? lot.totalAmountPaise ?? 0 : 0);
+    // Step 9: Closing CN (isPartial === 0) with old metal -> reverse old-metal CREDIT & void lots
+    const unvoidedOldMetalLotIds: string[] = [];
 
-      if (oldMetalValuePaise > 0) {
-        ledgerRepository.insert(tx, {
-          firmId: invoice.firmId,
-          fyId: invoice.fyId,
-          partyId: invoice.customerId,
-          partyType: 'CUSTOMER',
-          type: 'DEBIT',
-          amountPaise: oldMetalValuePaise,
-          linkedEntityType: 'CREDIT_NOTE',
-          linkedEntityId: creditNoteId,
-          description: `Old Metal Reversal on Credit Note ${cnNumber}`,
-          createdAt: nowIso,
-        });
-        accountingTruthService.invalidatePartyBalanceCache(input.firmId, invoice.customerId);
+    if (isPartial === 0 && (invoice.oldMetalDeductionPaise ?? 0) > 0) {
+      ledgerRepository.insert(tx, {
+        firmId: input.firmId,
+        fyId,
+        partyId: invoice.customerId,
+        partyType: 'CUSTOMER',
+        type: 'DEBIT',
+        amountPaise: invoice.oldMetalDeductionPaise,
+        linkedEntityType: 'CREDIT_NOTE',
+        linkedEntityId: creditNoteId,
+        description: `Old Metal Reversal on Credit Note ${cnNumber}`,
+        createdAt: timestamp,
+      });
+
+      const oldMetalLines = parseDraftOldMetalLines(invoice.oldMetalLinesJson);
+      const lotIdsToCheck = new Set<string>();
+      for (const line of oldMetalLines) {
+        if (line.oldMetalLotId) lotIdsToCheck.add(line.oldMetalLotId);
       }
 
-      if (lot) {
-        await updateOldMetalLotStatus(lot.id, input.firmId, 'VOIDED', 'Full credit note reversal', tx);
+      // Fallback for pre-oldMetalLinesJson invoices
+      if (lotIdsToCheck.size === 0) {
+        const legacyLot = oldMetalLotRepository.findBySaleInvoiceId(tx, input.firmId, invoice.id);
+        if (legacyLot) lotIdsToCheck.add(legacyLot.id);
+      }
+
+      for (const lotId of lotIdsToCheck) {
+        const lot = oldMetalLotRepository.getById(tx, lotId, input.firmId);
+        if (!lot) continue;
+
+        if (lot.status === 'RECEIVED' || lot.status === 'PENDING') {
+          // Phase 2 P2-7: synchronous updateOldMetalLotStatusTx inside THIS transaction
+          oldMetalLotService.updateOldMetalLotStatusTx(
+            tx,
+            lot.id,
+            input.firmId,
+            'VOIDED',
+            'Full credit note reversal'
+          );
+        } else if (lot.status !== 'VOIDED') {
+          unvoidedOldMetalLotIds.push(lot.id);
+        }
       }
     }
 
-    // Step 10: If PARTIAL CN (isPartial=true): old metal CREDIT entry NOT reversed.
-    // remainingOldMetalCreditPaise = invoice.oldMetalDeductionPaise (handled in Step 5 insert).
-
-    // Step 11: auditRepo.log: eventType = CREDIT_NOTE_CREATED, deviceId: getDeviceId(),
-    // payload = { cnNumber, originalInvoiceId, isPartial, creditAmountPaise }
+    // Step 11: Canonical CREDIT_NOTE_CREATED audit event
     auditRepository.log(tx, {
       eventType: 'CREDIT_NOTE_CREATED',
       firmId: input.firmId,
@@ -236,175 +398,65 @@ export async function createCreditNote(input: CreateCreditNoteInput): Promise<Cr
         originalInvoiceId: invoice.id,
         isPartial,
         creditAmountPaise,
+        unvoidedOldMetalLotIds,
       },
     });
 
-    // Step 12: Return posted credit note
-    const postedCn = await creditNoteRepository.getById(creditNoteId, tx);
-    return postedCn!;
+    return {
+      creditNote,
+      unvoidedOldMetalLotIds,
+      customerId: invoice.customerId,
+    };
   });
+
+  // Post-commit MMKV cache invalidation (NEVER inside safeTransaction callback)
+  accountingTruthService.invalidateCache(input.firmId, 'CUSTOMER', result.customerId);
+
+  return {
+    creditNote: result.creditNote,
+    unvoidedOldMetalLotIds: result.unvoidedOldMetalLotIds,
+  };
 }
 
 /**
- * Restores a specific sold item as RETURNED for re-inspection, linked to a credit note.
- * FULL SERVICE CONTRACT (v4.8 FIX / FEAT-PHANTOM-INVENTORY-1 v1.67 / FIX-V520-5 v5.20)
- * Note: restoreItemFromSale is the ONLY function that may set item.status = 'RETURNED'.
- * For PHANTOM_SOLD items, transitions to 'PHANTOM_AVAILABLE' (never RETURNED).
- */
-export async function restoreItemFromSale(input: RestoreItemFromSaleInput): Promise<void> {
-  // Step 26: Dual guard
-  await leaseService.assertNoActiveLease();
-  safeModeService.assertNotInSafeMode();
-
-  const { stockLotId, creditNoteId, firmId } = input;
-  if (!stockLotId || !creditNoteId || !firmId) {
-    throw new Error('INVALID_INPUT: stockLotId, creditNoteId, and firmId are required');
-  }
-
-  const conn = getDb();
-  const deviceId = getSafeDeviceId();
-
-  return conn.transaction(async (tx: any) => {
-    // Step 24: stockLot exists, belongs to firmId, and status === 'SOLD' or 'PHANTOM_SOLD'
-    const stockLot =
-      (await itemRepository.getById(tx, firmId, stockLotId)) ||
-      (await itemRepository.getById(stockLotId, firmId));
-
-    if (!stockLot || stockLot.firmId !== firmId) {
-      throw new Error(ERR.ITEM_NOT_SOLD);
-    }
-    if (stockLot.status !== 'SOLD' && stockLot.status !== 'PHANTOM_SOLD') {
-      throw new Error(ERR.ITEM_NOT_SOLD);
-    }
-
-    // Step 25: creditNote exists, belongs to firmId, and originalInvoiceId links to the invoice containing this stockLot
-    const creditNote = await creditNoteRepository.getById(creditNoteId, tx);
-    if (!creditNote || creditNote.firmId !== firmId) {
-      throw new Error(ERR.CREDIT_NOTE_NOT_VALID);
-    }
-
-    const invoiceItems = await invoiceRepository.getItemsByInvoiceId(creditNote.originalInvoiceId, tx);
-    const hasItem = invoiceItems.some((itm) => itm.stockLotId === stockLotId);
-    if (!hasItem) {
-      throw new Error(ERR.CREDIT_NOTE_NOT_VALID);
-    }
-
-    const nowIso = now();
-
-    // Step 27: stockLot.status → phantom-aware:
-    // If SOLD → 'RETURNED' (normal path)
-    // If PHANTOM_SOLD → 'PHANTOM_AVAILABLE' (phantom returns to unreconciled debt state)
-    if (stockLot.status === 'SOLD') {
-      itemRepository.updateStatus(tx, firmId, stockLotId, 'RETURNED');
-    } else if (stockLot.status === 'PHANTOM_SOLD') {
-      itemRepository.updateStatus(tx, firmId, stockLotId, 'PHANTOM_AVAILABLE');
-
-      // CRITICAL (FIX-V520-5 v5.20): if phantomStockId was already set (reconciled),
-      // BOTH directions of the reconciliation link MUST be cleared:
-      // (a) phantom.phantomStockId set to null
-      // (b) realItem.phantomStockId set to null + realItem.status reset to AVAILABLE
-      if (stockLot.phantomStockId) {
-        const realItemId = stockLot.phantomStockId;
-
-        // (a) Clear phantom side
-        itemRepository.update(tx, firmId, stockLotId, {
-          phantomStockId: null,
-          updatedAt: nowIso,
-        });
-
-        // (b) Clear real item side and reset status to AVAILABLE
-        const realItem =
-          (await itemRepository.getById(tx, firmId, realItemId)) ||
-          (await itemRepository.getById(realItemId, firmId));
-
-        if (realItem) {
-          itemRepository.updateStatus(tx, firmId, realItemId, 'AVAILABLE');
-          itemRepository.update(tx, firmId, realItemId, {
-            phantomStockId: null,
-            updatedAt: nowIso,
-          });
-        }
-
-        // Write PHANTOM_RECONCILE_BROKEN audit event
-        auditRepository.log(tx, {
-          eventType: 'PHANTOM_RECONCILE_BROKEN',
-          firmId,
-          entityId: stockLotId,
-          deviceId,
-          payload: {
-            phantomItemId: stockLotId,
-            realItemId,
-            creditNoteId,
-          },
-        });
-      }
-    }
-
-    // Step 28: StockLotEvent: { type: 'RETURNED', source: 'CREDIT_NOTE', linkedEntityId: creditNoteId }
-    const nextStatus = stockLot.status === 'PHANTOM_SOLD' ? 'PHANTOM_AVAILABLE' : 'RETURNED';
-    itemEventRepository.insert(tx, {
-      id: Crypto.randomUUID(),
-      itemId: stockLotId,
-      firmId,
-      eventType: 'ITEM_RETURNED',
-      severity: 'INFO',
-      performedBy: deviceId,
-      reason: `CREDIT_NOTE:${creditNoteId}`,
-      oldValue: stockLot.status,
-      newValue: nextStatus,
-      timestamp: nowIso,
-    });
-
-    // Step 29: auditRepo.log: eventType = 'ITEM_RETURNED', deviceId: getDeviceId(), payload = { stockLotId, creditNoteId }
-    auditRepository.log(tx, {
-      eventType: 'ITEM_RETURNED',
-      firmId,
-      entityId: stockLotId,
-      deviceId,
-      payload: {
-        stockLotId,
-        creditNoteId,
-      },
-    });
-  });
-}
-
-/**
- * Transitions a returned item from RETURNED to AVAILABLE after re-inspection.
- * Input: stockLotId, firmId
- * Validation: status === 'RETURNED' → throw ITEM_NOT_RETURNED if not.
- * Writes: stockLot.status → 'AVAILABLE' + StockLotEvent AVAILABLE + audit ITEM_RETURN_APPROVED.
+ * STEP 13 — approveReturnedItem() (FIX-P3-RETURNED-ALIGN-1 v5.61, FIX-P3-RETURNED-ORIGIN-1 v5.62):
+ * Releases a customer-returned item from RETURNED -> AVAILABLE after re-inspection.
+ * Refuses supplier-returned items (latest RETURNED event oldValue === 'DAMAGED') with
+ * ERR.ITEM_RETURNED_TO_SUPPLIER.
  */
 export async function approveReturnedItem(input: ApproveReturnedItemInput): Promise<void> {
   await leaseService.assertNoActiveLease();
   safeModeService.assertNotInSafeMode();
 
   const { stockLotId, firmId } = input;
-  if (!stockLotId || !firmId) {
-    throw new Error('INVALID_INPUT: stockLotId and firmId are required');
-  }
+  if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+  if (!stockLotId) throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
 
-  const conn = getDb();
-  const deviceId = getSafeDeviceId();
+  const deviceId = getDeviceId();
 
-  return conn.transaction(async (tx: any) => {
-    const stockLot =
-      (await itemRepository.getById(tx, firmId, stockLotId)) ||
-      (await itemRepository.getById(stockLotId, firmId));
-
-    if (!stockLot || stockLot.firmId !== firmId) {
-      throw new Error(ERR.ITEM_NOT_RETURNED);
+  safeTransaction((tx) => {
+    const item = itemRepository.getById(tx, stockLotId);
+    if (!item || item.firmId !== firmId) {
+      throw new Error(ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM);
     }
-    if (stockLot.status !== 'RETURNED') {
+    if (item.status !== 'RETURNED') {
       throw new Error(ERR.ITEM_NOT_RETURNED);
     }
 
-    const nowIso = now();
+    // FIX-P3-RETURNED-ORIGIN-1 (v5.62): Block supplier-returned items (DAMAGED -> RETURNED)
+    const lastReturn = itemEventRepository.getLatestByItemIdAndNewValue(
+      tx,
+      stockLotId,
+      'ITEM_STATUS_CHANGED',
+      'RETURNED'
+    );
+    if (lastReturn?.oldValue === 'DAMAGED') {
+      throw new Error(ERR.ITEM_RETURNED_TO_SUPPLIER);
+    }
 
-    // stockLot.status → 'AVAILABLE'
+    const timestamp = now();
     itemRepository.updateStatus(tx, firmId, stockLotId, 'AVAILABLE');
 
-    // StockLotEvent AVAILABLE
     itemEventRepository.insert(tx, {
       id: Crypto.randomUUID(),
       itemId: stockLotId,
@@ -412,60 +464,40 @@ export async function approveReturnedItem(input: ApproveReturnedItemInput): Prom
       eventType: 'ITEM_STATUS_CHANGED',
       severity: 'INFO',
       performedBy: deviceId,
-      reason: 'ITEM_RETURN_APPROVED',
       oldValue: 'RETURNED',
       newValue: 'AVAILABLE',
-      timestamp: nowIso,
+      reason: 'Return approved after re-inspection',
+      timestamp,
     });
 
-    // audit ITEM_RETURN_APPROVED
     auditRepository.log(tx, {
       eventType: 'ITEM_RETURN_APPROVED',
       firmId,
       entityId: stockLotId,
       deviceId,
-      payload: {
-        stockLotId,
-      },
+      payload: { stockLotId },
     });
   });
 }
 
-/**
- * Gets a credit note by its ID.
- */
-export async function getCreditNoteById(
-  id: string,
-  firmId?: string,
-  customTx?: any
-): Promise<CreditNote | null> {
-  const note = await creditNoteRepository.getById(id, customTx);
-  if (!note) return null;
-  if (firmId && note.firmId !== firmId) return null;
-  return note;
+export function getCreditNoteById(id: string, firmId?: string): CreditNote | null {
+  return creditNoteRepository.getById(id, firmId);
 }
 
-/**
- * Gets all credit notes issued against a specific original invoice.
- */
-export async function getCreditNotesByInvoice(
+export function getCreditNotesByInvoice(
   originalInvoiceId: string,
-  firmId: string,
-  customTx?: any
-): Promise<CreditNote[]> {
-  return creditNoteRepository.findByOriginalInvoiceId(firmId, originalInvoiceId, customTx);
+  firmId: string
+): CreditNote[] {
+  return creditNoteRepository.findByOriginalInvoiceId(firmId, originalInvoiceId);
 }
 
-/**
- * Lists all credit notes for a firm.
- */
-export async function listCreditNotes(firmId: string, customTx?: any): Promise<CreditNote[]> {
-  return creditNoteRepository.listByFirm(firmId, customTx);
+export function listCreditNotes(firmId: string): CreditNote[] {
+  return creditNoteRepository.listByFirm(firmId);
 }
 
 export const creditNoteService = {
   createCreditNote,
-  restoreItemFromSale,
+  restoreItemFromSaleTx,
   approveReturnedItem,
   getCreditNoteById,
   getCreditNotesByInvoice,

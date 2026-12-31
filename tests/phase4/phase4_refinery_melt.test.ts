@@ -298,7 +298,11 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         type TEXT NOT NULL,
         weight_mg INTEGER NOT NULL DEFAULT 0,
         purity_pct REAL NOT NULL DEFAULT 0,
+        metal TEXT,
         amount_paise INTEGER NOT NULL DEFAULT 0,
+        money_mode TEXT,
+        bank_account_id TEXT,
+        payment_date TEXT,
         rate_paise_per_gram INTEGER NOT NULL DEFAULT 0,
         is_manual_rate INTEGER NOT NULL DEFAULT 0,
         linked_entity_id TEXT,
@@ -761,15 +765,17 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
       sqlite.prepare(`DELETE FROM karigar`).run();
       sqlite.prepare(`DELETE FROM old_metal_lots`).run();
 
-      // Test karigar with P4-M5 extensions
+      // Insert karigar via Phase 3 repository, then set Phase 4 P4-M5 wastage columns at Phase 4 DB layer
       karigarMasterRepository.insert({
         id: testKarigarId,
         firmId,
         name: 'Suresh Karigar',
-        allowedWastagePct: 1.5,
-        wastageType: 'PERCENT',
-        wastageFixedMg: null,
       });
+      sqlite
+        .prepare(
+          `UPDATE karigar SET allowed_wastage_pct = ?, wastage_type = ?, wastage_fixed_mg = ? WHERE id = ?`
+        )
+        .run(1.5, 'PERCENT', null, testKarigarId);
 
       // Test source lot
       oldMetalLotRepository.insert(db as any, {
@@ -785,18 +791,25 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
       } as any);
     });
 
-    test('P4-M5: karigar table accepts allowedWastagePct, wastageType, and wastageFixedMg', () => {
+    test('P4-M5: karigar table persists allowedWastagePct, wastageType, and wastageFixedMg (Phase 4 owned, preserved by Phase 3 CRUD)', () => {
       const k = karigarMasterRepository.findById(firmId, testKarigarId);
       expect(k).toBeDefined();
       expect(k?.allowedWastagePct).toBe(1.5);
       expect(k?.wastageType).toBe('PERCENT');
       expect(k?.wastageFixedMg).toBeNull();
 
-      // Update to FIXED_MG
+      // Phase 4 layer updates wastage to FIXED_MG
+      sqlite
+        .prepare(
+          `UPDATE karigar SET wastage_type = ?, wastage_fixed_mg = ? WHERE firm_id = ? AND id = ?`
+        )
+        .run('FIXED_MG', 150, firmId, testKarigarId);
+
+      // Phase 3 update (FIX-P3-KEDIT-1) leaves Phase 4 wastage columns intact
       const updated = karigarMasterRepository.update(firmId, testKarigarId, {
-        wastageType: 'FIXED_MG',
-        wastageFixedMg: 150,
+        speciality: 'Chains',
       });
+      expect(updated.speciality).toBe('Chains');
       expect(updated.wastageType).toBe('FIXED_MG');
       expect(updated.wastageFixedMg).toBe(150);
     });
@@ -977,6 +990,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k1,
         type: 'METAL_IN',
+        metal: 'GOLD',
         weightMg: 20000,
         purityPct: 75.0,
       });
@@ -992,6 +1006,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k1,
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 65502,
         purityPct: 91.6, // round(65502 * 0.916) = 60000
       });
@@ -1001,6 +1016,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k1,
         type: 'METAL_OUT_REVERSAL',
+        metal: 'GOLD',
         weightMg: 10917,
         purityPct: 91.6, // round(10917 * 0.916) = 10000
       });
@@ -1033,12 +1049,13 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         status: 'SENT_TO_MELT',
       } as any);
 
-      // Term 11: - Karigar Labour Gold (LABOUR_IN_GOLD entries) = 5,000 mg
+      // Term 11: - Karigar Labour Gold (LABOUR_IN_METAL entries) = 5,000 mg
       // ⚠️ P3-FIX-5: purityPct = 0, weightMg is already fine mg — NO MULTIPLY!
       karigarLedgerRepository.insert({
         firmId,
         karigarId: k1,
-        type: 'LABOUR_IN_GOLD',
+        type: 'LABOUR_IN_METAL',
+        metal: 'GOLD',
         weightMg: 5000,
         purityPct: 0,
       });
@@ -1079,7 +1096,8 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
       karigarLedgerRepository.insert({
         firmId,
         karigarId: k1,
-        type: 'LABOUR_IN_GOLD',
+        type: 'LABOUR_IN_METAL',
+        metal: 'GOLD',
         weightMg: 3500,
         purityPct: 0,
       });
@@ -1165,6 +1183,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k1,
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 25000,
         purityPct: 91.6,
       });
@@ -1172,6 +1191,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k1,
         type: 'METAL_IN',
+        metal: 'GOLD',
         weightMg: 5000,
         purityPct: 91.6,
       });
@@ -1181,6 +1201,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k2,
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 10000,
         purityPct: 90.0,
       });
@@ -1241,6 +1262,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k3,
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 10000,
         purityPct: 90.0,
       });
@@ -1250,6 +1272,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: k3,
         type: 'METAL_IN',
+        metal: 'GOLD',
         weightMg: 4000,
         purityPct: 90.0,
       });
@@ -1258,7 +1281,8 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
       karigarLedgerRepository.insert({
         firmId,
         karigarId: k3,
-        type: 'LABOUR_IN_GOLD',
+        type: 'LABOUR_IN_METAL',
+        metal: 'GOLD',
         weightMg: 200,
         purityPct: 0,
       });
@@ -1468,6 +1492,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: 'karigar-1',
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 10000,
         purityPct: 90,
       });
@@ -1477,6 +1502,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: 'karigar-1',
         type: 'METAL_IN',
+        metal: 'GOLD',
         weightMg: 2000,
         purityPct: 90,
       });
@@ -1533,6 +1559,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: 'karigar-1',
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 8000,
         purityPct: 100,
       });
@@ -1561,6 +1588,7 @@ describe('Phase 4: Refinery Batches & Melt Batches (Steps 4, 5, 6)', () => {
         firmId,
         karigarId: 'karigar-1',
         type: 'METAL_OUT',
+        metal: 'GOLD',
         weightMg: 12000,
         purityPct: 100,
       });

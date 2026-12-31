@@ -1,17 +1,22 @@
-// repositories/phase3/customerRepository.ts — Phase 3 Customer Master Data Access Layer
-// Adheres strictly to STEP 1 Specification (v4.8 Cross-FY, v5.5 SEARCH-P3, v5.9 FIX-CUSTOMER-URD-1)
-// CONSTITUTIONAL RULE: Structurally prevented — NO hard delete method exists in this repository.
+// repositories/phase3/customerRepository.ts — Phase 3 Customer Master Data Access Layer (v5.80)
+// STEP 1: Cross-FY identity, nullable fyId (FIX-CUSTOMER-FYID-1), soft delete & zero-txn hard delete
+// (FIX-PARTY-HARDDELETE-1 / FIX-PARTY-COUNT-1 / FIX-P3-BOOKDEL-1).
 
 import * as Crypto from 'expo-crypto';
-import { eq, and, or, like, asc } from 'drizzle-orm';
+import { eq, and, or, like, asc, sql } from 'drizzle-orm';
 import db, { db as dbNamed } from '@/db/client';
-import { customers } from '@/db/schema';
-import { Customer, NewCustomer } from '@/types/phase3/phase3.types';
+import {
+  customers,
+  saleInvoices,
+  payments,
+  ledgerEntries,
+  estimateInvoices,
+  metalBookings,
+} from '@/db/schema/phase3_money_truth';
+import { Customer, NewCustomer, UpdateCustomerInput } from '@/types/phase3/phase3.types';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -22,11 +27,11 @@ function getDb(customTx?: any): DbOrTx {
 export const customerRepository = {
   /**
    * Inserts a new customer record.
-   * Supports both (tx, customer) and (customer, tx?) call signatures.
+   * Supports (customer, tx?) and (tx, customer).
    */
   insert(arg1: any, arg2?: any): Customer {
     let customerData: NewCustomer;
-    let customTx: any = undefined;
+    let customTx: any;
 
     if (arg1 && typeof arg1 === 'object' && 'name' in arg1 && 'firmId' in arg1) {
       customerData = arg1;
@@ -42,7 +47,7 @@ export const customerRepository = {
     const toInsert = {
       id: customerData.id || Crypto.randomUUID(),
       firmId: customerData.firmId,
-      fyId: customerData.fyId,
+      fyId: customerData.fyId ?? null,
       name: customerData.name,
       mobile: customerData.mobile ?? null,
       gstin: customerData.gstin ?? null,
@@ -55,19 +60,18 @@ export const customerRepository = {
     };
 
     conn.insert(customers).values(toInsert).run();
-
     return toInsert as Customer;
   },
 
   /**
-   * Finds customer by ID within a firm. FirmId is strictly required.
-   * By default filters out soft-deleted customers.
+   * FIX-PARTY-INPUT-1 (v5.52): Returns customer by ID within firm INCLUDING deactivated rows
+   * (no isDeleted filter) — required by reactivateCustomer(), deleteCustomer(), and historical reads.
    * Supports (firmId, id, tx?) and (tx, firmId, id).
    */
   findById(arg1: any, arg2: any, arg3?: any): Customer | null {
     let firmId: string;
     let id: string;
-    let customTx: any = undefined;
+    let customTx: any;
 
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
       firmId = arg1;
@@ -85,21 +89,20 @@ export const customerRepository = {
     const res = conn
       .select()
       .from(customers)
-      .where(and(eq(customers.firmId, firmId), eq(customers.id, id), eq(customers.isDeleted, 0)))
+      .where(and(eq(customers.firmId, firmId), eq(customers.id, id)))
       .get();
 
     return (res as Customer) || null;
   },
 
   /**
-   * Finds customer by mobile number within a firm.
-   * Used for soft-uniqueness check on creation.
+   * Finds an active customer by mobile number within a firm (soft-uniqueness check).
    * Supports (firmId, mobile, tx?) and (tx, firmId, mobile).
    */
   findByMobile(arg1: any, arg2: any, arg3?: any): Customer | null {
     let firmId: string;
     let mobile: string;
-    let customTx: any = undefined;
+    let customTx: any;
 
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
       firmId = arg1;
@@ -117,17 +120,20 @@ export const customerRepository = {
     const res = conn
       .select()
       .from(customers)
-      .where(and(eq(customers.firmId, firmId), eq(customers.mobile, mobile), eq(customers.isDeleted, 0)))
+      .where(
+        and(
+          eq(customers.firmId, firmId),
+          eq(customers.mobile, mobile),
+          eq(customers.isDeleted, 0)
+        )
+      )
       .get();
 
     return (res as Customer) || null;
   },
 
   /**
-   * SEARCH-P3 (v5.5): Customer name/mobile typeahead search.
-   * READ-ONLY — no tx required — no dual guards — no audit write.
-   * Enforces: is_deleted = 0 · Cross-FY rule (v4.8) · firmId MANDATORY.
-   * SQL: WHERE firm_id = ? AND is_deleted = 0 AND (name LIKE '%'||?||'%' OR mobile LIKE '%'||?||'%') ORDER BY name ASC LIMIT 20
+   * SEARCH-P3 (v5.5): Customer name/mobile typeahead search (active only, cross-FY, limit 20).
    */
   searchByNameOrMobile(firmId: string, query: string, customTx?: any): Customer[] {
     if (!firmId) return [];
@@ -153,16 +159,19 @@ export const customerRepository = {
   },
 
   /**
-   * Lists all active (non-deleted) customers for a firm across all FYs.
-   * Ordered by name ASC.
+   * Lists customers for a firm across all FYs, ordered by name ASC.
    */
-  listByFirm(firmId: string, customTx?: any): Customer[] {
+  listByFirm(firmId: string, customTx?: any, includeDeleted = false): Customer[] {
     if (!firmId) return [];
     const conn = getDb(customTx);
+    const condition = includeDeleted
+      ? eq(customers.firmId, firmId)
+      : and(eq(customers.firmId, firmId), eq(customers.isDeleted, 0));
+
     const results = conn
       .select()
       .from(customers)
-      .where(and(eq(customers.firmId, firmId), eq(customers.isDeleted, 0)))
+      .where(condition)
       .orderBy(asc(customers.name))
       .all();
 
@@ -170,14 +179,14 @@ export const customerRepository = {
   },
 
   /**
-   * Updates an existing customer record within a firm.
+   * Updates whitelisted editable fields on a customer row.
    * Supports (firmId, id, updates, tx?) and (tx, firmId, id, updates).
    */
   update(arg1: any, arg2: any, arg3?: any, arg4?: any): Customer {
     let firmId: string;
     let id: string;
-    let updates: Partial<Customer>;
-    let customTx: any = undefined;
+    let updates: UpdateCustomerInput;
+    let customTx: any;
 
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
       firmId = arg1;
@@ -192,9 +201,7 @@ export const customerRepository = {
     }
 
     const conn = getDb(customTx);
-    const updatePayload: Record<string, any> = {
-      updatedAt: now(),
-    };
+    const updatePayload: Record<string, unknown> = { updatedAt: now() };
 
     if (updates.name !== undefined) updatePayload.name = updates.name;
     if (updates.mobile !== undefined) updatePayload.mobile = updates.mobile;
@@ -215,14 +222,140 @@ export const customerRepository = {
   },
 
   /**
-   * Soft-deletes a customer record.
-   * CONSTITUTIONAL RULE: Hard delete is structurally prevented. No delete() method exists.
+   * Sets isDeleted flag (1 = deactivated, 0 = active).
+   * Supports (firmId, id, isDeleted, tx?) and (tx, firmId, id, isDeleted).
+   */
+  setDeleted(arg1: any, arg2: any, arg3: any, arg4?: any): void {
+    let firmId: string;
+    let id: string;
+    let isDeleted: 0 | 1;
+    let customTx: any;
+
+    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
+      firmId = arg1;
+      id = arg2;
+      isDeleted = arg3;
+      customTx = arg4;
+    } else {
+      customTx = arg1;
+      firmId = arg2;
+      id = arg3;
+      isDeleted = arg4;
+    }
+
+    const conn = getDb(customTx);
+    conn
+      .update(customers)
+      .set({ isDeleted, updatedAt: now() })
+      .where(and(eq(customers.firmId, firmId), eq(customers.id, id)))
+      .run();
+  },
+
+  /**
+   * Soft-deletes a customer record (delegates to setDeleted).
    * Supports (firmId, id, tx?) and (tx, firmId, id).
    */
   softDelete(arg1: any, arg2: any, arg3?: any): void {
+    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
+      this.setDeleted(arg1, arg2, 1, arg3);
+    } else {
+      this.setDeleted(arg1, arg2, arg3, 1);
+    }
+  },
+
+  /**
+   * FIX-PARTY-COUNT-1 (v5.52) + FIX-P3-BOOKDEL-1 (v5.80):
+   * Counts all Phase 3 transactions referencing this customer across ALL FYs:
+   * (a) sale_invoices (any status), (b) payments (CUSTOMER), (c) ledger_entries (CUSTOMER),
+   * (d) estimate_invoices (any status), (f) metal_bookings (CUSTOMER, any status).
+   * Note: Phase 2 seams (e) urdPurchaseService.countByCustomerId + oldMetalLotRepository.countByCustomerId
+   * are summed in customerService.deleteCustomer() wrapper before safeTransaction.
+   * Supports (firmId, customerId, tx?) and (tx, firmId, customerId).
+   */
+  countTransactions(arg1: any, arg2: any, arg3?: any): number {
+    let firmId: string;
+    let customerId: string;
+    let customTx: any;
+
+    if (typeof arg1 === 'string' && typeof arg2 === 'string') {
+      firmId = arg1;
+      customerId = arg2;
+      customTx = arg3;
+    } else {
+      customTx = arg1;
+      firmId = arg2;
+      customerId = arg3;
+    }
+
+    const conn = getDb(customTx);
+
+    const invCount =
+      conn
+        .select({ c: sql<number>`count(*)` })
+        .from(saleInvoices)
+        .where(and(eq(saleInvoices.firmId, firmId), eq(saleInvoices.customerId, customerId)))
+        .get()?.c ?? 0;
+
+    const payCount =
+      conn
+        .select({ c: sql<number>`count(*)` })
+        .from(payments)
+        .where(
+          and(
+            eq(payments.firmId, firmId),
+            eq(payments.partyType, 'CUSTOMER'),
+            eq(payments.partyId, customerId)
+          )
+        )
+        .get()?.c ?? 0;
+
+    const ledgerCount =
+      conn
+        .select({ c: sql<number>`count(*)` })
+        .from(ledgerEntries)
+        .where(
+          and(
+            eq(ledgerEntries.firmId, firmId),
+            eq(ledgerEntries.partyType, 'CUSTOMER'),
+            eq(ledgerEntries.partyId, customerId)
+          )
+        )
+        .get()?.c ?? 0;
+
+    const estCount =
+      conn
+        .select({ c: sql<number>`count(*)` })
+        .from(estimateInvoices)
+        .where(
+          and(eq(estimateInvoices.firmId, firmId), eq(estimateInvoices.customerId, customerId))
+        )
+        .get()?.c ?? 0;
+
+    const bookingCount =
+      conn
+        .select({ c: sql<number>`count(*)` })
+        .from(metalBookings)
+        .where(
+          and(
+            eq(metalBookings.firmId, firmId),
+            eq(metalBookings.partyType, 'CUSTOMER'),
+            eq(metalBookings.partyId, customerId)
+          )
+        )
+        .get()?.c ?? 0;
+
+    return invCount + payCount + ledgerCount + estCount + bookingCount;
+  },
+
+  /**
+   * FIX-PARTY-HARDDELETE-1 (v5.50): Hard-deletes a customer by (firmId, id).
+   * MUST ONLY be invoked by customerService.deleteCustomer() after zero-transaction verification & audit.
+   * Supports (firmId, id, tx?) and (tx, firmId, id).
+   */
+  hardDelete(arg1: any, arg2: any, arg3?: any): void {
     let firmId: string;
     let id: string;
-    let customTx: any = undefined;
+    let customTx: any;
 
     if (typeof arg1 === 'string' && typeof arg2 === 'string') {
       firmId = arg1;
@@ -236,8 +369,7 @@ export const customerRepository = {
 
     const conn = getDb(customTx);
     conn
-      .update(customers)
-      .set({ isDeleted: 1, updatedAt: now() })
+      .delete(customers)
       .where(and(eq(customers.firmId, firmId), eq(customers.id, id)))
       .run();
   },

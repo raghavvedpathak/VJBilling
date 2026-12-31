@@ -1,11 +1,10 @@
-// components/InvoiceGstSection.tsx — Phase 3 Step 5 GST Group Selection UI
-// MANDATORY for TAX INVOICE (when firm.gstin is present). Hidden for BILL OF SUPPLY.
-// Pre-populates: Metal Tax Group -> "GST 3%", Making Tax Group -> "GST 5%"
-// Options formatted as: "{groupName} ({cgstRate}% + {sgstRate}%)"
-// Validation error inline: "Select a GST group for Metal and Making to proceed." (never modal)
-// CONSTITUTIONAL RULE: FORBIDDEN to perform inline GST arithmetic in UI. All calculations go through calculateInvoice().
+// components/phase3/InvoiceGstSection.tsx — Phase 3 Step 5 Whole-Value GST Group Selection UI (v5.80)
+// FIX-GST-WHOLEVALUE-1 (v5.55): Single Tax Group picker for the entire taxable value (default "GST 3%").
+// Hidden when firm.gstin is absent (BILL_OF_SUPPLY).
+// FIX-P3-SYNCTX-2 (v5.73): Calls pure synchronous calculateInvoice(input, taxContext).
+// FORBIDDEN: Inline GST arithmetic in UI components.
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -18,38 +17,46 @@ import {
 import { ChevronDown, Check, Percent, AlertCircle } from 'lucide-react-native';
 import { GlassCard } from '@/components/ui/Glass';
 import { getThemeColors } from '@/constants/theme';
-import { TaxGroupWithRates, InvoiceCalculation } from '@/types/phase3/phase3.types';
+import {
+  TaxGroupWithRates,
+  InvoiceCalculation,
+  TaxContext,
+} from '@/types/phase3/phase3.types';
 import { getGroupsWithTTL } from '@/store/phase3/taxGroupStore';
 import { accountingTruthService } from '@/services/phase3/accountingTruthService';
 
 export interface InvoiceGstSectionProps {
   firmId: string;
   hasGstin: boolean;
-  metalTaxGroupId: string | null;
-  makingTaxGroupId: string | null;
-  onSelectMetalTaxGroup: (id: string) => void;
-  onSelectMakingTaxGroup: (id: string) => void;
-  metalError?: string | null;
-  makingError?: string | null;
-  metalValuePaise?: number;
-  makingChargesPaise?: number;
-  stoneAmtPaise?: number;
-  oldMetalDeductionPaise?: number;
-  onCalculationChange?: (calc: InvoiceCalculation) => void;
+  taxGroupId: string | null;
+  onSelectTaxGroup: (id: string) => void;
+  error?: string | null | undefined;
+  metalValuePaise?: number | undefined;
+  makingChargesPaise?: number | undefined;
+  stoneAmtPaise?: number | undefined;
+  discountPaise?: number | undefined;
+  oldMetalDeductionPaise?: number | undefined;
+  onCalculationChange?: ((calc: InvoiceCalculation) => void) | undefined;
+}
+
+function formatBps(bps: number): string {
+  return (bps / 100).toFixed(2).replace(/\.?0+$/, '');
+}
+
+function formatOptionLabel(g: TaxGroupWithRates): string {
+  return `${g.groupName} (${formatBps(g.cgstRate.rateBps)}% + ${formatBps(g.sgstRate.rateBps)}%)`;
 }
 
 export function InvoiceGstSection({
   firmId,
   hasGstin,
-  metalTaxGroupId,
-  makingTaxGroupId,
-  onSelectMetalTaxGroup,
-  onSelectMakingTaxGroup,
-  metalError,
-  makingError,
+  taxGroupId,
+  onSelectTaxGroup,
+  error,
   metalValuePaise = 0,
   makingChargesPaise = 0,
   stoneAmtPaise = 0,
+  discountPaise = 0,
   oldMetalDeductionPaise = 0,
   onCalculationChange,
 }: InvoiceGstSectionProps) {
@@ -63,41 +70,25 @@ export function InvoiceGstSection({
     cardBackground: 'rgba(255,255,255,0.7)',
     error: '#DC2626',
   };
+
   const [groups, setGroups] = useState<TaxGroupWithRates[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeModal, setActiveModal] = useState<'METAL' | 'MAKING' | null>(null);
+  const [modalVisible, setModalVisible] = useState(false);
 
-  // Load active tax groups using TTL cache
+  // Load active tax groups from 5-minute TTL cache & default to "GST 3%"
   useEffect(() => {
     let isMounted = true;
+
     async function loadGroups() {
       try {
         setLoading(true);
         const data = await getGroupsWithTTL(firmId);
-        if (isMounted) {
-          setGroups(data);
+        if (!isMounted) return;
+        setGroups(data);
 
-          // Pre-populate "GST 3%" for Metal if unset
-          if (!metalTaxGroupId) {
-            const default3 = data.find((g) => g.groupName === 'GST 3%');
-            if (default3) {
-              onSelectMetalTaxGroup(default3.id);
-            } else if (data.length > 0) {
-              onSelectMetalTaxGroup(data[0].id);
-            }
-          }
-
-          // Pre-populate "GST 5%" for Making if unset
-          if (!makingTaxGroupId) {
-            const default5 = data.find((g) => g.groupName === 'GST 5%');
-            if (default5) {
-              onSelectMakingTaxGroup(default5.id);
-            } else if (data.length > 1) {
-              onSelectMakingTaxGroup(data[1].id);
-            } else if (data.length > 0) {
-              onSelectMakingTaxGroup(data[0].id);
-            }
-          }
+        if (!taxGroupId && data.length > 0) {
+          const defaultGst3 = data.find((g) => g.groupName === 'GST 3%');
+          onSelectTaxGroup(defaultGst3 ? defaultGst3.id : data[0].id);
         }
       } catch (err) {
         console.error('[InvoiceGstSection] Failed to load tax groups:', err);
@@ -107,178 +98,134 @@ export function InvoiceGstSection({
     }
 
     if (firmId && hasGstin) {
-      loadGroups();
+      void loadGroups();
+    } else {
+      setLoading(false);
     }
+
     return () => {
       isMounted = false;
     };
   }, [firmId, hasGstin]);
 
-  // Live recalculation whenever rates or monetary inputs change
-  // STRICT RULE: All computation goes through calculateInvoice in AccountingTruthService
+  // Live synchronous recalculation via AccountingTruthService (single source of truth)
   useEffect(() => {
-    let isCancelled = false;
-    async function recompute() {
-      if (!hasGstin || !metalTaxGroupId || !makingTaxGroupId) return;
-      try {
-        const result = await accountingTruthService.calculateInvoice({
+    if (!hasGstin || !taxGroupId || !onCalculationChange) return;
+    const selectedGroup = groups.find((g) => g.id === taxGroupId);
+    if (!selectedGroup) return;
+
+    const taxContext: TaxContext = {
+      registered: true,
+      taxGroupId: selectedGroup.id,
+      cgstBps: selectedGroup.cgstRate.rateBps,
+      sgstBps: selectedGroup.sgstRate.rateBps,
+    };
+
+    try {
+      const result = accountingTruthService.calculateInvoice(
+        {
           firmId,
           metalValuePaise,
           makingChargesPaise,
           stoneAmtPaise,
-          metalTaxGroupId,
-          makingTaxGroupId,
+          taxGroupId: selectedGroup.id,
+          discountPaise,
           oldMetalDeductionPaise,
-          hasGstin: true,
-        });
-        if (!isCancelled && onCalculationChange) {
-          onCalculationChange(result);
-        }
-      } catch (err) {
-        // Validation errors (e.g. inactive group) handled by parent or service
-      }
+        },
+        taxContext
+      );
+      onCalculationChange(result);
+    } catch {
+      // Parent handles inline validation (e.g. DISCOUNT_EXCEEDS_VALUE)
     }
-
-    recompute();
-    return () => {
-      isCancelled = true;
-    };
   }, [
     firmId,
     hasGstin,
-    metalTaxGroupId,
-    makingTaxGroupId,
+    taxGroupId,
+    groups,
     metalValuePaise,
     makingChargesPaise,
     stoneAmtPaise,
+    discountPaise,
     oldMetalDeductionPaise,
   ]);
 
-  // If firm has no GSTIN -> BILL_OF_SUPPLY. GST section is completely hidden.
+  // Unregistered firm -> BILL_OF_SUPPLY; GST section completely hidden.
   if (!hasGstin) {
     return null;
   }
 
-  const selectedMetalGroup = groups.find((g) => g.id === metalTaxGroupId);
-  const selectedMakingGroup = groups.find((g) => g.id === makingTaxGroupId);
-
-  const formatOptionLabel = (g: TaxGroupWithRates) => {
-    const cgstPct = (g.cgstRate.rateBps / 100).toFixed(2).replace(/\.00$/, '');
-    const sgstPct = (g.sgstRate.rateBps / 100).toFixed(2).replace(/\.00$/, '');
-    return `${g.groupName} (${cgstPct}% + ${sgstPct}%)`;
-  };
+  const selectedGroup = groups.find((g) => g.id === taxGroupId);
 
   return (
     <GlassCard style={styles.container}>
       <View style={styles.header}>
         <Percent size={18} color={colors.primary} style={{ marginRight: 8 }} />
-        <Text style={[styles.headerTitle, { color: colors.text }]}>GST Rates & Tax Groups</Text>
+        <Text style={[styles.headerTitle, { color: colors.text }]}>Tax Group (GST)</Text>
       </View>
 
       {loading ? (
         <ActivityIndicator size="small" color={colors.primary} style={{ marginVertical: 12 }} />
       ) : (
-        <View style={styles.pickersRow}>
-          {/* Metal GST Picker */}
-          <View style={styles.pickerCol}>
-            <Text style={[styles.pickerLabel, { color: colors.textSecondary }]}>Metal Tax Group</Text>
-            <TouchableOpacity
+        <View>
+          <Text style={[styles.pickerLabel, { color: colors.textSecondary }]}>
+            Tax Group (Applied to whole taxable value)
+          </Text>
+          <TouchableOpacity
+            style={[
+              styles.selectButton,
+              {
+                borderColor: error ? colors.error : colors.border,
+                backgroundColor: colors.cardBackground,
+              },
+            ]}
+            onPress={() => setModalVisible(true)}
+          >
+            <Text
               style={[
-                styles.selectButton,
-                {
-                  borderColor: metalError ? colors.error : colors.border,
-                  backgroundColor: colors.cardBackground || 'rgba(255,255,255,0.05)',
-                },
+                styles.selectValue,
+                { color: selectedGroup ? colors.text : colors.textSecondary },
               ]}
-              onPress={() => setActiveModal('METAL')}
+              numberOfLines={1}
             >
-              <Text
-                style={[
-                  styles.selectValue,
-                  { color: selectedMetalGroup ? colors.text : colors.textSecondary },
-                ]}
-                numberOfLines={1}
-              >
-                {selectedMetalGroup ? formatOptionLabel(selectedMetalGroup) : 'Select Group'}
-              </Text>
-              <ChevronDown size={16} color={colors.textSecondary} />
-            </TouchableOpacity>
+              {selectedGroup ? formatOptionLabel(selectedGroup) : 'Select Tax Group'}
+            </Text>
+            <ChevronDown size={16} color={colors.textSecondary} />
+          </TouchableOpacity>
 
-            {/* Inline validation error (never modal) */}
-            {metalError ? (
-              <View style={styles.inlineErrorRow}>
-                <AlertCircle size={12} color={colors.error} style={{ marginRight: 4 }} />
-                <Text style={[styles.inlineErrorText, { color: colors.error }]}>
-                  {metalError}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-
-          {/* Making GST Picker */}
-          <View style={styles.pickerCol}>
-            <Text style={[styles.pickerLabel, { color: colors.textSecondary }]}>Making Tax Group</Text>
-            <TouchableOpacity
-              style={[
-                styles.selectButton,
-                {
-                  borderColor: makingError ? colors.error : colors.border,
-                  backgroundColor: colors.cardBackground || 'rgba(255,255,255,0.05)',
-                },
-              ]}
-              onPress={() => setActiveModal('MAKING')}
-            >
-              <Text
-                style={[
-                  styles.selectValue,
-                  { color: selectedMakingGroup ? colors.text : colors.textSecondary },
-                ]}
-                numberOfLines={1}
-              >
-                {selectedMakingGroup ? formatOptionLabel(selectedMakingGroup) : 'Select Group'}
-              </Text>
-              <ChevronDown size={16} color={colors.textSecondary} />
-            </TouchableOpacity>
-
-            {/* Inline validation error (never modal) */}
-            {makingError ? (
-              <View style={styles.inlineErrorRow}>
-                <AlertCircle size={12} color={colors.error} style={{ marginRight: 4 }} />
-                <Text style={[styles.inlineErrorText, { color: colors.error }]}>
-                  {makingError}
-                </Text>
-              </View>
-            ) : null}
-          </View>
+          {error ? (
+            <View style={styles.inlineErrorRow}>
+              <AlertCircle size={12} color={colors.error} style={{ marginRight: 4 }} />
+              <Text style={[styles.inlineErrorText, { color: colors.error }]}>{error}</Text>
+            </View>
+          ) : null}
         </View>
       )}
 
-      {/* Tax Group Selector Modal */}
       <Modal
-        visible={activeModal !== null}
+        visible={modalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setActiveModal(null)}
+        onRequestClose={() => setModalVisible(false)}
       >
         <TouchableOpacity
           style={styles.modalOverlay}
           activeOpacity={1}
-          onPress={() => setActiveModal(null)}
+          onPress={() => setModalVisible(false)}
         >
-          <View style={[styles.modalCard, { backgroundColor: colors.background, borderColor: colors.border }]}>
-            <Text style={[styles.modalTitle, { color: colors.text }]}>
-              Select {activeModal === 'METAL' ? 'Metal' : 'Making'} Tax Group
-            </Text>
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: colors.background, borderColor: colors.border },
+            ]}
+          >
+            <Text style={[styles.modalTitle, { color: colors.text }]}>Select Tax Group</Text>
 
             <FlatList
               data={groups}
               keyExtractor={(item) => item.id}
               renderItem={({ item }) => {
-                const isSelected =
-                  activeModal === 'METAL'
-                    ? item.id === metalTaxGroupId
-                    : item.id === makingTaxGroupId;
-
+                const isSelected = item.id === taxGroupId;
                 return (
                   <TouchableOpacity
                     style={[
@@ -289,18 +236,17 @@ export function InvoiceGstSection({
                       },
                     ]}
                     onPress={() => {
-                      if (activeModal === 'METAL') {
-                        onSelectMetalTaxGroup(item.id);
-                      } else {
-                        onSelectMakingTaxGroup(item.id);
-                      }
-                      setActiveModal(null);
+                      onSelectTaxGroup(item.id);
+                      setModalVisible(false);
                     }}
                   >
                     <Text
                       style={[
                         styles.optionText,
-                        { color: isSelected ? colors.primary : colors.text, fontWeight: isSelected ? '700' : '500' },
+                        {
+                          color: isSelected ? colors.primary : colors.text,
+                          fontWeight: isSelected ? '700' : '500',
+                        },
                       ]}
                     >
                       {formatOptionLabel(item)}
@@ -332,13 +278,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
     letterSpacing: 0.3,
-  },
-  pickersRow: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  pickerCol: {
-    flex: 1,
   },
   pickerLabel: {
     fontSize: 12,

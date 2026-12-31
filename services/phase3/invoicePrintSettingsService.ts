@@ -1,9 +1,10 @@
-// services/phase3/invoicePrintSettingsService.ts — Phase 3 Invoice Print Settings Service
-// FIX-INVOICE-PRINT-1 (v5.19)
-// Paper sizes: A4 | A5; Orientations: PORTRAIT | LANDSCAPE.
-// Terms & Conditions toggle + Sanitized multiline text editor (FIX-SANITIZE-1, v5.25).
-// CONSTITUTIONAL RULE: Has ZERO effect on accounting data or Phase 1 app_settings.
+// services/phase3/invoicePrintSettingsService.ts — Phase 3 Invoice Print Settings Service (v5.80)
+// FIX-INVOICE-PRINT-1 (v5.19), FIX-V521-7 (v5.21), FIX-SANITIZE-1 (v5.25), FIX-P3-SAFETX-1 (v5.63).
+// Paper sizes: A4 | A5; Orientations: PORTRAIT | LANDSCAPE (default A5 LANDSCAPE).
+// CONSTITUTIONAL RULE: Zero effect on accounting data or Phase 1 app_settings.
 
+import { safeTransaction } from '@/db/safeTransaction';
+import { ERR } from '@/constants/errorCodes';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
@@ -16,35 +17,14 @@ import {
   PaperSize,
   PageOrientation,
 } from '@/types/phase3/phase3.types';
-import db, { db as dbNamed } from '@/db/client';
 
-function getSafeDeviceId(): string {
-  try {
-    return getDeviceId();
-  } catch {
-    return 'DEV-DEVICE-ID';
-  }
-}
-
-async function executeTransaction<T>(
-  callback: (tx: any) => Promise<T> | T,
-  customTx?: any
-): Promise<T> {
-  if (customTx) {
-    return callback(customTx);
-  }
-  const targetDb = dbNamed || db;
-  if (typeof (targetDb as any).transaction === 'function') {
-    return (targetDb as any).transaction(callback);
-  }
-  return callback(targetDb);
-}
+const VALID_SIZES: readonly PaperSize[] = ['A4', 'A5'];
+const VALID_ORIENTATIONS: readonly PageOrientation[] = ['PORTRAIT', 'LANDSCAPE'];
 
 export const invoicePrintSettingsService = {
   /**
-   * READ-ONLY — no tx, no dual guards, no audit write.
-   * If no record exists, returns canonical defaults:
-   * { paperSize: 'A5', orientation: 'LANDSCAPE', showTermsAndConditions: false, termsAndConditionsText: '' }
+   * FIX-V521-7: Strictly READ-ONLY — never inserts on first call, no tx, no dual guards, no audit.
+   * Returns canonical A5 LANDSCAPE defaults in memory when no row exists.
    */
   async getPrintSettings(firmId: string): Promise<InvoicePrintSettings> {
     if (!firmId) {
@@ -76,55 +56,39 @@ export const invoicePrintSettingsService = {
   },
 
   /**
-   * WRITE — dual guard + audit write.
-   * 1. await assertNoActiveLease(); assertNotInSafeMode()
-   * 2. Validate: paperSize in {'A4','A5'}; orientation in {'PORTRAIT','LANDSCAPE'}
-   * 3. If showTermsAndConditions=true AND text.trim()='' -> force false (UI guards first)
-   * 3b. termsAndConditionsText = sanitizeText(input.termsAndConditionsText, { allowNewlines: true })
-   *     — throw INVALID_TEXT_CONTENT if sanitizeText() rejects it (FIX-SANITIZE-1, v5.25)
-   * 4. INSERT OR REPLACE invoice_print_settings (id = firmId + '_print_settings', using sanitized text)
-   * 5. auditRepo.log: eventType=INVOICE_PRINT_SETTINGS_UPDATED, firmId, entityId:firmId, deviceId:getDeviceId(),
-   *    payload:{paperSize,orientation,showTermsAndConditions}
+   * WRITE — Dual guard, sanitizeText() on T&C (FIX-SANITIZE-1), synchronous safeTransaction(),
+   * and canonical INVOICE_PRINT_SETTINGS_UPDATED audit event.
    */
   async savePrintSettings(
     input: InvoicePrintSettingsInput,
-    firmId: string,
-    customTx?: any
+    firmId: string
   ): Promise<InvoicePrintSettings> {
-    // 1. Dual guard
     await leaseService.assertNoActiveLease();
     safeModeService.assertNotInSafeMode();
 
-    if (!firmId) {
-      throw new Error('FIRM_ID_REQUIRED');
-    }
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
 
-    // 2. Validate paperSize and orientation
-    const validSizes: PaperSize[] = ['A4', 'A5'];
-    const validOrientations: PageOrientation[] = ['PORTRAIT', 'LANDSCAPE'];
-
-    if (!validSizes.includes(input.paperSize)) {
+    if (!VALID_SIZES.includes(input.paperSize)) {
       throw new Error('INVALID_PAPER_SIZE: Must be A4 or A5');
     }
-    if (!validOrientations.includes(input.orientation)) {
+    if (!VALID_ORIENTATIONS.includes(input.orientation)) {
       throw new Error('INVALID_PAGE_ORIENTATION: Must be PORTRAIT or LANDSCAPE');
     }
 
-    // 3b. Sanitize text with allowNewlines: true (FIX-SANITIZE-1, v5.25)
+    // FIX-SANITIZE-1: Sanitize freeform T&C text when provided (throws INVALID_TEXT_CONTENT on rejection)
     let sanitizedText = '';
-    if (input.termsAndConditionsText && typeof input.termsAndConditionsText === 'string') {
-      // sanitizeText throws INVALID_TEXT_CONTENT if invalid / completely stripped
+    if (
+      typeof input.termsAndConditionsText === 'string' &&
+      input.termsAndConditionsText.trim().length > 0
+    ) {
       sanitizedText = sanitizeText(input.termsAndConditionsText, { allowNewlines: true });
     }
 
-    // 3. If showTermsAndConditions=true AND text.trim()='' -> force false
-    let showTerms = Boolean(input.showTermsAndConditions);
-    if (showTerms && sanitizedText.trim().length === 0) {
-      showTerms = false;
-    }
+    // Toggle guard: cannot save ON when T&C text is empty
+    const showTerms = Boolean(input.showTermsAndConditions) && sanitizedText.trim().length > 0;
+    const deviceId = getDeviceId();
 
-    return executeTransaction(async (tx) => {
-      // 4. INSERT OR REPLACE invoice_print_settings
+    return safeTransaction((tx) => {
       const saved = invoicePrintSettingsRepository.upsert(
         {
           firmId,
@@ -136,23 +100,19 @@ export const invoicePrintSettingsService = {
         tx
       );
 
-      // 5. Audit log
-      auditRepository.log(
-        {
-          firmId,
-          eventType: 'INVOICE_PRINT_SETTINGS_UPDATED',
-          entityId: firmId,
-          deviceId: getSafeDeviceId(),
-          payload: {
-            paperSize: input.paperSize,
-            orientation: input.orientation,
-            showTermsAndConditions: showTerms,
-          },
+      auditRepository.log(tx, {
+        eventType: 'INVOICE_PRINT_SETTINGS_UPDATED',
+        firmId,
+        entityId: firmId,
+        deviceId,
+        payload: {
+          paperSize: input.paperSize,
+          orientation: input.orientation,
+          showTermsAndConditions: showTerms,
         },
-        tx
-      );
+      });
 
       return saved;
-    }, customTx);
+    });
   },
 };

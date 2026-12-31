@@ -1,5 +1,7 @@
-// components/InvoicePreviewModal.tsx — Phase 3 Invoice Preview Gate
-// LOCKED UX CONTRACT: UI MUST call previewInvoice() and display preview BEFORE postInvoice() is allowed
+// components/phase3/InvoicePreviewModal.tsx — Phase 3 Invoice Preview Gate (v5.80)
+// LOCKED UX CONTRACT (STEP 7A): UI MUST display previewInvoice() output BEFORE postInvoice().
+// Displays whole-value single-group GST, discount BEFORE GST, old metal AFTER GST,
+// round-off, per-line calculated amounts, and OLD_METAL_EXCESS refund notice.
 
 import React from 'react';
 import {
@@ -11,11 +13,11 @@ import {
   StyleSheet,
   ActivityIndicator,
 } from 'react-native';
-import { FileCheck, X, AlertTriangle, ShieldCheck } from 'lucide-react-native';
+import { FileCheck, X, ShieldCheck } from 'lucide-react-native';
 import type { SaleInvoiceWithItems, InvoiceCalculation } from '@/types/phase3/phase3.types';
 import { formatPaiseToRupees, getCurrencySymbol } from '@/utils/currency';
 
-interface InvoicePreviewModalProps {
+export interface InvoicePreviewModalProps {
   visible: boolean;
   invoice: SaleInvoiceWithItems | null;
   customerName?: string | undefined;
@@ -23,7 +25,11 @@ interface InvoicePreviewModalProps {
   calculation: InvoiceCalculation | null;
   onClose: () => void;
   onConfirmPost: () => void;
-  isPosting?: boolean;
+  isPosting?: boolean | undefined;
+}
+
+function formatBps(bps: number): string {
+  return (bps / 100).toFixed(2).replace(/\.?0+$/, '');
 }
 
 export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
@@ -38,8 +44,32 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
 }) => {
   if (!visible || !invoice) return null;
 
-  const invoiceType = calculation?.invoiceType || 'TAX INVOICE';
+  const invoiceType = calculation?.invoiceType ?? invoice.invoiceType ?? 'TAX_INVOICE';
   const isBillOfSupply = invoiceType === 'BILL_OF_SUPPLY';
+  const typeLabel = isBillOfSupply ? 'BILL OF SUPPLY' : 'TAX INVOICE';
+  const currencySymbol = getCurrencySymbol();
+
+  const hasSilverLine = invoice.items.some((it) => it.metal === 'SILVER');
+  const metalValuePaise =
+    calculation?.metalValuePaise ??
+    invoice.items.reduce((sum, it) => sum + (it.metalValuePaise ?? 0), 0);
+  const makingChargesPaise = calculation?.makingChargesPaise ?? invoice.makingChargesPaise ?? 0;
+  const stoneAmtPaise = calculation?.stoneAmtPaise ?? invoice.stoneAmtPaise ?? 0;
+  const grossValuePaise =
+    calculation?.grossValuePaise ?? metalValuePaise + makingChargesPaise + stoneAmtPaise;
+  const discountPaise = calculation?.discountPaise ?? invoice.discountPaise ?? 0;
+  const taxableValuePaise =
+    calculation?.taxableValuePaise ?? invoice.taxableValuePaise ?? Math.max(0, grossValuePaise - discountPaise);
+  const cgstPaise = calculation?.cgstPaise ?? invoice.cgstPaise ?? 0;
+  const sgstPaise = calculation?.sgstPaise ?? invoice.sgstPaise ?? 0;
+  const totalGstPaise = calculation?.totalGstPaise ?? cgstPaise + sgstPaise;
+  const invoiceTotalPaise = calculation?.invoiceTotalPaise ?? taxableValuePaise + totalGstPaise;
+  const oldMetalDeductionPaise =
+    calculation?.oldMetalDeductionPaise ?? invoice.oldMetalDeductionPaise ?? 0;
+  const roundOffPaise = calculation?.roundOffPaise ?? invoice.roundOffPaise ?? 0;
+  const netPayablePaise = calculation?.netPayablePaise ?? invoice.netPayablePaise ?? 0;
+  const isOldMetalExcess =
+    calculation?.excessType === 'OLD_METAL_EXCESS' || netPayablePaise < 0;
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
@@ -49,10 +79,20 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
           <View style={styles.header}>
             <View style={styles.headerTitleRow}>
               <FileCheck size={20} color="#D97706" />
-              <Text style={styles.headerTitle}>Invoice Preview Gate</Text>
-              <View style={[styles.typeBadge, isBillOfSupply ? styles.typeBadgeSupply : styles.typeBadgeTax]}>
-                <Text style={[styles.typeBadgeText, isBillOfSupply ? styles.typeBadgeSupplyText : styles.typeBadgeTaxText]}>
-                  {invoiceType}
+              <Text style={styles.headerTitle}>Invoice Preview</Text>
+              <View
+                style={[
+                  styles.typeBadge,
+                  isBillOfSupply ? styles.typeBadgeSupply : styles.typeBadgeTax,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.typeBadgeText,
+                    isBillOfSupply ? styles.typeBadgeSupplyText : styles.typeBadgeTaxText,
+                  ]}
+                >
+                  {typeLabel}
                 </Text>
               </View>
             </View>
@@ -62,39 +102,68 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
           </View>
 
           <ScrollView style={styles.scrollContent} showsVerticalScrollIndicator={false}>
-            {/* Customer Details */}
+            {/* Customer & Rate Details */}
             <View style={styles.sectionCard}>
               <Text style={styles.sectionLabel}>CUSTOMER DETAILS</Text>
-              <Text style={styles.customerName}>{customerName || 'Walk-in Customer'}</Text>
-              {customerMobile && <Text style={styles.customerSub}>Mobile: {customerMobile}</Text>}
+              <Text
+                style={[
+                  styles.customerName,
+                  !invoice.customerId && !customerName ? { color: '#DC2626' } : null,
+                ]}
+              >
+                {customerName || (invoice.customerId ? 'Selected Customer' : 'Customer Required')}
+              </Text>
+              {customerMobile ? (
+                <Text style={styles.customerSub}>Mobile: {customerMobile}</Text>
+              ) : null}
               <Text style={styles.customerSub}>Date: {invoice.invoiceDate}</Text>
               <Text style={styles.customerSub}>
-                Bhav Rate: {getCurrencySymbol()}{((invoice.metalRatePaisePerGram || 0) / 100).toFixed(2)} /g
-                {invoice.isManualRate ? ' (Manual Override)' : ' (Standard Daily Rate)'}
+                Gold Rate: {currencySymbol}
+                {((invoice.metalRatePaisePerGram || 0) / 100).toFixed(2)} /g
+                {invoice.isManualRate ? ' (Manual Override)' : ' (Daily Rate)'}
               </Text>
+              {hasSilverLine && invoice.silverRatePaisePerGram ? (
+                <Text style={styles.customerSub}>
+                  Silver Rate: {currencySymbol}
+                  {(invoice.silverRatePaisePerGram / 100).toFixed(2)} /g
+                </Text>
+              ) : null}
             </View>
 
             {/* Line Items */}
             <View style={styles.sectionCard}>
               <Text style={styles.sectionLabel}>ITEMS BREAKDOWN ({invoice.items.length})</Text>
               {invoice.items.map((item, idx) => {
+                const lineCalc = calculation?.lines?.[idx];
                 const isLoose = item.lineType === 'LOOSE_LOT';
                 const weightDisplay = isLoose
-                  ? `${item.qtySold || 1} pcs / ${((item.weightSoldMg || 0) / 1000).toFixed(3)} g`
-                  : `${((item.netWeightMg || item.grossWeightMg || 0) / 1000).toFixed(3)} g (${item.sku || 'No SKU'})`;
+                  ? `${item.qtySold ?? 1} pcs / ${((item.weightSoldMg ?? 0) / 1000).toFixed(3)} g`
+                  : `${((item.netWeightMg ?? item.grossWeightMg ?? 0) / 1000).toFixed(3)} g (${item.sku || item.huid || 'No SKU'})`;
+
+                const lineMetal = lineCalc?.metalValuePaise ?? item.metalValuePaise;
+                const lineMaking = lineCalc?.makingChargesPaise ?? item.makingChargesPaise;
+                const lineStone = lineCalc?.stoneAmountPaise ?? item.stoneAmountPaise;
+                const lineTotal = lineCalc?.lineTotalPaise ?? item.lineTotalPaise;
 
                 return (
                   <View key={item.id || idx} style={styles.itemRow}>
                     <View style={styles.itemColLeft}>
                       <Text style={styles.itemNameText}>{item.itemName}</Text>
-                      <Text style={styles.itemMetaText}>{weightDisplay}</Text>
+                      <Text style={styles.itemMetaText}>
+                        {weightDisplay} · {item.metal}
+                      </Text>
+                      {item.bookingId && item.bookedFineMg > 0 ? (
+                        <Text style={styles.bookingMetaText}>
+                          Booked: {(item.bookedFineMg / 1000).toFixed(3)} g fine
+                        </Text>
+                      ) : null}
                     </View>
                     <View style={styles.itemColRight}>
-                      <Text style={styles.itemTotalText}>
-                        {formatPaiseToRupees(item.lineTotalPaise)}
-                      </Text>
+                      <Text style={styles.itemTotalText}>{formatPaiseToRupees(lineTotal)}</Text>
                       <Text style={styles.itemSubText}>
-                        Metal: {formatPaiseToRupees(item.metalValuePaise)} + Making: {formatPaiseToRupees(item.makingChargesPaise)}
+                        Metal: {formatPaiseToRupees(lineMetal)} + Making:{' '}
+                        {formatPaiseToRupees(lineMaking)}
+                        {lineStone > 0 ? ` + Stone: ${formatPaiseToRupees(lineStone)}` : ''}
                       </Text>
                     </View>
                   </View>
@@ -102,83 +171,120 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
               })}
             </View>
 
-            {/* Accounting Breakdown */}
+            {/* Accounting Summary (Exact STEP 8 Order) */}
             <View style={styles.sectionCard}>
               <Text style={styles.sectionLabel}>FINANCIAL SUMMARY</Text>
 
               <View style={styles.calcRow}>
-                <Text style={styles.calcLabel}>Taxable Metal Value</Text>
-                <Text style={styles.calcValue}>{formatPaiseToRupees(calculation?.metalValuePaise ?? invoice.taxableMetalAmtPaise)}</Text>
+                <Text style={styles.calcLabel}>Metal Value</Text>
+                <Text style={styles.calcValue}>{formatPaiseToRupees(metalValuePaise)}</Text>
               </View>
 
               <View style={styles.calcRow}>
-                <Text style={styles.calcLabel}>Taxable Making Charges</Text>
-                <Text style={styles.calcValue}>{formatPaiseToRupees(calculation?.makingChargesPaise ?? invoice.taxableMakingAmtPaise)}</Text>
+                <Text style={styles.calcLabel}>Making Charges</Text>
+                <Text style={styles.calcValue}>{formatPaiseToRupees(makingChargesPaise)}</Text>
               </View>
 
-              {(invoice.stoneAmtPaise || 0) > 0 && (
+              {stoneAmtPaise > 0 && (
                 <View style={styles.calcRow}>
-                  <Text style={styles.calcLabel}>Stone Charges (0% GST Exempt)</Text>
-                  <Text style={styles.calcValue}>{formatPaiseToRupees(invoice.stoneAmtPaise)}</Text>
+                  <Text style={styles.calcLabel}>Stone Charges (Taxable)</Text>
+                  <Text style={styles.calcValue}>{formatPaiseToRupees(stoneAmtPaise)}</Text>
                 </View>
               )}
+
+              {discountPaise > 0 && (
+                <>
+                  <View style={[styles.calcRow, styles.calcRowSub]}>
+                    <Text style={styles.calcLabel}>Gross Value</Text>
+                    <Text style={styles.calcValue}>{formatPaiseToRupees(grossValuePaise)}</Text>
+                  </View>
+                  <View style={styles.calcRow}>
+                    <Text style={[styles.calcLabel, { color: '#059669' }]}>
+                      Discount (Before GST)
+                    </Text>
+                    <Text style={[styles.calcValue, { color: '#059669' }]}>
+                      - {formatPaiseToRupees(discountPaise)}
+                    </Text>
+                  </View>
+                </>
+              )}
+
+              <View style={[styles.calcRow, styles.calcRowSub]}>
+                <Text style={styles.calcLabelBold}>Taxable Value</Text>
+                <Text style={styles.calcValueBold}>{formatPaiseToRupees(taxableValuePaise)}</Text>
+              </View>
 
               {!isBillOfSupply && (
                 <>
                   <View style={styles.calcRow}>
                     <Text style={styles.calcLabel}>
-                      CGST ({((calculation?.metalCgstBps ?? 150) / 100).toFixed(2)}% Metal + {((calculation?.makingCgstBps ?? 250) / 100).toFixed(2)}% Making)
+                      CGST ({formatBps(calculation?.cgstBps ?? 0)}%)
                     </Text>
-                    <Text style={styles.calcValue}>{formatPaiseToRupees(calculation?.cgstPaise ?? invoice.cgstPaise)}</Text>
+                    <Text style={styles.calcValue}>{formatPaiseToRupees(cgstPaise)}</Text>
                   </View>
 
                   <View style={styles.calcRow}>
                     <Text style={styles.calcLabel}>
-                      SGST ({((calculation?.metalSgstBps ?? 150) / 100).toFixed(2)}% Metal + {((calculation?.makingSgstBps ?? 250) / 100).toFixed(2)}% Making)
+                      SGST ({formatBps(calculation?.sgstBps ?? 0)}%)
                     </Text>
-                    <Text style={styles.calcValue}>{formatPaiseToRupees(calculation?.sgstPaise ?? invoice.sgstPaise)}</Text>
+                    <Text style={styles.calcValue}>{formatPaiseToRupees(sgstPaise)}</Text>
                   </View>
 
                   <View style={[styles.calcRow, styles.calcRowSub]}>
-                    <Text style={styles.calcLabelBold}>Total GST (CGST + SGST)</Text>
-                    <Text style={styles.calcValueBold}>{formatPaiseToRupees(calculation?.totalGstPaise ?? ((invoice.cgstPaise || 0) + (invoice.sgstPaise || 0)))}</Text>
+                    <Text style={styles.calcLabelBold}>Invoice Total (Incl. GST)</Text>
+                    <Text style={styles.calcValueBold}>
+                      {formatPaiseToRupees(invoiceTotalPaise)}
+                    </Text>
                   </View>
                 </>
               )}
 
-              {(invoice.oldMetalDeductionPaise || 0) > 0 && (
+              {oldMetalDeductionPaise > 0 && (
                 <View style={styles.calcRow}>
                   <Text style={[styles.calcLabel, { color: '#059669' }]}>
-                    Old Metal Deduction (Post-GST)
+                    Old Metal Exchange (After GST)
                   </Text>
                   <Text style={[styles.calcValue, { color: '#059669' }]}>
-                    - {formatPaiseToRupees(invoice.oldMetalDeductionPaise)}
+                    - {formatPaiseToRupees(oldMetalDeductionPaise)}
                   </Text>
                 </View>
               )}
 
-              {(invoice.discountPaise || 0) > 0 && (
+              {roundOffPaise !== 0 && (
                 <View style={styles.calcRow}>
-                  <Text style={[styles.calcLabel, { color: '#059669' }]}>Discount</Text>
-                  <Text style={[styles.calcValue, { color: '#059669' }]}>
-                    - {formatPaiseToRupees(invoice.discountPaise)}
+                  <Text style={styles.calcLabel}>Round Off</Text>
+                  <Text style={styles.calcValue}>
+                    {roundOffPaise < 0 ? '- ' : '+ '}
+                    {formatPaiseToRupees(Math.abs(roundOffPaise))}
                   </Text>
                 </View>
               )}
 
               <View style={[styles.calcRow, styles.netRow]}>
-                <Text style={styles.netLabel}>NET PAYABLE</Text>
-                <Text style={styles.netValue}>
-                  {formatPaiseToRupees(calculation?.grandTotalPaise ?? invoice.netPayablePaise)}
+                <Text style={styles.netLabel}>
+                  {isOldMetalExcess ? 'REFUNDABLE EXCESS' : 'NET PAYABLE'}
+                </Text>
+                <Text style={[styles.netValue, isOldMetalExcess ? { color: '#059669' } : null]}>
+                  {isOldMetalExcess
+                    ? formatPaiseToRupees(Math.abs(netPayablePaise))
+                    : formatPaiseToRupees(netPayablePaise)}
                 </Text>
               </View>
+
+              {isOldMetalExcess && (
+                <Text style={styles.excessHint}>
+                  Old metal value exceeds invoice total. Choose Pay Now or Pay Later before posting.
+                </Text>
+              )}
             </View>
 
             {/* Immutability Notice */}
             <View style={styles.warningBox}>
               <ShieldCheck size={16} color="#B45309" style={{ marginRight: 8, marginTop: 2 }} />
               <Text style={styles.warningText}>
-                Review all quantities, purities, weights, and GST rates carefully. After confirmation, items will transition to SOLD atomically and the invoice will become strictly immutable.
+                Review all quantities, purities, weights, discounts, and GST carefully. After
+                confirmation, items transition atomically and the invoice becomes strictly
+                immutable.
               </Text>
             </View>
           </ScrollView>
@@ -259,8 +365,6 @@ const styles = StyleSheet.create({
   },
   typeBadgeTaxText: {
     color: '#2563EB',
-    fontSize: 10,
-    fontWeight: '800',
   },
   typeBadgeSupply: {
     backgroundColor: '#F3F4F6',
@@ -271,8 +375,6 @@ const styles = StyleSheet.create({
   },
   typeBadgeSupplyText: {
     color: '#4B5563',
-    fontSize: 10,
-    fontWeight: '800',
   },
   closeBtn: {
     padding: 6,
@@ -330,6 +432,12 @@ const styles = StyleSheet.create({
     color: '#64748B',
     marginTop: 1,
   },
+  bookingMetaText: {
+    fontSize: 10.5,
+    color: '#2563EB',
+    fontWeight: '700',
+    marginTop: 2,
+  },
   itemTotalText: {
     fontSize: 13,
     fontWeight: '800',
@@ -339,6 +447,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: '#94A3B8',
     marginTop: 1,
+    textAlign: 'right',
   },
   calcRow: {
     flexDirection: 'row',
@@ -388,6 +497,12 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '900',
     color: '#D97706',
+  },
+  excessHint: {
+    fontSize: 11,
+    color: '#047857',
+    fontWeight: '600',
+    marginTop: 6,
   },
   warningBox: {
     flexDirection: 'row',

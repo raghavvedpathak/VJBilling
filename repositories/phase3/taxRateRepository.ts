@@ -2,13 +2,11 @@
 import { eq, and, sql } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 import db, { db as dbNamed } from '@/db/client';
-import { taxRates } from '@/db/schema';
+import { taxRates, taxGroupComponents, saleInvoiceItems } from '@/db/schema';
 import { now } from '@/utils/now';
 import { TaxRate, NewTaxRate } from '@/types/phase3/phase3.types';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -70,6 +68,24 @@ export const taxRateRepository = {
     return res?.count || 0;
   },
 
+  /**
+   * FIX-V555-MINOR-1 (v5.55): One-hop invoice reference check through
+   * tax_group_components -> sale_invoice_items.tax_group_id.
+   */
+  isReferencedByInvoice(taxRateId: string, customTx?: any): boolean {
+    const conn = getDb(customTx);
+    const res = conn
+      .select({ count: sql<number>`count(*)` })
+      .from(saleInvoiceItems)
+      .innerJoin(
+        taxGroupComponents,
+        eq(saleInvoiceItems.taxGroupId, taxGroupComponents.taxGroupId)
+      )
+      .where(eq(taxGroupComponents.taxRateId, taxRateId))
+      .get();
+    return (res?.count || 0) > 0;
+  },
+
   insert(data: NewTaxRate, customTx?: any): TaxRate {
     const conn = getDb(customTx);
     const id = data.id || Crypto.randomUUID();
@@ -90,15 +106,37 @@ export const taxRateRepository = {
     return row as TaxRate;
   },
 
-  updateName(id: string, name: string, customTx?: any): void {
+  update(
+    id: string,
+    firmId: string,
+    patch: { taxName?: string; rateBps?: number },
+    customTx?: any
+  ): void {
     const conn = getDb(customTx);
+    const updateValues: Record<string, unknown> = { updatedAt: now() };
+    if (patch.taxName !== undefined) updateValues.taxName = patch.taxName.trim();
+    if (patch.rateBps !== undefined) updateValues.rateBps = patch.rateBps;
+
+    conn
+      .update(taxRates)
+      .set(updateValues)
+      .where(and(eq(taxRates.id, id), eq(taxRates.firmId, firmId)))
+      .run();
+  },
+
+  updateName(id: string, name: string, firmId?: string, customTx?: any): void {
+    const conn = getDb(customTx);
+    const whereClause = firmId
+      ? and(eq(taxRates.id, id), eq(taxRates.firmId, firmId))
+      : eq(taxRates.id, id);
+
     conn
       .update(taxRates)
       .set({
         taxName: name.trim(),
         updatedAt: now(),
       })
-      .where(eq(taxRates.id, id))
+      .where(whereClause)
       .run();
   },
 

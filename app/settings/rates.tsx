@@ -12,12 +12,10 @@ import {
   ActivityIndicator,
   StyleSheet,
 } from 'react-native';
-import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { useSession } from '@/hooks/useSession';
 import { rateEngineService } from '@/services/phase3/rateEngineService';
-import { RateEngineOutput } from '@/types/phase3/phase3.types';
 import { GlassCard, HeaderPill } from '@/components/ui/Glass';
 import { FixedGlassBar, fixedBarStyles } from '@/components/ui/FixedGlassBar';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
@@ -26,9 +24,7 @@ import {
   Coins,
   ShieldCheck,
   Sparkles,
-  TrendingUp,
   X,
-  CheckCircle2,
 } from 'lucide-react-native';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { getCurrencySymbol } from '@/utils/currency';
@@ -82,8 +78,21 @@ const BhavBullionBadge = ({ label, isGold }: { label: string; isGold: boolean })
   </View>
 );
 
+const WHOLE_RUPEE_REGEX = /^\d+$/;
+
+function parseStrictPositiveInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!WHOLE_RUPEE_REGEX.test(trimmed)) return null;
+  const val = Number(trimmed);
+  return Number.isSafeInteger(val) && val > 0 ? val : null;
+}
+
+function formatPaiseShort(paise: number): string {
+  const rupees = paise / 100;
+  return Number.isInteger(rupees) ? rupees.toLocaleString('en-IN') : rupees.toFixed(2);
+}
+
 export default function MetalRatesScreen() {
-  const router = useRouter();
   const { firm } = useSession();
   const currencySymbol = getCurrencySymbol();
   const activeTheme = appSettingsStore((s: any) => s.theme);
@@ -100,14 +109,12 @@ export default function MetalRatesScreen() {
   const [silverCashRupees, setSilverCashRupees] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
-  const [currentRates, setCurrentRates] = useState<RateEngineOutput | null>(null);
 
   const loadCurrentRates = useCallback(async () => {
     if (!firm?.id) return;
     setIsLoading(true);
     try {
       const current = await rateEngineService.getCurrentRates(firm.id);
-      setCurrentRates(current);
       if (current) {
         setGold24Rupees(String(Math.round((current.gold24BasePerGramPaise * 10) / 100)));
         setGold22Rupees(String(Math.round((current.gold22BasePerGramPaise * 10) / 100)));
@@ -125,35 +132,44 @@ export default function MetalRatesScreen() {
     loadCurrentRates();
   }, [loadCurrentRates]);
 
-  // Real-time live preview calculations
-  const g24Num = parseInt(gold24Rupees, 10) || 0;
-  const g24PerGram = Math.round(g24Num / 10);
-  const g24Gst = Math.round(g24PerGram * 0.03);
-  const g24WithGst = g24PerGram + g24Gst;
+  // Paise-accurate live preview (matches rateEngineService.getCurrentRates() denominator table)
+  const g24Num = parseStrictPositiveInt(gold24Rupees) ?? 0;
+  const g24PerGramPaise = Math.round((g24Num * 100) / 10);
+  const g24GstPaise = Math.round((g24PerGramPaise * 3) / 100);
+  const g24WithGstPaise = g24PerGramPaise + g24GstPaise;
 
-  const g22Num = parseInt(gold22Rupees, 10) || 0;
-  const g22PerGram = Math.round(g22Num / 10);
-  const g22Gst = Math.round(g22PerGram * 0.03);
-  const g22WithGst = g22PerGram + g22Gst;
+  const g22Num = parseStrictPositiveInt(gold22Rupees) ?? 0;
+  const g22PerGramPaise = Math.round((g22Num * 100) / 10);
+  const g22GstPaise = Math.round((g22PerGramPaise * 3) / 100);
+  const g22WithGstPaise = g22PerGramPaise + g22GstPaise;
 
-  const gCashNum = parseInt(goldCashRupees, 10) || 0;
-  const gCashPerGram = Math.round(gCashNum / 10);
+  const gCashNum = parseStrictPositiveInt(goldCashRupees) ?? 0;
+  const gCashPerGramPaise = Math.round((gCashNum * 100) / 10);
 
-  const sCashNum = parseInt(silverCashRupees, 10) || 0;
-  const sCashPerGram = (sCashNum / 1000).toFixed(2);
-  const sCashPer10g = Math.round(sCashNum / 100);
+  const sCashNum = parseStrictPositiveInt(silverCashRupees) ?? 0;
+  const sCashNotMultipleOf10 = sCashNum > 0 && sCashNum % 10 !== 0;
+  const sCashPerGramPaise = Math.round((sCashNum * 100) / 1000);
+  const sCashPer10gPaise = Math.round((sCashNum * 100) / 100);
 
   const handleSave = async () => {
     if (!firm?.id) return;
-    const g24 = parseInt(gold24Rupees.trim(), 10);
-    const g22 = parseInt(gold22Rupees.trim(), 10);
-    const gCash = parseInt(goldCashRupees.trim(), 10);
-    const sCash = parseInt(silverCashRupees.trim(), 10);
+    const g24 = parseStrictPositiveInt(gold24Rupees);
+    const g22 = parseStrictPositiveInt(gold22Rupees);
+    const gCash = parseStrictPositiveInt(goldCashRupees);
+    const sCash = parseStrictPositiveInt(silverCashRupees);
 
-    if (isNaN(g24) || g24 <= 0 || isNaN(g22) || g22 <= 0 || isNaN(gCash) || gCash <= 0 || isNaN(sCash) || sCash <= 0) {
+    if (!g24 || !g22 || !gCash || !sCash) {
       Alert.alert(
         'Validation Error',
         `All four rates must be positive whole numbers in rupees (e.g. ${currencySymbol}60,000).`
+      );
+      return;
+    }
+
+    if (sCash % 10 !== 0) {
+      Alert.alert(
+        'Invalid Silver Rate',
+        `Silver rate per KG must be a multiple of ${currencySymbol}10 (e.g. 89000, 89010).`
       );
       return;
     }
@@ -170,7 +186,7 @@ export default function MetalRatesScreen() {
       try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
       Alert.alert('Success', "Today's metal rates have been saved successfully.");
       await loadCurrentRates();
-    } catch (e: any) {
+    } catch (e) {
       Alert.alert('Error', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSaving(false);
@@ -283,21 +299,21 @@ export default function MetalRatesScreen() {
                   <View style={s.quoteCol}>
                     <Text style={[s.quoteLabel, { color: isDark ? '#FCD34D' : '#92400E' }]}>Base /g</Text>
                     <Text style={[s.quoteValue, { color: colors.vjText }]}>
-                      {currencySymbol}{g24PerGram}
+                      {currencySymbol}{formatPaiseShort(g24PerGramPaise)}
                     </Text>
                   </View>
                   <View style={s.quoteDivider} />
                   <View style={s.quoteCol}>
                     <Text style={[s.quoteLabel, { color: isDark ? '#FCD34D' : '#92400E' }]}>+ 3% GST</Text>
                     <Text style={[s.quoteValue, { color: colors.vjText }]}>
-                      +{currencySymbol}{g24Gst}
+                      +{currencySymbol}{formatPaiseShort(g24GstPaise)}
                     </Text>
                   </View>
                   <View style={s.quoteDivider} />
                   <View style={s.quoteColHero}>
                     <Text style={[s.quoteLabelHero, { color: isDark ? '#34D399' : '#059669' }]}>Retail Quote /g</Text>
                     <Text style={[s.quoteValueHero, { color: isDark ? '#34D399' : '#059669' }]}>
-                      {currencySymbol}{g24WithGst}
+                      {currencySymbol}{formatPaiseShort(g24WithGstPaise)}
                     </Text>
                   </View>
                 </View>
@@ -369,21 +385,21 @@ export default function MetalRatesScreen() {
                   <View style={s.quoteCol}>
                     <Text style={[s.quoteLabel, { color: isDark ? '#FCD34D' : '#92400E' }]}>Base /g</Text>
                     <Text style={[s.quoteValue, { color: colors.vjText }]}>
-                      {currencySymbol}{g22PerGram}
+                      {currencySymbol}{formatPaiseShort(g22PerGramPaise)}
                     </Text>
                   </View>
                   <View style={s.quoteDivider} />
                   <View style={s.quoteCol}>
                     <Text style={[s.quoteLabel, { color: isDark ? '#FCD34D' : '#92400E' }]}>+ 3% GST</Text>
                     <Text style={[s.quoteValue, { color: colors.vjText }]}>
-                      +{currencySymbol}{g22Gst}
+                      +{currencySymbol}{formatPaiseShort(g22GstPaise)}
                     </Text>
                   </View>
                   <View style={s.quoteDivider} />
                   <View style={s.quoteColHero}>
                     <Text style={[s.quoteLabelHero, { color: isDark ? '#34D399' : '#059669' }]}>Retail Quote /g</Text>
                     <Text style={[s.quoteValueHero, { color: isDark ? '#34D399' : '#059669' }]}>
-                      {currencySymbol}{g22WithGst}
+                      {currencySymbol}{formatPaiseShort(g22WithGstPaise)}
                     </Text>
                   </View>
                 </View>
@@ -453,7 +469,7 @@ export default function MetalRatesScreen() {
                     URD Purchase Rate:
                   </Text>
                   <Text style={[s.quoteValueCash, { color: colors.vjText }]}>
-                    {currencySymbol}{gCashPerGram} / gram (Flat / No GST)
+                    {currencySymbol}{formatPaiseShort(gCashPerGramPaise)} / gram (Flat / No GST)
                   </Text>
                 </View>
               )}
@@ -501,20 +517,26 @@ export default function MetalRatesScreen() {
                 )}
               </View>
 
+              {sCashNotMultipleOf10 && (
+                <Text style={{ color: '#DC2626', fontSize: 11.5, fontWeight: '700', marginBottom: 6 }}>
+                  Silver rate per KG must be a multiple of {currencySymbol}10 (e.g. 89000, 89010).
+                </Text>
+              )}
+
               {/* Silver Trade Strip */}
-              {sCashNum > 0 && (
+              {sCashNum > 0 && !sCashNotMultipleOf10 && (
                 <View style={[s.quotationStripSilver, { backgroundColor: isDark ? 'rgba(107, 114, 128, 0.15)' : 'rgba(229, 231, 235, 0.7)' }]}>
                   <View style={s.silverQuoteCol}>
                     <Text style={[s.silverQuoteLabel, { color: isDark ? '#D1D5DB' : '#4B5563' }]}>Per 10 Grams</Text>
                     <Text style={[s.silverQuoteValue, { color: colors.vjText }]}>
-                      {currencySymbol}{sCashPer10g}
+                      {currencySymbol}{formatPaiseShort(sCashPer10gPaise)}
                     </Text>
                   </View>
                   <View style={s.silverDivider} />
                   <View style={s.silverQuoteCol}>
                     <Text style={[s.silverQuoteLabel, { color: isDark ? '#D1D5DB' : '#4B5563' }]}>Per Gram Rate</Text>
                     <Text style={[s.silverQuoteValueHero, { color: colors.vjText }]}>
-                      {currencySymbol}{sCashPerGram} /g
+                      {currencySymbol}{formatPaiseShort(sCashPerGramPaise)} /g
                     </Text>
                   </View>
                 </View>
@@ -529,7 +551,7 @@ export default function MetalRatesScreen() {
         <TouchableOpacity
           style={fixedBarStyles.pillPrimaryBtn}
           onPress={handleSave}
-          disabled={isSaving}
+          disabled={isSaving || sCashNotMultipleOf10}
           activeOpacity={0.85}
         >
           {isSaving ? (

@@ -1,7 +1,7 @@
-// components/SupplierSearchPickerModal.tsx — Phase 3 Supplier Search & Picker Modal
-// Implements SEARCH-P3 (v5.5) and STEP 2 Supplier Master
+// components/phase3/SupplierSearchPickerModal.tsx — Phase 3 Supplier Search & Picker Modal (v5.80)
+// STEP 2 / STEP 7A: 300ms debounced typeahead, type locked to SUPPLIER | REFINERY | VENDOR.
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -17,15 +17,26 @@ import * as Haptics from 'expo-haptics';
 import { GlassButton } from '@/components/ui/Glass';
 import { supplierService } from '@/services/phase3/supplierService';
 import { Supplier, SupplierType } from '@/types/phase3/phase3.types';
-import { Search, UserPlus, X, Truck, Phone, Building2, CheckCircle2, Landmark } from 'lucide-react-native';
+import {
+  Search,
+  UserPlus,
+  X,
+  Truck,
+  Phone,
+  Building2,
+  CheckCircle2,
+  Landmark,
+} from 'lucide-react-native';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 
-interface SupplierSearchPickerModalProps {
+export interface SupplierSearchPickerModalProps {
   visible: boolean;
   firmId: string;
   onClose: () => void;
   onSelectSupplier: (supplier: Supplier) => void;
 }
+
+const SEARCH_DEBOUNCE_MS = 300;
 
 export function SupplierSearchPickerModal({
   visible,
@@ -37,54 +48,63 @@ export function SupplierSearchPickerModal({
   const [results, setResults] = useState<Supplier[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [showQuickAdd, setShowQuickAdd] = useState(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Quick Add Form States
+  // Quick Add Form States (active fields only)
   const [newName, setNewName] = useState('');
   const [newMobile, setNewMobile] = useState('');
   const [newGstin, setNewGstin] = useState('');
-  const [newAddress, setNewAddress] = useState('');
   const [newType, setNewType] = useState<SupplierType>('SUPPLIER');
-  const [newBankName, setNewBankName] = useState('');
-  const [newBankAccount, setNewBankAccount] = useState('');
-  const [newIfsc, setNewIfsc] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const clearDebounce = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
   const handleSearch = useCallback(
-    async (text: string) => {
+    (text: string) => {
       setQuery(text);
+      clearDebounce();
+
       const trimmed = text.trim();
       if (trimmed.length < 2) {
         setResults([]);
+        setIsSearching(false);
         return;
       }
+
       setIsSearching(true);
-      try {
-        const found = await supplierService.searchSuppliers(firmId, trimmed);
-        setResults(found);
-      } catch (err: any) {
-        console.warn('[SupplierPicker] Search failed:', err);
-      } finally {
-        setIsSearching(false);
-      }
+      debounceTimerRef.current = setTimeout(async () => {
+        try {
+          const found = await supplierService.searchSuppliers(firmId, trimmed);
+          setResults(found);
+        } catch (err) {
+          console.warn('[SupplierPicker] Search failed:', err);
+        } finally {
+          setIsSearching(false);
+        }
+      }, SEARCH_DEBOUNCE_MS);
     },
-    [firmId]
+    [firmId, clearDebounce]
   );
 
   useEffect(() => {
     if (visible) {
+      clearDebounce();
       setQuery('');
       setResults([]);
+      setIsSearching(false);
       setShowQuickAdd(false);
       setNewName('');
       setNewMobile('');
       setNewGstin('');
-      setNewAddress('');
       setNewType('SUPPLIER');
-      setNewBankName('');
-      setNewBankAccount('');
-      setNewIfsc('');
     }
-  }, [visible]);
+    return () => clearDebounce();
+  }, [visible, clearDebounce]);
 
   const handleSelect = (supplier: Supplier) => {
     try {
@@ -104,20 +124,16 @@ export function SupplierSearchPickerModal({
       const created = await supplierService.createSupplier({
         firmId,
         name: newName.trim(),
-        mobile: newMobile.trim() || undefined,
-        gstin: newGstin.trim() || undefined,
-        address: newAddress.trim() || undefined,
+        mobile: newMobile.trim() || null,
+        gstin: newGstin.trim().toUpperCase() || null,
         type: newType,
-        bankName: newBankName.trim() || undefined,
-        bankAccount: newBankAccount.trim() || undefined,
-        ifsc: newIfsc.trim() || undefined,
       });
       try {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       } catch {}
       onSelectSupplier(created);
       onClose();
-    } catch (err: any) {
+    } catch (err) {
       Alert.alert('Supplier Error', getUserFriendlyErrorMessage(err));
     } finally {
       setIsSubmitting(false);
@@ -156,7 +172,6 @@ export function SupplierSearchPickerModal({
 
           {!showQuickAdd ? (
             <>
-              {/* Search Bar */}
               <View style={s.searchContainer}>
                 <Search size={18} color="#94A3B8" style={{ marginRight: 8 }} />
                 <TextInput
@@ -171,7 +186,6 @@ export function SupplierSearchPickerModal({
                 {isSearching && <ActivityIndicator size="small" color="#059669" />}
               </View>
 
-              {/* Results List or Empty State */}
               {query.trim().length < 2 ? (
                 <View style={s.emptyState}>
                   <Text style={s.emptyStateText}>
@@ -187,7 +201,9 @@ export function SupplierSearchPickerModal({
                 </View>
               ) : results.length === 0 && !isSearching ? (
                 <View style={s.emptyState}>
-                  <Text style={s.emptyStateText}>No suppliers found matching &quot;{query}&quot;</Text>
+                  <Text style={s.emptyStateText}>
+                    No suppliers found matching &quot;{query}&quot;
+                  </Text>
                   <TouchableOpacity
                     style={s.quickAddPromptButton}
                     onPress={() => {
@@ -240,7 +256,8 @@ export function SupplierSearchPickerModal({
                             <View style={s.infoRow}>
                               <Landmark size={12} color="#64748B" />
                               <Text style={s.infoText}>
-                                {item.bankName} {item.bankAccount ? `· A/C: ${item.bankAccount}` : ''}
+                                {item.bankName}{' '}
+                                {item.bankAccount ? `· A/C: ${item.bankAccount}` : ''}
                               </Text>
                             </View>
                           ) : null}
@@ -253,7 +270,6 @@ export function SupplierSearchPickerModal({
               )}
             </>
           ) : (
-            /* Quick Add Form */
             <View style={{ flex: 1, paddingVertical: 8 }}>
               <Text style={s.fieldLabel}>Supplier Name *</Text>
               <TextInput
@@ -301,6 +317,7 @@ export function SupplierSearchPickerModal({
                 placeholder="15-character GSTIN"
                 placeholderTextColor="#64748B"
                 autoCapitalize="characters"
+                maxLength={15}
               />
 
               <View style={s.formActions}>

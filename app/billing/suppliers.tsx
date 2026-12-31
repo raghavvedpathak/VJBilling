@@ -23,12 +23,11 @@ import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { GlassCard, GlassButton, HeaderPill } from '@/components/ui/Glass';
+import { GlassCard, HeaderPill } from '@/components/ui/Glass';
 import { FixedGlassBar, fixedBarStyles } from '@/components/ui/FixedGlassBar';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { supplierService } from '@/services/phase3/supplierService';
-import { supplierRepository } from '@/repositories/phase3/supplierRepository';
 import { Supplier, SupplierType } from '@/types/phase3/phase3.types';
 import { getThemeColors } from '@/constants/theme';
 import { formatRupees } from '@/utils/currency';
@@ -46,7 +45,6 @@ import {
   Landmark,
   CreditCard,
   AlertCircle,
-  Factory,
   Wallet,
 } from 'lucide-react-native';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
@@ -154,17 +152,14 @@ export default function SuppliersMasterScreen() {
 
   const handleMobileChange = (val: string) => {
     setMobile(val);
-    if (val.trim().length === 10 && activeFirmId) {
-      try {
-        const existing = supplierRepository.findByMobile(activeFirmId, val.trim());
-        if (existing && (!editingSupplier || existing.id !== editingSupplier.id)) {
-          setDuplicateWarning(`Supplier "${existing.name}" already uses this phone number.`);
-        } else {
-          setDuplicateWarning(null);
-        }
-      } catch {
-        setDuplicateWarning(null);
-      }
+    const trimmed = val.trim();
+    if (trimmed.length === 10) {
+      const existing = suppliersList.find(
+        (s) => s.mobile === trimmed && (!editingSupplier || s.id !== editingSupplier.id)
+      );
+      setDuplicateWarning(
+        existing ? `Supplier "${existing.name}" already uses this phone number.` : null
+      );
     } else {
       setDuplicateWarning(null);
     }
@@ -183,24 +178,24 @@ export default function SuppliersMasterScreen() {
         await supplierService.updateSupplier(activeFirmId, editingSupplier.id, {
           name: name.trim(),
           mobile: mobile.trim() || null,
-          gstin: gstin.trim() || null,
+          gstin: gstin.trim().toUpperCase() || null,
           address: address.trim() || null,
           type,
           bankName: bankName.trim() || null,
           bankAccount: bankAccount.trim() || null,
-          ifsc: ifsc.trim() || null,
+          ifsc: ifsc.trim().toUpperCase() || null,
         });
       } else {
         await supplierService.createSupplier({
           firmId: activeFirmId,
           name: name.trim(),
           mobile: mobile.trim() || null,
-          gstin: gstin.trim() || null,
+          gstin: gstin.trim().toUpperCase() || null,
           address: address.trim() || null,
           type,
           bankName: bankName.trim() || null,
           bankAccount: bankAccount.trim() || null,
-          ifsc: ifsc.trim() || null,
+          ifsc: ifsc.trim().toUpperCase() || null,
         });
       }
 
@@ -228,7 +223,7 @@ export default function SuppliersMasterScreen() {
           onPress: async () => {
             if (!activeFirmId) return;
             try {
-              await supplierService.archiveSupplier(activeFirmId, supplier.id);
+              await supplierService.deactivateSupplier(activeFirmId, supplier.id);
               try {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               } catch {}
@@ -357,7 +352,7 @@ export default function SuppliersMasterScreen() {
           </View>
         ) : filteredSuppliers.length === 0 ? (
           <View style={s.centerContainer}>
-            <Text style={s.emptyTitle}>
+            <Text style={[s.emptyTitle, { color: colors.text }]}>
               {searchQuery ? 'No Matching Suppliers' : 'No Suppliers Registered Yet'}
             </Text>
             <Text style={s.emptySubtitle}>

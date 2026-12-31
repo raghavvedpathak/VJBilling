@@ -1,7 +1,7 @@
-// services/phase3/billingBackupService.ts — Phase 3 STEP 21: Billing Backup Extension Service
-// Assembles all Phase 3 tables and Phase 2/Phase 1 tables into the canonical backupPayload.
-// schemaVersion: 9 (v5.35: looseStockLots + looseStockEvents added — FIX-SCHEMAVERSYNC-1 v5.37)
-// Registers extension provider with Phase 1 backupService.
+// services/phase3/billingBackupService.ts — Phase 3 STEP 21 Billing Backup Extension (v5.80)
+// Canonical camelCase payload keys (FIX-P3-BACKUPKEYS-1), includes metalBookings &
+// metalBookingEvents (FIX-P3-BACKUPKEYS-2), bisLogos (FIX-P3-BACKUP-BISLOGOS-1),
+// fineStockMovements (FIX-P3-SCHEMAVER-BUMP-2), and purchaseInvoiceItems (FIX-BACKUP-PII-1).
 
 import quickCrypto from 'react-native-quick-crypto';
 import {
@@ -12,6 +12,8 @@ import {
   karigarLedger,
   invoiceNumberConfig,
   invoicePrintSettings,
+  metalBookings,
+  metalBookingEvents,
   saleInvoices,
   saleInvoiceItems,
   estimateInvoices,
@@ -31,6 +33,7 @@ import {
   appSettings,
   auditLogs,
   safeModeState,
+  bisLogos,
   taxRates,
   taxGroups,
   taxGroupComponents,
@@ -50,14 +53,13 @@ import {
   itemEvents,
   looseStockLots,
   looseStockEvents,
+  fineStockMovements,
 } from '@/db/schema/phase2_inventory';
 import { registerBackupExporter } from '@/services/phase1/backupService';
 import db, { db as dbNamed, expoDb } from '@/db/client';
 import { BACKUP_SCHEMA_VERSION } from '@/constants';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -72,225 +74,131 @@ function safeQueryTable(tableName: string): any[] {
         `SELECT name FROM sqlite_master WHERE type='table' AND name=?`,
         [tableName]
       );
-      if (tableCheck && tableCheck.name) {
+      if (tableCheck?.name) {
         return expoDb.getAllSync(`SELECT * FROM ${tableName}`) || [];
       }
     }
-  } catch {}
+  } catch {
+    // Table absent on fresh post-v5.16 installs
+  }
   return [];
 }
 
 export interface BillingBackupPayload {
   customers: (typeof customers.$inferSelect)[];
   suppliers: (typeof suppliers.$inferSelect)[];
+  karigars: (typeof karigar.$inferSelect)[];
   karigar: (typeof karigar.$inferSelect)[];
-  karigar_ledger: (typeof karigarLedger.$inferSelect)[];
   karigarLedger: (typeof karigarLedger.$inferSelect)[];
-  bank_accounts: (typeof bankAccounts.$inferSelect)[];
   bankAccounts: (typeof bankAccounts.$inferSelect)[];
-  gst_config: any[];
   gstConfig: any[];
-  invoice_number_config: (typeof invoiceNumberConfig.$inferSelect)[];
   invoiceNumberConfig: (typeof invoiceNumberConfig.$inferSelect)[];
-  sale_invoices: (typeof saleInvoices.$inferSelect)[];
+  metalBookings: (typeof metalBookings.$inferSelect)[];
+  metalBookingEvents: (typeof metalBookingEvents.$inferSelect)[];
   saleInvoices: (typeof saleInvoices.$inferSelect)[];
-  sale_invoice_items: (typeof saleInvoiceItems.$inferSelect)[];
   saleInvoiceItems: (typeof saleInvoiceItems.$inferSelect)[];
-  purchase_invoices: (typeof purchaseInvoices.$inferSelect)[];
   purchaseInvoices: (typeof purchaseInvoices.$inferSelect)[];
-  purchase_invoice_items: (typeof purchaseInvoiceItems.$inferSelect)[];
   purchaseInvoiceItems: (typeof purchaseInvoiceItems.$inferSelect)[];
   payments: (typeof payments.$inferSelect)[];
-  supplier_metal_payments: (typeof supplierMetalPayments.$inferSelect)[];
   supplierMetalPayments: (typeof supplierMetalPayments.$inferSelect)[];
-  ledger_entries: (typeof ledgerEntries.$inferSelect)[];
   ledgerEntries: (typeof ledgerEntries.$inferSelect)[];
-  credit_notes: (typeof creditNotes.$inferSelect)[];
   creditNotes: (typeof creditNotes.$inferSelect)[];
-  debit_notes: (typeof debitNotes.$inferSelect)[];
   debitNotes: (typeof debitNotes.$inferSelect)[];
-  migration_log: any[];
   migrationLog: any[];
-  rate_engine_config: (typeof rateEngineConfig.$inferSelect)[];
   rateEngineConfig: (typeof rateEngineConfig.$inferSelect)[];
-  invoice_print_settings: (typeof invoicePrintSettings.$inferSelect)[];
   invoicePrintSettings: (typeof invoicePrintSettings.$inferSelect)[];
-  estimate_invoices: (typeof estimateInvoices.$inferSelect)[];
   estimateInvoices: (typeof estimateInvoices.$inferSelect)[];
-  estimate_items: (typeof estimateItems.$inferSelect)[];
   estimateItems: (typeof estimateItems.$inferSelect)[];
-  tax_rates: (typeof taxRates.$inferSelect)[];
   taxRates: (typeof taxRates.$inferSelect)[];
-  tax_groups: (typeof taxGroups.$inferSelect)[];
   taxGroups: (typeof taxGroups.$inferSelect)[];
-  tax_group_components: (typeof taxGroupComponents.$inferSelect)[];
   taxGroupComponents: (typeof taxGroupComponents.$inferSelect)[];
-  [key: string]: any;
 }
 
 /**
  * Reads all Phase 3 billing tables synchronously inside the active backup transaction.
+ * Exports canonical camelCase keys (zero duplicate snake_case payload bloat).
  */
-export function exportBillingData(tx: DbOrTx): BillingBackupPayload {
+export function exportBillingData(tx: any): BillingBackupPayload {
   const targetTx = getDb(tx);
-
-  const customersRows = targetTx.select().from(customers).all();
-  const suppliersRows = targetTx.select().from(suppliers).all();
   const karigarRows = targetTx.select().from(karigar).all();
-  const karigarLedgerRows = targetTx.select().from(karigarLedger).all();
-  const bankAccountsRows = targetTx.select().from(bankAccounts).all();
-
-  // FIX-BACKUP-GST-CONFIG-1 (v5.18): gst_config retired in v5.16; export empty array or table if present
-  const gstConfigRows = safeQueryTable('gst_config');
-
-  const invoiceNumberConfigRows = targetTx.select().from(invoiceNumberConfig).all();
-  const saleInvoicesRows = targetTx.select().from(saleInvoices).all();
-  const saleInvoiceItemsRows = targetTx.select().from(saleInvoiceItems).all();
-  const purchaseInvoicesRows = targetTx.select().from(purchaseInvoices).all();
-  const purchaseInvoiceItemsRows = targetTx.select().from(purchaseInvoiceItems).all();
-  const paymentsRows = targetTx.select().from(payments).all();
-  const supplierMetalPaymentsRows = targetTx.select().from(supplierMetalPayments).all();
-  const ledgerEntriesRows = targetTx.select().from(ledgerEntries).all();
-  const creditNotesRows = targetTx.select().from(creditNotes).all();
-  const debitNotesRows = targetTx.select().from(debitNotes).all();
-
-  // migration_log query if table exists
-  const migrationLogRows = safeQueryTable('migration_log');
-
-  const rateEngineConfigRows = targetTx.select().from(rateEngineConfig).all();
-  const invoicePrintSettingsRows = targetTx.select().from(invoicePrintSettings).all();
-  const estimateInvoicesRows = targetTx.select().from(estimateInvoices).all();
-  const estimateItemsRows = targetTx.select().from(estimateItems).all();
-
-  const taxRatesRows = targetTx.select().from(taxRates).all();
-  const taxGroupsRows = targetTx.select().from(taxGroups).all();
-  const taxGroupComponentsRows = targetTx.select().from(taxGroupComponents).all();
 
   return {
-    customers: customersRows,
-    suppliers: suppliersRows,
-    karigar: karigarRows,
-    karigar_ledger: karigarLedgerRows,
-    karigarLedger: karigarLedgerRows,
-    bank_accounts: bankAccountsRows,
-    bankAccounts: bankAccountsRows,
-    gst_config: gstConfigRows,
-    gstConfig: gstConfigRows,
-    invoice_number_config: invoiceNumberConfigRows,
-    invoiceNumberConfig: invoiceNumberConfigRows,
-    sale_invoices: saleInvoicesRows,
-    saleInvoices: saleInvoicesRows,
-    sale_invoice_items: saleInvoiceItemsRows,
-    saleInvoiceItems: saleInvoiceItemsRows,
-    purchase_invoices: purchaseInvoicesRows,
-    purchaseInvoices: purchaseInvoicesRows,
-    purchase_invoice_items: purchaseInvoiceItemsRows,
-    purchaseInvoiceItems: purchaseInvoiceItemsRows,
-    payments: paymentsRows,
-    supplier_metal_payments: supplierMetalPaymentsRows,
-    supplierMetalPayments: supplierMetalPaymentsRows,
-    ledger_entries: ledgerEntriesRows,
-    ledgerEntries: ledgerEntriesRows,
-    credit_notes: creditNotesRows,
-    creditNotes: creditNotesRows,
-    debit_notes: debitNotesRows,
-    debitNotes: debitNotesRows,
-    migration_log: migrationLogRows,
-    migrationLog: migrationLogRows,
-    rate_engine_config: rateEngineConfigRows,
-    rateEngineConfig: rateEngineConfigRows,
-    invoice_print_settings: invoicePrintSettingsRows,
-    invoicePrintSettings: invoicePrintSettingsRows,
-    estimate_invoices: estimateInvoicesRows,
-    estimateInvoices: estimateInvoicesRows,
-    estimate_items: estimateItemsRows,
-    estimateItems: estimateItemsRows,
-    tax_rates: taxRatesRows,
-    taxRates: taxRatesRows,
-    tax_groups: taxGroupsRows,
-    taxGroups: taxGroupsRows,
-    tax_group_components: taxGroupComponentsRows,
-    taxGroupComponents: taxGroupComponentsRows,
+    customers: targetTx.select().from(customers).all(),
+    suppliers: targetTx.select().from(suppliers).all(),
+    karigars: karigarRows,
+    karigar: karigarRows, // Alias preserved for Phase 4 / legacy backup readers
+    karigarLedger: targetTx.select().from(karigarLedger).all(),
+    bankAccounts: targetTx.select().from(bankAccounts).all(),
+    gstConfig: safeQueryTable('gst_config'), // Downgrade compatibility only
+    invoiceNumberConfig: targetTx.select().from(invoiceNumberConfig).all(),
+    metalBookings: targetTx.select().from(metalBookings).all(),
+    metalBookingEvents: targetTx.select().from(metalBookingEvents).all(),
+    saleInvoices: targetTx.select().from(saleInvoices).all(),
+    saleInvoiceItems: targetTx.select().from(saleInvoiceItems).all(),
+    purchaseInvoices: targetTx.select().from(purchaseInvoices).all(),
+    purchaseInvoiceItems: targetTx.select().from(purchaseInvoiceItems).all(),
+    payments: targetTx.select().from(payments).all(),
+    supplierMetalPayments: targetTx.select().from(supplierMetalPayments).all(),
+    ledgerEntries: targetTx.select().from(ledgerEntries).all(),
+    creditNotes: targetTx.select().from(creditNotes).all(),
+    debitNotes: targetTx.select().from(debitNotes).all(),
+    migrationLog: safeQueryTable('migration_log'),
+    rateEngineConfig: targetTx.select().from(rateEngineConfig).all(),
+    invoicePrintSettings: targetTx.select().from(invoicePrintSettings).all(),
+    estimateInvoices: targetTx.select().from(estimateInvoices).all(),
+    estimateItems: targetTx.select().from(estimateItems).all(),
+    taxRates: targetTx.select().from(taxRates).all(),
+    taxGroups: targetTx.select().from(taxGroups).all(),
+    taxGroupComponents: targetTx.select().from(taxGroupComponents).all(),
   };
 }
 
 /**
- * Assembles the complete canonical Step 21 backupPayload:
- * - schemaVersion: 9
- * - exportedAt: ISO 8601
- * - checksum: SHA-256
- * - All Phase 1, Phase 2, and Phase 3 tables
+ * Assembles the complete STEP 21 plaintext backupPayload (Phase 1 + 15 Phase 2 + all Phase 3 tables).
  */
-export function assembleBackupPayload(tx?: DbOrTx): Record<string, any> {
+export function assembleBackupPayload(tx?: any): Record<string, any> {
   const targetTx = getDb(tx);
   const exportedAt = new Date().toISOString();
-
-  // Phase 1 tables
-  const firmsRows = targetTx.select().from(firms).all();
-  const financialYearsRows = targetTx.select().from(financialYears).all();
-  const settingsRows = targetTx.select().from(appSettings).all();
-  const auditLogsRows = targetTx.select().from(auditLogs).all();
   const safeModeStateRows = targetTx.select().from(safeModeState).all();
-
-  // Phase 2 tables — all 14 tables (v5.4 GAP 4 + v5.32 + v5.35)
-  const categoriesRows = targetTx.select().from(categories).all();
-  const designsRows = targetTx.select().from(designs).all();
-  const designPurityThresholdsRows = targetTx.select().from(designPurityThresholds).all();
-  const designCategoryMapRows = targetTx.select().from(designCategoryMap).all();
-  const stonesRows = targetTx.select().from(stones).all();
-  const gemstoneLotsRows = targetTx.select().from(gemstoneLots).all();
-  const hsnCodesRows = targetTx.select().from(hsnCodes).all();
-  const sequenceCountersRows = targetTx.select().from(sequenceCounters).all();
-  const itemsRows = targetTx.select().from(items).all();
-  const oldMetalLotsRows = targetTx.select().from(oldMetalLots).all();
-  const urdPurchasesRows = targetTx.select().from(urdPurchases).all();
-  const itemEventsRows = targetTx.select().from(itemEvents).all();
-  const looseStockLotsRows = targetTx.select().from(looseStockLots).all();
-  const looseStockEventsRows = targetTx.select().from(looseStockEvents).all();
-
-  // Phase 3 tables
-  const billingData = exportBillingData(targetTx);
 
   const payload: Record<string, any> = {
     schemaVersion: BACKUP_SCHEMA_VERSION ?? 10,
     exportedAt,
-    // Phase 1
-    firms: firmsRows,
-    financial_years: financialYearsRows,
-    financialYears: financialYearsRows,
-    settings: settingsRows,
-    audit_log: auditLogsRows,
-    auditLogs: auditLogsRows,
-    safe_mode_state: safeModeStateRows.length > 0 ? safeModeStateRows[0] : null,
+    // Phase 1 tables (including bisLogos per FIX-P3-BACKUP-BISLOGOS-1)
+    firms: targetTx.select().from(firms).all(),
+    financialYears: targetTx.select().from(financialYears).all(),
+    settings: targetTx.select().from(appSettings).all(),
+    auditLogs: targetTx.select().from(auditLogs).all(),
     safeModeState: safeModeStateRows.length > 0 ? safeModeStateRows[0] : null,
-    // Phase 2 — v5.4 GAP 4 FIX: correct Drizzle table names
-    categories: categoriesRows,
-    designs: designsRows,
-    stones: stonesRows,
-    items: itemsRows,
-    itemEvents: itemEventsRows,
-    looseStockLots: looseStockLotsRows,
-    looseStockEvents: looseStockEventsRows,
-    sequenceCounters: sequenceCountersRows,
-    oldMetalLots: oldMetalLotsRows,
-    oldGoldLots: oldMetalLotsRows,
-    urdPurchases: urdPurchasesRows,
-    designPurityThresholds: designPurityThresholdsRows,
-    designCategoryMap: designCategoryMapRows,
-    gemstoneLots: gemstoneLotsRows,
-    hsnCodes: hsnCodesRows,
-    // Phase 3
-    ...billingData,
+    bisLogos: targetTx.select().from(bisLogos).all(),
+    // Phase 2 tables — all 15 tables (including fineStockMovements per FIX-P3-SCHEMAVER-BUMP-2)
+    categories: targetTx.select().from(categories).all(),
+    designs: targetTx.select().from(designs).all(),
+    designPurityThresholds: targetTx.select().from(designPurityThresholds).all(),
+    designCategoryMap: targetTx.select().from(designCategoryMap).all(),
+    stones: targetTx.select().from(stones).all(),
+    gemstoneLots: targetTx.select().from(gemstoneLots).all(),
+    hsnCodes: targetTx.select().from(hsnCodes).all(),
+    sequenceCounters: targetTx.select().from(sequenceCounters).all(),
+    items: targetTx.select().from(items).all(),
+    oldMetalLots: targetTx.select().from(oldMetalLots).all(),
+    urdPurchases: targetTx.select().from(urdPurchases).all(),
+    itemEvents: targetTx.select().from(itemEvents).all(),
+    looseStockLots: targetTx.select().from(looseStockLots).all(),
+    looseStockEvents: targetTx.select().from(looseStockEvents).all(),
+    fineStockMovements: targetTx.select().from(fineStockMovements).all(),
+    // Phase 3 tables
+    ...exportBillingData(targetTx),
   };
 
-  const payloadJson = JSON.stringify(payload);
-  const checksum = quickCrypto.createHash('sha256').update(payloadJson).digest('hex');
-  payload.checksum = checksum;
+  payload.checksum = quickCrypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex');
 
   return payload;
 }
 
-// Register Phase 3 billing extension with Phase 1 backupService
 registerBackupExporter('phase3_billing', exportBillingData);
 
 export const billingBackupService = {

@@ -157,6 +157,22 @@ export const karigarFlowRepository = {
     );
   },
 
+  /**
+   * Phase 3 STEP 0 Handoff Seam (FIX-PARTY-COUNT-1):
+   * Read-only count of all Phase 4 karigar_issues for a karigar across all statuses & FYs.
+   * Prevents hard-deleting a karigar with Phase 4 job-work history.
+   */
+  countByKarigarId(firmId: string, karigarId: string, customTx?: any): number {
+    if (!firmId || !karigarId) return 0;
+    const conn = getDb(customTx);
+    const row = conn
+      .select({ count: sql<number>`count(*)` })
+      .from(karigarIssues)
+      .where(and(eq(karigarIssues.firmId, firmId), eq(karigarIssues.karigarId, karigarId)))
+      .get();
+    return Number(row?.count ?? 0);
+  },
+
   // ─── KARIGAR RETURNS ─────────────────────────────────────────────────────────
 
   insertReturn(

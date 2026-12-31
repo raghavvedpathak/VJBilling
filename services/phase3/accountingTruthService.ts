@@ -1,623 +1,611 @@
-// services/phase3/accountingTruthService.ts — Phase 3 Money Truth Layer Accounting Truth Service
-// Strictly adheres to STEP 0 specification & rules (FIX-ACCOUNTING-TRUTH-1 v5.15, FIX-V520-2)
+// services/phase3/accountingTruthService.ts — Phase 3 Accounting Truth Service (v5.80)
+// Single Source of Truth for all financial calculations, GST, line allocations,
+// rate-booked pricing, party balance derivation (60s MMKV cache), and CHECK 5 verification.
+// Implements: FIX-GST-WHOLEVALUE-1, FIX-DISCOUNT-BEFORE-GST-1, FIX-CN-TIEOUT-1,
+// FIX-RATE-PERLINE-1, FIX-P3-RATEBASIS-1, FIX-P3-BOOKPRICE-1, FIX-P3-SYNCTX-2, FIX-V520-2.
 
-import { expoDb } from '@/db/client';
 import { storage } from '@/utils/storage';
-import {
-  InvoiceCalculationInput,
-  InvoiceCalculation,
-  InvoiceCalculationItem,
-} from '@/types/phase3/phase3.types';
-import { taxMasterService } from '@/services/phase3/taxMasterService';
 import { ERR } from '@/constants/errorCodes';
 import { getGroupsWithTTL } from '@/store/phase3/taxGroupStore';
 import { firmRepository } from '@/repositories/phase1/firmRepository';
 import { ledgerRepository } from '@/repositories/phase3/ledgerRepository';
+import { invoiceRepository } from '@/repositories/phase3/invoiceRepository';
+import { taxGroupRepository } from '@/repositories/phase3/taxGroupRepository';
+import { taxGroupComponentRepository } from '@/repositories/phase3/taxGroupComponentRepository';
+import { taxRateRepository } from '@/repositories/phase3/taxRateRepository';
+import {
+  BookingRateBasis,
+  InvoiceCalculation,
+  InvoiceCalculationInput,
+  InvoiceCalculationLineInput,
+  InvoiceCalculationLineResult,
+  InvoiceRateDefaults,
+  LedgerPartyType,
+  LedgerStatement,
+  MetalBooking,
+  TaxContext,
+} from '@/types/phase3/phase3.types';
 
 export const BALANCE_CACHE_TTL_MS = 60 * 1000; // 60 seconds
 
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+/**
+ * Exact integer largest-remainder allocator using BigInt to avoid float rounding drift.
+ * Ties break deterministically to the earlier line index (STEP 8 Step 10, FIX-CN-TIEOUT-1).
+ * Guarantees SUM(output) === total exactly.
+ */
+function allocateLargestRemainder(total: number, weights: number[]): number[] {
+  const count = weights.length;
+  if (count === 0) return [];
+  if (total === 0) return new Array<number>(count).fill(0);
+
+  const sumWeights = weights.reduce((acc, w) => acc + Math.max(0, w), 0);
+  const effectiveWeights = sumWeights > 0 ? weights.map((w) => Math.max(0, w)) : weights.map(() => 1);
+  const denom = BigInt(sumWeights > 0 ? sumWeights : count);
+  const totalBig = BigInt(total);
+
+  const floors: number[] = new Array<number>(count);
+  const remainders: Array<{ index: number; rem: bigint }> = [];
+  let allocated = 0;
+
+  for (let i = 0; i < count; i++) {
+    const num = totalBig * BigInt(effectiveWeights[i]);
+    const floorVal = Number(num / denom);
+    const rem = num % denom;
+    floors[i] = floorVal;
+    allocated += floorVal;
+    remainders.push({ index: i, rem });
+  }
+
+  let leftover = total - allocated;
+  remainders.sort((a, b) => {
+    if (a.rem !== b.rem) return a.rem > b.rem ? -1 : 1;
+    return a.index - b.index;
+  });
+
+  for (let i = 0; i < leftover && i < remainders.length; i++) {
+    floors[remainders[i].index] += 1;
+  }
+
+  return floors;
+}
+
+/**
+ * STEP 8 Rule 2 (FIX-RATE-PERLINE-1):
+ * GOLD -> gold24BasePerGramPaise; SILVER -> silverCashPerGramPaise; anything else -> null.
+ */
+export function rateForMetal(defaults: InvoiceRateDefaults, metal: string): number | null {
+  if (metal === 'GOLD') {
+    return defaults.metalRatePaisePerGram && defaults.metalRatePaisePerGram > 0
+      ? defaults.metalRatePaisePerGram
+      : null;
+  }
+  if (metal === 'SILVER') {
+    return defaults.silverRatePaisePerGram && defaults.silverRatePaisePerGram > 0
+      ? defaults.silverRatePaisePerGram
+      : null;
+  }
+  return null;
+}
+
+/**
+ * STEP 11E (FIX-P3-RATEBASIS-1 v5.71):
+ * Computes ex-GST taxable metal value in integer paise for a booked quantity.
+ * - PLUS_GST: agreed rate is before GST -> taxable = v (GST added on top).
+ * - CASH (registered firm): agreed rate is final price -> taxable = Math.round(v * 10000 / (10000 + bps)).
+ * - CASH (unregistered firm / Bill of Supply): taxable = v, no tax computed.
+ */
+export function bookedValueExPaise(
+  fineWeightMg: number,
+  ratePaisePerGram: number,
+  rateBasis: BookingRateBasis,
+  registered: boolean,
+  totalGstBps: number
+): number {
+  const agreedValuePaise = Math.round((fineWeightMg * ratePaisePerGram) / 1000);
+  if (rateBasis === 'PLUS_GST' || !registered || totalGstBps <= 0) {
+    return agreedValuePaise;
+  }
+  return Math.round((agreedValuePaise * 10000) / (10000 + totalGstBps));
+}
+
+/**
+ * STEP 8 Rule 3 (FIX-RATE-PERLINE-1 + FIX-P3-BOOKPRICE-1):
+ * Computes a single line's metal value in integer paise.
+ * A fully booked line (fineWeightMg === bookedFineMg) does NOT require a day rate.
+ */
+export function computeLineMetalValuePaise(
+  line: Pick<
+    InvoiceCalculationLineInput,
+    'metal' | 'fineWeightMg' | 'bookingId' | 'bookedFineMg' | 'bookedMetalValuePaise'
+  >,
+  defaults: InvoiceRateDefaults,
+  booking: Pick<MetalBooking, 'ratePaisePerGram' | 'rateBasis'> | null,
+  registered: boolean,
+  totalGstBps: number
+): { metalValuePaise: number; bookedMetalValuePaise: number; dayRateUsed: number | null } {
+  const bookedFineMg = line.bookedFineMg ?? 0;
+  const unbookedFineMg = line.fineWeightMg - bookedFineMg;
+
+  let bookedVal = 0;
+  if (line.bookingId && bookedFineMg > 0) {
+    bookedVal = booking
+      ? bookedValueExPaise(
+          bookedFineMg,
+          booking.ratePaisePerGram,
+          booking.rateBasis,
+          registered,
+          totalGstBps
+        )
+      : (line.bookedMetalValuePaise ?? 0);
+  }
+
+  let unbookedVal = 0;
+  let dayRateUsed: number | null = null;
+  if (unbookedFineMg > 0) {
+    const rate = rateForMetal(defaults, line.metal);
+    if (rate === null) {
+      throw new Error(ERR.RATE_NOT_CONFIGURED);
+    }
+    dayRateUsed = rate;
+    unbookedVal = Math.round((unbookedFineMg / 1000) * rate);
+  }
+
+  return {
+    metalValuePaise: bookedVal + unbookedVal,
+    bookedMetalValuePaise: bookedVal,
+    dayRateUsed,
+  };
+}
+
+/**
+ * STEP 8 Rule 3 (FIX-RATE-PERLINE-1 + FIX-P3-BOOKPRICE-1):
+ * THE ONLY function that builds InvoiceCalculationInput.metalValuePaise across
+ * previewInvoice(), postInvoice(), generateEstimatePDF(), and convertEstimate().
+ */
+export function computeMetalValuePaise(
+  lines: Array<
+    Pick<
+      InvoiceCalculationLineInput,
+      'metal' | 'fineWeightMg' | 'bookingId' | 'bookedFineMg' | 'bookedMetalValuePaise'
+    >
+  >,
+  defaults: InvoiceRateDefaults,
+  bookingsById: ReadonlyMap<string, Pick<MetalBooking, 'ratePaisePerGram' | 'rateBasis'>> = new Map(),
+  registered = false,
+  totalGstBps = 0
+): number {
+  let total = 0;
+  for (const line of lines) {
+    const booking = line.bookingId ? bookingsById.get(line.bookingId) ?? null : null;
+    total += computeLineMetalValuePaise(
+      line,
+      defaults,
+      booking,
+      registered,
+      totalGstBps
+    ).metalValuePaise;
+  }
+  return total;
+}
+
+/**
+ * STEP 15 Step 33 / STEP 14 / FIX-P3-SYNCTX-2:
+ * Synchronous pure GST helper over TaxContext (used by purchase invoices & debit notes).
+ */
+export function computeGstOnTaxable(
+  taxableAmountPaise: number,
+  taxContext: TaxContext
+): { cgstPaise: number; sgstPaise: number } {
+  if (!taxContext.registered) {
+    return { cgstPaise: 0, sgstPaise: 0 };
+  }
+  if (!taxContext.taxGroupId) {
+    throw new Error(ERR.RATE_NOT_CONFIGURED);
+  }
+  if (taxContext.cgstBps !== taxContext.sgstBps) {
+    throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
+  }
+
+  return {
+    cgstPaise: Math.round((taxableAmountPaise * taxContext.cgstBps) / 10000),
+    sgstPaise: Math.round((taxableAmountPaise * taxContext.sgstBps) / 10000),
+  };
+}
+
+/**
+ * STEP 5 + STEP 8 — calculateInvoice() — SYNCHRONOUS & PURE SINGLE SOURCE OF TRUTH
+ * (FIX-GST-WHOLEVALUE-1, FIX-DISCOUNT-BEFORE-GST-1, FIX-CN-TIEOUT-1, FIX-P3-SYNCTX-2).
+ *
+ * LOCKED CALCULATION ORDER:
+ * 1. Metal Value (paise)
+ * 2. Making Charges (FLAT allocated by netWeightMg / PER_GRAM per line)
+ * 3. Stone Amount (taxable)
+ * 4. Gross Value = Metal + Making + Stone
+ * 5. Discount BEFORE GST (0 <= discount <= gross, else DISCOUNT_EXCEEDS_VALUE) -> Taxable Value
+ * 6–7. Single CGST & SGST on Taxable Value (0 for unregistered Bill of Supply)
+ * 8. Invoice Total = Taxable Value + CGST + SGST
+ * 9. Old Metal Deduction AFTER GST
+ * 10. Largest-remainder line allocation (sum of lineDiscount, lineGst, lineTotal match header)
+ * 11. Nearest-rupee round-off on (Invoice Total - Old Metal Deduction)
+ * 12. Net Payable = Invoice Total - Old Metal Deduction + Round-off;
+ *     Ledger Receivable = Invoice Total + Round-off (= Net Payable + Old Metal Deduction).
+ */
+export function calculateInvoice(
+  input: InvoiceCalculationInput,
+  taxContext: TaxContext
+): InvoiceCalculation {
+  const linesInput = input.lines ?? [];
+  const oldMetalDeductionPaise = input.oldMetalDeductionPaise ?? 0;
+  const discountPaise = input.discountPaise ?? 0;
+
+  // Step 1: Metal Value
+  const metalValuePaise = input.metalValuePaise;
+
+  // Step 2: Making Charges (FLAT proportional allocation OR PER_GRAM per line)
+  const makingMode = input.makingChargesMode ?? 'FLAT';
+  let makingChargesPaise = input.makingChargesPaise;
+  let lineMakingAmounts: number[] = [];
+
+  if (linesInput.length > 0) {
+    if (makingMode === 'PER_GRAM') {
+      const ratePerGram = input.makingRatePerGramPaise ?? 0;
+      lineMakingAmounts = linesInput.map((l) =>
+        Math.round(((l.netWeightMg ?? 0) / 1000) * ratePerGram)
+      );
+      makingChargesPaise = lineMakingAmounts.reduce((s, v) => s + v, 0);
+    } else {
+      lineMakingAmounts = allocateLargestRemainder(
+        makingChargesPaise,
+        linesInput.map((l) => l.netWeightMg ?? 0)
+      );
+    }
+  }
+
+  // Step 3: Stone Amount (TAXABLE)
+  const stoneAmtPaise =
+    linesInput.length > 0
+      ? linesInput.reduce((s, l) => s + (l.stoneAmountPaise ?? 0), 0)
+      : input.stoneAmtPaise;
+
+  // Step 4: Gross Value
+  const grossValuePaise = metalValuePaise + makingChargesPaise + stoneAmtPaise;
+
+  // Step 5: Discount BEFORE GST (capped at gross value; 100% discount is valid)
+  if (!Number.isInteger(discountPaise) || discountPaise < 0 || discountPaise > grossValuePaise) {
+    throw new Error(ERR.DISCOUNT_EXCEEDS_VALUE);
+  }
+  const taxableValuePaise = grossValuePaise - discountPaise;
+
+  // Steps 6–7: Single-rate CGST + SGST (or Bill of Supply when firm has no GSTIN)
+  const invoiceType = taxContext.registered ? 'TAX_INVOICE' : 'BILL_OF_SUPPLY';
+  const { cgstPaise, sgstPaise } = computeGstOnTaxable(taxableValuePaise, taxContext);
+  const totalGstPaise = cgstPaise + sgstPaise;
+  const cgstBps = taxContext.registered ? taxContext.cgstBps : 0;
+  const sgstBps = taxContext.registered ? taxContext.sgstBps : 0;
+
+  // Step 8: Invoice Total
+  const invoiceTotalPaise = taxableValuePaise + totalGstPaise;
+
+  // Step 10: Line Allocation (largest-remainder, ties to earlier line)
+  const calculatedLines: InvoiceCalculationLineResult[] = [];
+  if (linesInput.length > 0) {
+    const lineMetals = linesInput.map((l, idx) => {
+      if (l.metalValuePaise !== undefined) return l.metalValuePaise;
+      return linesInput.length === 1 && idx === 0 ? metalValuePaise : 0;
+    });
+    const lineValues = linesInput.map(
+      (l, i) => lineMetals[i] + lineMakingAmounts[i] + (l.stoneAmountPaise ?? 0)
+    );
+    const lineDiscounts = allocateLargestRemainder(discountPaise, lineValues);
+    const lineTaxables = lineValues.map((v, i) => v - lineDiscounts[i]);
+    const lineGsts =
+      taxableValuePaise === 0
+        ? linesInput.map(() => 0)
+        : allocateLargestRemainder(totalGstPaise, lineTaxables);
+
+    for (let i = 0; i < linesInput.length; i++) {
+      calculatedLines.push({
+        ...(linesInput[i].id !== undefined ? { id: linesInput[i].id } : {}),
+        metalValuePaise: lineMetals[i],
+        makingChargesPaise: lineMakingAmounts[i],
+        stoneAmountPaise: linesInput[i].stoneAmountPaise ?? 0,
+        lineValuePaise: lineValues[i],
+        lineDiscountPaise: lineDiscounts[i],
+        lineTaxablePaise: lineTaxables[i],
+        lineGstPaise: lineGsts[i],
+        lineTotalPaise: lineTaxables[i] + lineGsts[i],
+      });
+    }
+  }
+
+  // Step 9, 11 & 12: Old Metal AFTER GST -> Round-off -> Net Payable & Ledger Receivable
+  const unroundedNet = invoiceTotalPaise - oldMetalDeductionPaise;
+  const roundedNet = normalizeZero(Math.round(unroundedNet / 100) * 100);
+  const roundOffPaise = normalizeZero(roundedNet - unroundedNet);
+  const netPayablePaise = normalizeZero(invoiceTotalPaise - oldMetalDeductionPaise + roundOffPaise);
+  const ledgerReceivablePaise = normalizeZero(invoiceTotalPaise + roundOffPaise);
+
+  const excessType = netPayablePaise < 0 ? 'OLD_METAL_EXCESS' : 'NONE';
+  const excessPaise = netPayablePaise < 0 ? Math.abs(netPayablePaise) : 0;
+
+  return {
+    invoiceType,
+    taxGroupId: taxContext.registered ? taxContext.taxGroupId : null,
+    cgstBps,
+    sgstBps,
+    metalValuePaise,
+    makingChargesPaise,
+    stoneAmtPaise,
+    grossValuePaise,
+    discountPaise,
+    taxableValuePaise,
+    cgstPaise,
+    sgstPaise,
+    totalGstPaise,
+    invoiceTotalPaise,
+    oldMetalDeductionPaise,
+    roundOffPaise,
+    netPayablePaise,
+    ledgerReceivablePaise,
+    excessType,
+    excessPaise,
+    lines: calculatedLines,
+  };
+}
+
+/**
+ * Resolves a historical (possibly deactivated) TaxGroup directly from repositories for
+ * CHECK 5 verification and credit/debit note lookups on posted invoices.
+ */
+function buildHistoricalTaxContext(
+  invoiceType: 'TAX_INVOICE' | 'BILL_OF_SUPPLY' | null,
+  taxGroupId: string | null,
+  firmId: string,
+  tx?: any
+): TaxContext | null {
+  if (invoiceType === 'BILL_OF_SUPPLY' || !taxGroupId) {
+    return { registered: false, taxGroupId: null, cgstBps: 0, sgstBps: 0 };
+  }
+
+  const group = taxGroupRepository.getById(taxGroupId, tx);
+  if (!group || group.firmId !== firmId) return null;
+
+  const comps = taxGroupComponentRepository.getByTaxGroupId(group.id, tx);
+  let cgstBps: number | null = null;
+  let sgstBps: number | null = null;
+
+  for (const c of comps) {
+    const rate = taxRateRepository.getById(c.taxRateId, tx);
+    if (!rate) continue;
+    if (rate.taxType === 'CGST') cgstBps = rate.rateBps;
+    if (rate.taxType === 'SGST') sgstBps = rate.rateBps;
+  }
+
+  if (cgstBps === null || sgstBps === null || cgstBps !== sgstBps) {
+    return null;
+  }
+
+  return { registered: true, taxGroupId: group.id, cgstBps, sgstBps };
+}
+
 export const accountingTruthService = {
+  calculateInvoice,
+  computeGstOnTaxable,
+  bookedValueExPaise,
+  rateForMetal,
+  computeLineMetalValuePaise,
+  computeMetalValuePaise,
+  buildHistoricalTaxContext,
+
   /**
-   * Invalidates MMKV party balance cache immediately after any ledger write.
-   * FIX-V520-2: Called by recordPayment(), postInvoice(), recordSupplierPayment(), postPurchaseInvoice().
+   * Async wrapper helper (FIX-P3-SYNCTX-2):
+   * Reads firm.gstin and active tax groups via getGroupsWithTTL() BEFORE opening safeTransaction()
+   * and returns the synchronous TaxContext passed into calculateInvoice() / computeGstOnTaxable().
    */
-  invalidatePartyBalanceCache(firmId: string, partyId: string): void {
-    const customerKey = `balance_${firmId}_${partyId}`;
-    storage.delete(customerKey);
+  async buildTaxContext(firmId: string, taxGroupId: string | null | undefined): Promise<TaxContext> {
+    const firm = firmRepository.findById(firmId);
+    const registered = Boolean(firm?.gstin && firm.gstin.trim().length > 0);
+
+    if (!registered) {
+      return { registered: false, taxGroupId: null, cgstBps: 0, sgstBps: 0 };
+    }
+
+    if (!taxGroupId) {
+      throw new Error(ERR.RATE_NOT_CONFIGURED);
+    }
+
+    const activeGroups = await getGroupsWithTTL(firmId);
+    const group = activeGroups.find((g) => g.id === taxGroupId && g.isActive === 1);
+    if (!group) {
+      throw new Error(ERR.RATE_NOT_CONFIGURED);
+    }
+
+    const cgstBps = group.cgstRate.rateBps;
+    const sgstBps = group.sgstRate.rateBps;
+    if (cgstBps !== sgstBps) {
+      throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
+    }
+
+    return {
+      registered: true,
+      taxGroupId: group.id,
+      cgstBps,
+      sgstBps,
+    };
   },
 
   /**
-   * Canonical alias for invalidatePartyBalanceCache taking (firmId, partyType, partyId).
+   * Invalidates MMKV party balance cache AFTER a ledger transaction commits (FIX-V520-2 / FIX-P3-SYNCTX-1).
    */
-  invalidateCache(firmId: string, partyType: string, partyId: string): void {
+  invalidatePartyBalanceCache(firmId: string, partyId: string): void {
+    storage.delete(`balance_${firmId}_${partyId}`);
+  },
+
+  invalidateCache(firmId: string, _partyType: LedgerPartyType | string, partyId: string): void {
     this.invalidatePartyBalanceCache(firmId, partyId);
   },
 
   /**
-   * Derives customer balance: SUM(DEBIT) - SUM(CREDIT) across all FYs.
-   * Cached in MMKV with a 60-second TTL.
+   * Derives customer balance: SUM(DEBIT) - SUM(CREDIT) across all FYs (60s MMKV cache).
    */
   async deriveCustomerBalance(customerId: string, firmId: string): Promise<number> {
     if (!customerId || !firmId) return 0;
 
     const cacheKey = `balance_${firmId}_${customerId}`;
     const cached = storage.getString(cacheKey);
-
     if (cached) {
       try {
         const parsed = JSON.parse(cached);
-        if (parsed && typeof parsed.balance === 'number' && typeof parsed.cachedAt === 'number') {
-          if (Date.now() - parsed.cachedAt < BALANCE_CACHE_TTL_MS) {
-            return parsed.balance;
-          }
+        if (
+          parsed &&
+          typeof parsed.balance === 'number' &&
+          typeof parsed.cachedAt === 'number' &&
+          Date.now() - parsed.cachedAt < BALANCE_CACHE_TTL_MS
+        ) {
+          return parsed.balance;
         }
-      } catch {}
-    }
-
-    let balance = 0;
-    try {
-      // Check if ledger_entries table exists
-      const tableCheck = expoDb.getFirstSync<{ count: number }>(
-        `SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='ledger_entries'`
-      );
-
-      if (tableCheck && tableCheck.count > 0) {
-        const columns = expoDb.getAllSync<{ name: string }>(`PRAGMA table_info(ledger_entries)`);
-        const hasType = columns.some(c => c.name === 'type');
-
-        const sql = hasType
-          ? `SELECT 
-               COALESCE(SUM(CASE 
-                 WHEN type = 'DEBIT' THEN amount_paise 
-                 WHEN debit_paise > 0 THEN debit_paise 
-                 ELSE 0 END), 0) as debitSum,
-               COALESCE(SUM(CASE 
-                 WHEN type = 'CREDIT' THEN amount_paise 
-                 WHEN credit_paise > 0 THEN credit_paise 
-                 ELSE 0 END), 0) as creditSum
-             FROM ledger_entries
-             WHERE firm_id = ? AND party_id = ? AND party_type = 'CUSTOMER'`
-          : `SELECT 
-               COALESCE(SUM(debit_paise), 0) as debitSum,
-               COALESCE(SUM(credit_paise), 0) as creditSum
-             FROM ledger_entries
-             WHERE firm_id = ? AND party_id = ? AND party_type = 'CUSTOMER'`;
-
-        const res = expoDb.getFirstSync<{ debitSum: number | null; creditSum: number | null }>(
-          sql,
-          [firmId, customerId]
-        );
-        const debit = res?.debitSum || 0;
-        const credit = res?.creditSum || 0;
-        balance = debit - credit;
+      } catch {
+        // Ignore malformed cache entry
       }
-    } catch (e) {
-      console.warn('[AccountingTruth] Failed to query customer ledger:', e);
     }
 
+    const balance = ledgerRepository.getBalance(null, firmId, customerId, 'CUSTOMER');
     storage.set(cacheKey, JSON.stringify({ balance, cachedAt: Date.now() }));
     return balance;
   },
 
   /**
-   * Derives supplier balance: SUM(CREDIT) - SUM(DEBIT) across all FYs.
-   * Cached in MMKV with a 60-second TTL.
+   * Derives supplier balance: SUM(CREDIT) - SUM(DEBIT) across all FYs (60s MMKV cache).
    */
   async deriveSupplierBalance(supplierId: string, firmId: string): Promise<number> {
     if (!supplierId || !firmId) return 0;
 
     const cacheKey = `balance_${firmId}_${supplierId}`;
     const cached = storage.getString(cacheKey);
-
     if (cached) {
       try {
         const parsed = JSON.parse(cached);
-        if (parsed && typeof parsed.balance === 'number' && typeof parsed.cachedAt === 'number') {
-          if (Date.now() - parsed.cachedAt < BALANCE_CACHE_TTL_MS) {
-            return parsed.balance;
-          }
+        if (
+          parsed &&
+          typeof parsed.balance === 'number' &&
+          typeof parsed.cachedAt === 'number' &&
+          Date.now() - parsed.cachedAt < BALANCE_CACHE_TTL_MS
+        ) {
+          return parsed.balance;
         }
-      } catch {}
-    }
-
-    let balance = 0;
-    try {
-      const tableCheck = expoDb.getFirstSync<{ count: number }>(
-        `SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='ledger_entries'`
-      );
-
-      if (tableCheck && tableCheck.count > 0) {
-        const columns = expoDb.getAllSync<{ name: string }>(`PRAGMA table_info(ledger_entries)`);
-        const hasType = columns.some(c => c.name === 'type');
-
-        const sql = hasType
-          ? `SELECT 
-               COALESCE(SUM(CASE 
-                 WHEN type = 'DEBIT' THEN amount_paise 
-                 WHEN debit_paise > 0 THEN debit_paise 
-                 ELSE 0 END), 0) as debitSum,
-               COALESCE(SUM(CASE 
-                 WHEN type = 'CREDIT' THEN amount_paise 
-                 WHEN credit_paise > 0 THEN credit_paise 
-                 ELSE 0 END), 0) as creditSum
-             FROM ledger_entries
-             WHERE firm_id = ? AND party_id = ? AND party_type = 'SUPPLIER'`
-          : `SELECT 
-               COALESCE(SUM(debit_paise), 0) as debitSum,
-               COALESCE(SUM(credit_paise), 0) as creditSum
-             FROM ledger_entries
-             WHERE firm_id = ? AND party_id = ? AND party_type = 'SUPPLIER'`;
-
-        const res = expoDb.getFirstSync<{ debitSum: number | null; creditSum: number | null }>(
-          sql,
-          [firmId, supplierId]
-        );
-        const debit = res?.debitSum || 0;
-        const credit = res?.creditSum || 0;
-        balance = credit - debit;
+      } catch {
+        // Ignore malformed cache entry
       }
-    } catch (e) {
-      console.warn('[AccountingTruth] Failed to query supplier ledger:', e);
     }
 
+    const balance = ledgerRepository.getBalance(null, firmId, supplierId, 'SUPPLIER');
     storage.set(cacheKey, JSON.stringify({ balance, cachedAt: Date.now() }));
     return balance;
   },
 
-  /**
-   * Generates a complete party statement with running derived balances.
-   */
   getPartyStatement(
     firmId: string,
     partyId: string,
-    partyType: 'CUSTOMER' | 'SUPPLIER',
+    partyType: LedgerPartyType,
     startDate?: string,
     endDate?: string
-  ): any {
+  ): LedgerStatement {
     return ledgerRepository.getStatement(null, firmId, partyId, partyType, startDate, endDate);
   },
 
   /**
-   * Canonical calculation engine for invoices (STEP 5 — GST ENGINE, v5.16, v5.18, v5.21).
-   * 10-Step Resolution:
-   * 1. Check firm GSTIN: absent -> cgst=0, sgst=0, BILL_OF_SUPPLY. Skip rate resolution.
-   * 2. Resolve metalGroup from Tax Master via getGroupsWithTTL(). If missing/inactive -> throw RATE_NOT_CONFIGURED.
-   * 3. Resolve makingGroup from Tax Master via getGroupsWithTTL(). If missing/inactive -> throw RATE_NOT_CONFIGURED.
-   * 4. Verify metalCgstBps === metalSgstBps -> throw TAX_GROUP_ASYMMETRIC_RATES (FIX-STEP5-ERRCODE-1).
-   * 5. Verify makingCgstBps === makingSgstBps -> throw TAX_GROUP_ASYMMETRIC_RATES (FIX-MAKINGSGST-TYPO-1).
-   * 6. Compute cgstMetal = Math.round(metalValuePaise * metalCgstBps / 10000), sgstMetal same.
-  /**
-   * STEP 8 — calculateInvoice() — SINGLE SOURCE OF TRUTH (v4.1, v4.4, v5.0, v5.7, v5.18, v5.22)
-   * Preview, POST, and PDF all call this same function. Duplication is a constitutional violation.
-   *
-   * CALCULATION ORDER (LOCKED — NEVER CHANGE THE ORDER)
-   * • Step 1: Metal Value (paise) = fineWeightMg / 1_000 × metalRatePaisePerGram (÷1000: mg → grams — FIX v4.1)
-   *   Contract: fineGoldChargedMg ?? fineWeightMg (FIX-NULL-CONTRACT-1)
-   * • Step 2: Making Charges (paise) = FLAT value OR (netWeightMg / 1_000 × ratePerGram)
-   * • Step 3: Stone Amount (paise) = exempt — no GST applied (0% GST)
-   * • Step 4: CGST Metal = Math.round(metalValue × metalCgstBps / 10000)
-   * • Step 5: SGST Metal = Math.round(metalValue × metalSgstBps / 10000)
-   * • Step 6: CGST Making = Math.round(makingCharges × makingCgstBps / 10000)
-   * • Step 7: SGST Making = Math.round(makingCharges × makingSgstBps / 10000)
-   *   (Rates resolved from Tax Master at runtime — NEVER hardcoded)
-   * • Step 8: Subtotal = metalValue + makingCharges + stoneAmt + CGST Metal + SGST Metal + CGST Making + SGST Making
-   * • Step 9: Old Metal Deduction applied AFTER GST (never reduces GST base)
-   * • Step 10: Discount applied AFTER old metal (never reduces GST base)
-   *   (FIX-V522-10: FORBIDDEN to silently clamp netPayablePaise to 0. Sets excessType & excessPaise)
-   * • Step 11: Round-off = nearest rupee (100 paise)
-   * • Step 12: Net Payable = Subtotal − oldMetalDeduction − discount + roundOff
-   */
-  async calculateInvoice(input: InvoiceCalculationInput): Promise<InvoiceCalculation> {
-    let metalValuePaise = input.metalValuePaise;
-    let makingChargesPaise = input.makingChargesPaise;
-    let stoneAmtPaise = input.stoneAmtPaise;
-    const oldMetalDeductionPaise = input.oldMetalDeductionPaise ?? input.oldMetalAdjustmentPaise ?? 0;
-    const discountPaise = input.discountPaise ?? 0;
-    let metalTaxGroupId = input.metalTaxGroupId;
-    let makingTaxGroupId = input.makingTaxGroupId;
-
-    const calculatedItems: InvoiceCalculationItem[] = [];
-
-    // If items array provided: compute or default missing header amounts from items
-    if (input.items && input.items.length > 0) {
-      let itemsMetalTotal = 0;
-      let itemsMakingTotal = 0;
-      let itemsStoneTotal = 0;
-
-      for (const itm of input.items) {
-        // Step 1 Item Basis: fineWeightMg / 1_000 * ratePerGram
-        // FIX-NULL-CONTRACT-1: fineGoldChargedMg ?? fineWeightMg fallback
-        const effectiveFineWeightMg = itm.fineWeightMg ?? itm.netWeightMg ?? 0;
-        const fineGoldChargedMg = itm.fineGoldChargedMg ?? itm.fineWeightMg ?? itm.netWeightMg ?? 0;
-        const itemRate = itm.metalRatePaisePerGram ?? itm.ratePerGramPaise ?? input.metalRatePaisePerGram ?? 0;
-        const itemMetal = Math.round((effectiveFineWeightMg / 1000) * itemRate);
-
-        // Step 2 Item Basis: FLAT OR (netWeightMg / 1_000 * ratePerGram)
-        let itemMaking = 0;
-        if (itm.makingChargesMode === 'PER_GRAM' && itm.makingRatePaisePerGram !== undefined) {
-          itemMaking = Math.round(((itm.netWeightMg ?? 0) / 1000) * itm.makingRatePaisePerGram);
-        } else {
-          itemMaking = itm.makingChargesPaise ?? itm.makingChargePaise ?? 0;
-        }
-
-        // Step 3 Item Basis: Stone Amount (exempt)
-        const itemStone = itm.stoneAmountPaise ?? itm.stoneCostPaise ?? 0;
-
-        itemsMetalTotal += itemMetal;
-        itemsMakingTotal += itemMaking;
-        itemsStoneTotal += itemStone;
-
-        if (!metalTaxGroupId && (itm.metalTaxGroupId || itm.taxGroupId)) {
-          metalTaxGroupId = itm.metalTaxGroupId || itm.taxGroupId;
-        }
-        if (!makingTaxGroupId && (itm.makingTaxGroupId || itm.taxGroupId)) {
-          makingTaxGroupId = itm.makingTaxGroupId || itm.taxGroupId;
-        }
-      }
-
-      if (metalValuePaise === undefined) metalValuePaise = itemsMetalTotal;
-      if (makingChargesPaise === undefined) makingChargesPaise = itemsMakingTotal;
-      if (stoneAmtPaise === undefined) stoneAmtPaise = itemsStoneTotal;
-    }
-
-    // Step 1: Metal Value (paise) = fineWeightMg / 1_000 * metalRatePaisePerGram
-    if (metalValuePaise === undefined) {
-      if (input.fineWeightMg !== undefined && input.metalRatePaisePerGram !== undefined) {
-        metalValuePaise = Math.round((input.fineWeightMg / 1000) * input.metalRatePaisePerGram);
-      } else {
-        metalValuePaise = 0;
-      }
-    }
-
-    // Step 2: Making Charges (paise) = FLAT value OR (netWeightMg / 1_000 * ratePerGram)
-    if (makingChargesPaise === undefined) {
-      if (
-        input.makingChargesMode === 'PER_GRAM' &&
-        input.makingRatePaisePerGram !== undefined &&
-        input.netWeightMg !== undefined
-      ) {
-        makingChargesPaise = Math.round((input.netWeightMg / 1000) * input.makingRatePaisePerGram);
-      } else {
-        makingChargesPaise = 0;
-      }
-    }
-
-    // Step 3: Stone Amount (paise) = exempt — no GST applied (0% GST)
-    if (stoneAmtPaise === undefined) {
-      stoneAmtPaise = 0;
-    }
-
-    // Determine GSTIN registration status
-    let hasGstin = input.hasGstin;
-    if (hasGstin === undefined && input.firmId) {
-      try {
-        const row = expoDb.getFirstSync<{ gstin: string | null }>(
-          `SELECT gstin FROM firms WHERE id = ? LIMIT 1`,
-          [input.firmId]
-        );
-        hasGstin = !!(row?.gstin && row.gstin.trim().length > 0);
-      } catch {
-        try {
-          const firm = firmRepository.findById(input.firmId);
-          hasGstin = !!(firm?.gstin && firm.gstin.trim().length > 0);
-        } catch {
-          hasGstin = false;
-        }
-      }
-    }
-
-    // If firm has no GSTIN -> BILL_OF_SUPPLY, zero GST, skip rate resolution entirely
-    if (!hasGstin) {
-      const invoiceType = 'BILL_OF_SUPPLY';
-      const cgstMetal = 0;
-      const sgstMetal = 0;
-      const cgstMaking = 0;
-      const sgstMaking = 0;
-      const cgstPaise = 0;
-      const sgstPaise = 0;
-      const totalGstPaise = 0;
-
-      // Step 8: Subtotal
-      const subtotalPaise = metalValuePaise + makingChargesPaise + stoneAmtPaise;
-
-      // Step 9 & 10: Old Metal & Discount applied AFTER GST (never reduces GST base)
-      const unroundedNetPayable = subtotalPaise - oldMetalDeductionPaise - discountPaise;
-
-      // FIX-V522-10 (v5.22) — DISCOUNT-CAUSED NEGATIVE PAYABLE POLICY
-      let excessType: 'NONE' | 'OLD_METAL_EXCESS' | 'DISCOUNT_EXCESS' = 'NONE';
-      let excessPaise = 0;
-      const afterOldMetal = subtotalPaise - oldMetalDeductionPaise;
-      if (afterOldMetal < 0) {
-        excessType = 'OLD_METAL_EXCESS';
-        excessPaise = Math.abs(unroundedNetPayable);
-      } else if (unroundedNetPayable < 0) {
-        excessType = 'DISCOUNT_EXCESS';
-        excessPaise = Math.abs(unroundedNetPayable);
-      }
-
-      // Step 11: Round-off = nearest rupee (100 paise)
-      const roundedNetPayable = Math.round(unroundedNetPayable / 100) * 100;
-      const roundOffPaise = roundedNetPayable - unroundedNetPayable;
-
-      // Step 12: Net Payable = Subtotal − oldMetalDeduction − discount + roundOff
-      let netPayablePaise = roundedNetPayable;
-      if (input.advanceAdjustmentPaise) {
-        netPayablePaise -= input.advanceAdjustmentPaise;
-      }
-      const grandTotalPaise = roundedNetPayable;
-
-      // Populate item breakdown if items provided
-      if (input.items && input.items.length > 0) {
-        for (const it of input.items) {
-          const effFineMg = it.fineWeightMg ?? it.netWeightMg ?? 0;
-          const chargedFineMg = it.fineGoldChargedMg ?? it.fineWeightMg ?? it.netWeightMg ?? 0;
-          const rateP = it.metalRatePaisePerGram ?? it.ratePerGramPaise ?? input.metalRatePaisePerGram ?? 0;
-          const itemMetal = Math.round((effFineMg / 1000) * rateP);
-          let itemMaking = 0;
-          if (it.makingChargesMode === 'PER_GRAM' && it.makingRatePaisePerGram !== undefined) {
-            itemMaking = Math.round(((it.netWeightMg ?? 0) / 1000) * it.makingRatePaisePerGram);
-          } else {
-            itemMaking = it.makingChargesPaise ?? it.makingChargePaise ?? 0;
-          }
-          const itemStone = it.stoneAmountPaise ?? it.stoneCostPaise ?? 0;
-          const itemDiscount = it.discountPaise || 0;
-          const taxable = itemMetal + itemMaking + itemStone - itemDiscount;
-
-          calculatedItems.push({
-            metalValuePaise: itemMetal,
-            makingChargePaise: itemMaking,
-            stoneCostPaise: itemStone,
-            taxableAmountPaise: taxable,
-            cgstPaise: 0,
-            sgstPaise: 0,
-            totalPaise: taxable,
-            fineWeightMg: it.fineWeightMg,
-            fineGoldChargedMg: chargedFineMg,
-            netWeightMg: it.netWeightMg,
-            metalTaxGroupId: it.metalTaxGroupId ?? it.taxGroupId,
-            makingTaxGroupId: it.makingTaxGroupId ?? it.taxGroupId,
-          });
-        }
-      }
-
-      return {
-        invoiceType,
-        metalValuePaise,
-        makingChargesPaise,
-        stoneAmtPaise,
-        metalTaxGroupId,
-        makingTaxGroupId,
-        metalCgstBps: 0,
-        metalSgstBps: 0,
-        makingCgstBps: 0,
-        makingSgstBps: 0,
-        cgstMetal,
-        sgstMetal,
-        cgstMaking,
-        sgstMaking,
-        cgstPaise,
-        sgstPaise,
-        totalGstPaise,
-        subtotalPaise,
-        oldMetalDeductionPaise,
-        discountPaise,
-        roundOffPaise,
-        netPayablePaise,
-        excessType,
-        excessPaise,
-        grandTotalPaise,
-
-        // Legacy compatibility
-        totalMetalValuePaise: metalValuePaise,
-        totalMakingPaise: makingChargesPaise,
-        totalStoneCostPaise: stoneAmtPaise,
-        totalTaxablePaise: subtotalPaise,
-        totalCgstPaise: 0,
-        totalSgstPaise: 0,
-        grossAmountPaise: subtotalPaise,
-        oldMetalAdjustmentPaise: oldMetalDeductionPaise,
-        advanceAdjustmentPaise: input.advanceAdjustmentPaise || 0,
-        items: calculatedItems,
-      };
-    }
-
-    // TAX INVOICE: Resolve metalGroup via getGroupsWithTTL()
-    if (!metalTaxGroupId) {
-      throw new Error(
-        `${ERR.RATE_NOT_CONFIGURED}: Metal tax group not found or deactivated. Go to Settings > GST to assign an active group.`
-      );
-    }
-    const activeGroups = await getGroupsWithTTL(input.firmId);
-    const metalGroup = activeGroups.find((g) => g.id === metalTaxGroupId && g.isActive === 1);
-    if (!metalGroup) {
-      throw new Error(
-        `${ERR.RATE_NOT_CONFIGURED}: Metal tax group not found or deactivated. Go to Settings > GST to assign an active group.`
-      );
-    }
-
-    // Resolve makingGroup via getGroupsWithTTL()
-    if (!makingTaxGroupId) {
-      throw new Error(
-        `${ERR.RATE_NOT_CONFIGURED}: Making tax group not found or deactivated. Go to Settings > GST to assign an active group.`
-      );
-    }
-    const makingGroup = activeGroups.find((g) => g.id === makingTaxGroupId && g.isActive === 1);
-    if (!makingGroup) {
-      throw new Error(
-        `${ERR.RATE_NOT_CONFIGURED}: Making tax group not found or deactivated. Go to Settings > GST to assign an active group.`
-      );
-    }
-
-    // Verify rate symmetry
-    const metalCgstBps = metalGroup.cgstRate.rateBps;
-    const metalSgstBps = metalGroup.sgstRate.rateBps;
-    if (metalCgstBps !== metalSgstBps) {
-      throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
-    }
-
-    const makingCgstBps = makingGroup.cgstRate.rateBps;
-    const makingSgstBps = makingGroup.sgstRate.rateBps;
-    if (makingCgstBps !== makingSgstBps) {
-      throw new Error(ERR.TAX_GROUP_ASYMMETRIC_RATES);
-    }
-
-    // Step 4: CGST Metal = Math.round(metalValue * metalCgstBps / 10000)
-    const cgstMetal = Math.round((metalValuePaise * metalCgstBps) / 10000);
-
-    // Step 5: SGST Metal = Math.round(metalValue * metalSgstBps / 10000)
-    const sgstMetal = Math.round((metalValuePaise * metalSgstBps) / 10000);
-
-    // Step 6: CGST Making = Math.round(makingCharges * makingCgstBps / 10000)
-    const cgstMaking = Math.round((makingChargesPaise * makingCgstBps) / 10000);
-
-    // Step 7: SGST Making = Math.round(makingCharges * makingSgstBps / 10000)
-    const sgstMaking = Math.round((makingChargesPaise * makingSgstBps) / 10000);
-
-    // Combine GST
-    const cgstPaise = cgstMetal + cgstMaking;
-    const sgstPaise = sgstMetal + sgstMaking;
-    const totalGstPaise = cgstPaise + sgstPaise;
-
-    // Step 8: Subtotal = metalValue + makingCharges + stoneAmt + CGST Metal + SGST Metal + CGST Making + SGST Making
-    const totalTaxablePaise = metalValuePaise + makingChargesPaise + stoneAmtPaise;
-    const subtotalPaise = totalTaxablePaise + totalGstPaise;
-
-    // Step 9 & 10: Old Metal & Discount applied AFTER GST (never reduces GST base)
-    const unroundedNetPayable = subtotalPaise - oldMetalDeductionPaise - discountPaise;
-
-    // FIX-V522-10 (v5.22) — DISCOUNT-CAUSED NEGATIVE PAYABLE POLICY
-    let excessType: 'NONE' | 'OLD_METAL_EXCESS' | 'DISCOUNT_EXCESS' = 'NONE';
-    let excessPaise = 0;
-    const afterOldMetal = subtotalPaise - oldMetalDeductionPaise;
-    if (afterOldMetal < 0) {
-      excessType = 'OLD_METAL_EXCESS';
-      excessPaise = Math.abs(unroundedNetPayable);
-    } else if (unroundedNetPayable < 0) {
-      excessType = 'DISCOUNT_EXCESS';
-      excessPaise = Math.abs(unroundedNetPayable);
-    }
-
-    // Step 11: Round-off = nearest rupee (100 paise)
-    const roundedNetPayable = Math.round(unroundedNetPayable / 100) * 100;
-    const roundOffPaise = roundedNetPayable - unroundedNetPayable;
-
-    // Step 12: Net Payable = Subtotal − oldMetalDeduction − discount + roundOff
-    let netPayablePaise = roundedNetPayable;
-    if (input.advanceAdjustmentPaise) {
-      netPayablePaise -= input.advanceAdjustmentPaise;
-    }
-    const grandTotalPaise = roundedNetPayable;
-
-    // Item-level breakdown if items were provided
-    if (input.items && input.items.length > 0) {
-      for (const item of input.items) {
-        const effFineMg = item.fineWeightMg ?? item.netWeightMg ?? 0;
-        const chargedFineMg = item.fineGoldChargedMg ?? item.fineWeightMg ?? item.netWeightMg ?? 0;
-        const rateP = item.metalRatePaisePerGram ?? item.ratePerGramPaise ?? input.metalRatePaisePerGram ?? 0;
-        const itemMetal = Math.round((effFineMg / 1000) * rateP);
-
-        let itemMaking = 0;
-        if (item.makingChargesMode === 'PER_GRAM' && item.makingRatePaisePerGram !== undefined) {
-          itemMaking = Math.round(((item.netWeightMg ?? 0) / 1000) * item.makingRatePaisePerGram);
-        } else {
-          itemMaking = item.makingChargesPaise ?? item.makingChargePaise ?? 0;
-        }
-
-        const itemStone = item.stoneAmountPaise ?? item.stoneCostPaise ?? 0;
-        const itemDiscount = item.discountPaise || 0;
-        const taxable = itemMetal + itemMaking + itemStone - itemDiscount;
-
-        const itemCgst =
-          Math.round((itemMetal * metalCgstBps) / 10000) +
-          Math.round((itemMaking * makingCgstBps) / 10000);
-        const itemSgst =
-          Math.round((itemMetal * metalSgstBps) / 10000) +
-          Math.round((itemMaking * makingSgstBps) / 10000);
-
-        calculatedItems.push({
-          metalValuePaise: itemMetal,
-          makingChargePaise: itemMaking,
-          stoneCostPaise: itemStone,
-          taxableAmountPaise: taxable,
-          cgstPaise: itemCgst,
-          sgstPaise: itemSgst,
-          totalPaise: taxable + itemCgst + itemSgst,
-          fineWeightMg: item.fineWeightMg,
-          fineGoldChargedMg: chargedFineMg,
-          netWeightMg: item.netWeightMg,
-          metalTaxGroupId: item.metalTaxGroupId ?? item.taxGroupId,
-          makingTaxGroupId: item.makingTaxGroupId ?? item.taxGroupId,
-        });
-      }
-    }
-
-    return {
-      invoiceType: 'TAX_INVOICE',
-      metalValuePaise,
-      makingChargesPaise,
-      stoneAmtPaise,
-      metalTaxGroupId,
-      makingTaxGroupId,
-      metalCgstBps,
-      metalSgstBps,
-      makingCgstBps,
-      makingSgstBps,
-      cgstMetal,
-      sgstMetal,
-      cgstMaking,
-      sgstMaking,
-      cgstPaise,
-      sgstPaise,
-      totalGstPaise,
-      subtotalPaise,
-      oldMetalDeductionPaise,
-      discountPaise,
-      roundOffPaise,
-      netPayablePaise,
-      excessType,
-      excessPaise,
-      grandTotalPaise,
-
-      // Legacy aliases
-      totalMetalValuePaise: metalValuePaise,
-      totalMakingPaise: makingChargesPaise,
-      totalStoneCostPaise: stoneAmtPaise,
-      totalTaxablePaise,
-      totalCgstPaise: cgstPaise,
-      totalSgstPaise: sgstPaise,
-      grossAmountPaise: subtotalPaise,
-      oldMetalAdjustmentPaise: oldMetalDeductionPaise,
-      advanceAdjustmentPaise: input.advanceAdjustmentPaise || 0,
-      items: calculatedItems,
-    };
-  },
-
-  /**
-   * CONSUMER RULE: previewInvoice() calls getGroupsWithTTL() before resolving rates.
-   * Alias for calculateInvoice().
-   */
-  async previewInvoice(input: InvoiceCalculationInput): Promise<InvoiceCalculation> {
-    return this.calculateInvoice(input);
-  },
-
-  /**
-   * Implements CHECK 5 (Step 19): Recalculates netPayablePaise vs stored. Non-zero diff -> CRITICAL.
+   * CHECK 5 (STEP 19 / FIX-RATE-PERLINE-1 / FIX-CN-TIEOUT-1 / FIX-V555-MINOR-1):
+   * Recomputes a POSTED/VOID invoice strictly from each line's FROZEN metalRatePaisePerGram,
+   * bookedMetalValuePaise, and snapshotted taxGroupId. Exact integer match required (0 tolerance).
    */
   async verifyInvoiceIntegrity(invoiceId: string, firmId: string): Promise<boolean> {
+    const invoice = invoiceRepository.getById(invoiceId, firmId);
+    if (!invoice || invoice.status === 'DRAFT') return true;
+
+    const items = invoiceRepository.getItemsByInvoiceId(invoiceId);
+    const taxContext = buildHistoricalTaxContext(
+      invoice.invoiceType,
+      invoice.taxGroupId,
+      firmId
+    );
+    if (!taxContext) return false;
+
+    const lineInputs: InvoiceCalculationLineInput[] = [];
+    let totalMetalValuePaise = 0;
+
+    for (const item of items) {
+      const fineWeightMg = item.fineWeightMg ?? 0;
+      const bookedFineMg = item.bookedFineMg ?? 0;
+      const unbookedFineMg = fineWeightMg - bookedFineMg;
+      const unbookedVal =
+        unbookedFineMg > 0
+          ? Math.round((unbookedFineMg / 1000) * (item.metalRatePaisePerGram ?? 0))
+          : 0;
+      const expectedLineMetal = (item.bookedMetalValuePaise ?? 0) + unbookedVal;
+
+      if (expectedLineMetal !== item.metalValuePaise) {
+        return false;
+      }
+
+      totalMetalValuePaise += expectedLineMetal;
+      lineInputs.push({
+        id: item.id,
+        metal: item.metal,
+        netWeightMg: item.netWeightMg ?? 0,
+        fineWeightMg,
+        stoneAmountPaise: item.stoneAmountPaise,
+        metalValuePaise: expectedLineMetal,
+        bookingId: item.bookingId,
+        bookedFineMg,
+        bookedMetalValuePaise: item.bookedMetalValuePaise,
+      });
+    }
+
     try {
-      const invoiceCheck = expoDb.getFirstSync<{ count: number }>(
-        `SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='sale_invoices'`
+      const calc = calculateInvoice(
+        {
+          firmId,
+          metalValuePaise: totalMetalValuePaise,
+          makingChargesPaise: invoice.makingChargesPaise,
+          makingChargesMode: invoice.makingChargesMode,
+          makingRatePerGramPaise: invoice.makingRatePerGramPaise,
+          stoneAmtPaise: invoice.stoneAmtPaise,
+          taxGroupId: invoice.taxGroupId,
+          discountPaise: invoice.discountPaise,
+          oldMetalDeductionPaise: invoice.oldMetalDeductionPaise,
+          lines: lineInputs,
+        },
+        taxContext
       );
-      if (!invoiceCheck || invoiceCheck.count === 0) return true;
 
-      const invoice = expoDb.getFirstSync<{
-        id: string;
-        net_payable_paise: number;
-        firm_id: string;
-      }>(`SELECT id, net_payable_paise, firm_id FROM sale_invoices WHERE id = ?`, [invoiceId]);
+      if (
+        calc.taxableValuePaise !== invoice.taxableValuePaise ||
+        calc.cgstPaise !== invoice.cgstPaise ||
+        calc.sgstPaise !== invoice.sgstPaise ||
+        calc.roundOffPaise !== invoice.roundOffPaise ||
+        calc.netPayablePaise !== invoice.netPayablePaise
+      ) {
+        return false;
+      }
 
-      if (!invoice) return true;
-      // In future steps with sale_invoice_items, this performs full recalculation against items
+      for (let i = 0; i < items.length; i++) {
+        const stored = items[i];
+        const expected = calc.lines[i];
+        if (
+          !expected ||
+          stored.makingChargesPaise !== expected.makingChargesPaise ||
+          stored.lineDiscountPaise !== expected.lineDiscountPaise ||
+          stored.lineGstPaise !== expected.lineGstPaise ||
+          stored.lineTotalPaise !== expected.lineTotalPaise
+        ) {
+          return false;
+        }
+      }
+
       return true;
     } catch {
       return false;

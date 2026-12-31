@@ -171,10 +171,12 @@ export const karigarFlowService = {
       });
 
       // 2. Append karigar_ledger: type = METAL_OUT, gross weight stored
+      const issueMetal = sourceLot.metal === 'SILVER' ? 'SILVER' : 'GOLD';
       karigarLedgerRepository.insert(conn, {
         firmId,
         karigarId: input.karigarId,
         type: 'METAL_OUT',
+        metal: issueMetal,
         weightMg: input.issuedGrossWeightMg, // GROSS — purity applied at query time via CASE WHEN
         purityPct: input.issuedPurityPct,
         linkedEntityId: issue.id,
@@ -343,11 +345,14 @@ export const karigarFlowService = {
       });
 
       // 2. Append karigar_ledger: type = METAL_IN
-      // WEIGHT_MG SEMANTICS: METAL_IN stores gross weight and purityPct
+      // WEIGHT_MG SEMANTICS: METAL_IN stores gross weight, purityPct, and metal (FIX-P3-KMETAL-1)
+      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
+      const returnMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
       karigarLedgerRepository.insert(conn, {
         firmId,
         karigarId: issue.karigarId,
         type: 'METAL_IN',
+        metal: returnMetal,
         weightMg: input.grossWeightMg,
         purityPct: input.purityPct,
         linkedEntityId: returnRecord.id,
@@ -438,11 +443,14 @@ export const karigarFlowService = {
         );
       }
 
-      // 1. Append karigar_ledger: type = LABOUR_IN_GOLD, weightMg is fine mg, purityPct = 0 (D2, P3-FIX-5)
+      // 1. Append karigar_ledger: type = LABOUR_IN_METAL, weightMg is fine mg, purityPct = 0 (D2, P3-FIX-5, FIX-P3-KMETAL-1)
+      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
+      const labourMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
       karigarLedgerRepository.insert(conn, {
         firmId,
         karigarId: issue.karigarId,
-        type: 'LABOUR_IN_GOLD',
+        type: 'LABOUR_IN_METAL',
+        metal: labourMetal,
         weightMg,
         purityPct: 0,
         linkedEntityId: issueId,
@@ -539,11 +547,14 @@ export const karigarFlowService = {
         timestamp: now(),
       });
 
-      // 2. Append karigar_ledger reversal: type = 'METAL_OUT_REVERSAL', original gross & purity
+      // 2. Append karigar_ledger reversal: type = 'METAL_OUT_REVERSAL', original gross, purity & metal
+      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
+      const reversalMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
       karigarLedgerRepository.insert(conn, {
         firmId,
         karigarId: issue.karigarId,
         type: 'METAL_OUT_REVERSAL',
+        metal: reversalMetal,
         weightMg: issue.issuedGrossWeightMg,
         purityPct: issue.issuedPurityPct,
         linkedEntityId: issueId,
@@ -588,6 +599,7 @@ export const karigarFlowService = {
       tx = arg1;
       firmId = arg2;
     }
-    return karigarLedgerRepository.getMetalBalance(firmId, tx);
+    const byMetal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, undefined, tx);
+    return byMetal.GOLD + byMetal.SILVER;
   },
 };
