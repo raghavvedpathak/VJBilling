@@ -1,8 +1,10 @@
 // services/phase4/stepMMigrationPhase4Service.ts
-// STEP M — MIGRATION & DEPLOYMENT ORDER (0006_phase4_gold_intelligence.sql)
-// Implements P4-M1 through P4-M6 with strict migration_log idempotency.
+// STEP M — MIGRATION & DEPLOYMENT ORDER (Phase 4 v1.38 — 0006_phase4_gold_intelligence.sql)
+// Implements P4-M6 (8 tables + 19 indexes + schema_version = 11) with strict migration_log idempotency.
+// P4-M5 (karigar wastage columns) is RETIRED in v1.35 (FIX-P4-WASTAGE-2).
 
 import db, { db as dbNamed, expoDb } from '@/db/client';
+import { SCHEMA_VERSION } from '@/constants/dbVersion';
 import { now } from '@/utils/now';
 
 export interface StepMPhase4Status {
@@ -115,46 +117,9 @@ export const stepMMigrationPhase4Service = {
   },
 
   /**
-   * P4-M5: karigar table column additions.
-   * allowed_wastage_pct REAL NOT NULL DEFAULT 0.0
-   * wastage_type TEXT NOT NULL DEFAULT 'PERCENT'
-   * wastage_fixed_mg INTEGER
-   */
-  runP4M5KarigarWastageColumns(customDb?: any): void {
-    const STEP_KEY = 'STEP_P4_M5_KARIGAR_COLUMNS';
-    if (this.isStepApplied(STEP_KEY, customDb)) return;
-
-    const conn = getNativeDb(customDb);
-    try {
-      const cols = queryAllRaw(conn, 'PRAGMA table_info(karigar)');
-      if (cols.length === 0) return;
-      const colNames = cols.map((c: any) => c.name);
-
-      if (!colNames.includes('allowed_wastage_pct') && !colNames.includes('allowedWastagePct')) {
-        executeRawSql(conn, 'ALTER TABLE karigar ADD COLUMN allowed_wastage_pct REAL NOT NULL DEFAULT 0.0;');
-      }
-      if (!colNames.includes('wastage_type') && !colNames.includes('wastageType')) {
-        executeRawSql(conn, "ALTER TABLE karigar ADD COLUMN wastage_type TEXT NOT NULL DEFAULT 'PERCENT';");
-      }
-      if (!colNames.includes('wastage_fixed_mg') && !colNames.includes('wastageFixedMg')) {
-        executeRawSql(conn, 'ALTER TABLE karigar ADD COLUMN wastage_fixed_mg INTEGER;');
-      }
-
-      this.recordStep(
-        STEP_KEY,
-        'Added allowed_wastage_pct, wastage_type, and wastage_fixed_mg to karigar',
-        customDb
-      );
-    } catch (err) {
-      console.error('[stepMMigrationPhase4Service] P4-M5 Error:', err);
-      throw err;
-    }
-  },
-
-  /**
-   * P4-M6: Create 7 new Phase 4 tables + 16 DB indexes.
-   * Note: idx_karigar_ledger_firm_karigar and idx_karigar_ledger_firm_type
-   * are Phase 3 owned and MUST NOT be redefined here.
+   * P4-M6: Create all 8 Phase 4 tables (v1.38 final shape) + 19 DB indexes (2 unique + 17 non-unique)
+   * and align schema_version.current_version = SCHEMA_VERSION (11).
+   * Note: Phase 2 owns fine_stock_movements; Phase 3 owns idx_karigar_ledger_* — NEVER redefined here.
    */
   runP4M6CreateTablesAndIndexes(customDb?: any): void {
     const STEP_KEY = 'STEP_P4_M6_TABLES_AND_INDEXES';
@@ -169,12 +134,27 @@ export const stepMMigrationPhase4Service = {
           id TEXT PRIMARY KEY NOT NULL,
           firm_id TEXT NOT NULL,
           supplier_id TEXT NOT NULL,
+          metal TEXT NOT NULL,
           status TEXT DEFAULT 'CREATED' NOT NULL,
           sent_date TEXT,
           received_date TEXT,
+          total_input_net_weight_mg INTEGER,
           total_input_fine_mg INTEGER,
+          total_input_cost_paise INTEGER,
+          settlement_mode TEXT,
+          output_net_weight_mg INTEGER,
+          tested_purity_pct REAL,
           total_output_fine_mg INTEGER,
+          refinery_loss_net_mg INTEGER,
+          metal_fine_mg INTEGER,
+          cash_fine_mg INTEGER,
+          rate_per_gram_paise INTEGER,
+          total_value_paise INTEGER,
+          cash_value_paise INTEGER,
+          cash_payment_id TEXT,
+          fine_stock_movement_id TEXT,
           gain_loss_mg INTEGER,
+          profit_paise INTEGER,
           notes TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
@@ -189,7 +169,9 @@ export const stepMMigrationPhase4Service = {
           id TEXT PRIMARY KEY NOT NULL,
           batch_id TEXT NOT NULL,
           lot_id TEXT NOT NULL,
+          input_net_weight_mg INTEGER NOT NULL,
           input_fine_mg INTEGER NOT NULL,
+          input_cost_paise INTEGER,
           output_fine_mg INTEGER,
           share_ratio REAL,
           settled INTEGER DEFAULT 0,
@@ -197,7 +179,7 @@ export const stepMMigrationPhase4Service = {
         );`
       );
 
-      // 3. refinery_output_lots
+      // 3. refinery_output_lots (no firm_id column)
       executeRawSql(
         conn,
         `CREATE TABLE IF NOT EXISTS refinery_output_lots (
@@ -206,7 +188,7 @@ export const stepMMigrationPhase4Service = {
           fine_weight_mg INTEGER NOT NULL,
           purity_percent REAL NOT NULL,
           gross_weight_mg INTEGER NOT NULL,
-          metal_source TEXT DEFAULT 'REFINERY_OUTPUT' NOT NULL,
+          fine_stock_movement_id TEXT NOT NULL,
           received_date TEXT NOT NULL,
           created_at TEXT NOT NULL
         );`
@@ -219,9 +201,16 @@ export const stepMMigrationPhase4Service = {
           id TEXT PRIMARY KEY NOT NULL,
           firm_id TEXT NOT NULL,
           status TEXT DEFAULT 'CREATED' NOT NULL,
+          metal TEXT NOT NULL,
+          melt_date TEXT NOT NULL,
+          total_input_net_weight_mg INTEGER NOT NULL,
+          total_input_fine_mg INTEGER NOT NULL,
+          total_input_cost_paise INTEGER,
           output_gross_weight_mg INTEGER,
           output_purity_pct REAL,
           output_fine_weight_mg INTEGER,
+          melt_loss_net_mg INTEGER,
+          melt_loss_fine_mg INTEGER,
           output_lot_id TEXT,
           closed_at TEXT,
           created_at TEXT NOT NULL,
@@ -237,22 +226,26 @@ export const stepMMigrationPhase4Service = {
           id TEXT PRIMARY KEY NOT NULL,
           batch_id TEXT NOT NULL,
           lot_id TEXT NOT NULL,
+          input_net_weight_mg INTEGER NOT NULL,
           input_fine_mg INTEGER NOT NULL,
+          input_cost_paise INTEGER,
           created_at TEXT NOT NULL
         );`
       );
 
-      // 6. karigar_issues
+      // 6. karigar_issues (source_lot_id nullable in v1.31)
       executeRawSql(
         conn,
         `CREATE TABLE IF NOT EXISTS karigar_issues (
           id TEXT PRIMARY KEY NOT NULL,
           firm_id TEXT NOT NULL,
           karigar_id TEXT NOT NULL,
-          source_lot_id TEXT NOT NULL,
+          metal TEXT NOT NULL,
+          source_lot_id TEXT,
           issued_gross_weight_mg INTEGER NOT NULL,
           issued_purity_pct REAL NOT NULL,
           issued_fine_weight_mg INTEGER NOT NULL,
+          fine_stock_movement_id TEXT,
           status TEXT DEFAULT 'ISSUED' NOT NULL,
           issue_date TEXT NOT NULL,
           created_at TEXT NOT NULL,
@@ -263,29 +256,58 @@ export const stepMMigrationPhase4Service = {
         );`
       );
 
-      // 7. karigar_returns
+      // 7. karigar_returns (no firm_id column; v1.31 item/stock + v1.35 wastage/charges)
       executeRawSql(
         conn,
         `CREATE TABLE IF NOT EXISTS karigar_returns (
           id TEXT PRIMARY KEY NOT NULL,
           issue_id TEXT NOT NULL,
+          item_id TEXT,
           gross_weight_mg INTEGER NOT NULL,
           purity_pct REAL NOT NULL,
           fine_weight_mg INTEGER NOT NULL,
+          fine_stock_movement_id TEXT,
+          wastage_pct REAL DEFAULT 0 NOT NULL,
+          wastage_mg INTEGER DEFAULT 0 NOT NULL,
+          making_charges_paise INTEGER DEFAULT 0 NOT NULL,
+          casting_charges_paise INTEGER DEFAULT 0 NOT NULL,
+          stone_charges_paise INTEGER DEFAULT 0 NOT NULL,
           return_date TEXT NOT NULL,
           created_at TEXT NOT NULL,
           FOREIGN KEY (issue_id) REFERENCES karigar_issues(id) ON UPDATE NO ACTION ON DELETE NO ACTION
         );`
       );
 
-      // Phase 4 DB Indexes (DB-INDEX-FIX v1.6 + IDX-COMPOSITE-6 v1.9 + IDX-SOURCE-LOT v1.9)
+      // 8. metal_fy_balances (STEP 11B — FIX-P4-OPENBAL-1 / FIX-P4-ITEMCARRY-1)
+      executeRawSql(
+        conn,
+        `CREATE TABLE IF NOT EXISTS metal_fy_balances (
+          id TEXT PRIMARY KEY NOT NULL,
+          firm_id TEXT NOT NULL,
+          fy_id TEXT NOT NULL,
+          metal TEXT NOT NULL,
+          karigar_outstanding_fine_mg INTEGER NOT NULL,
+          refinery_outstanding_fine_mg INTEGER NOT NULL,
+          open_lot_fine_mg INTEGER NOT NULL,
+          open_item_fine_mg INTEGER DEFAULT 0 NOT NULL,
+          total_opening_fine_mg INTEGER NOT NULL,
+          closed_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (firm_id) REFERENCES firms(id) ON UPDATE NO ACTION ON DELETE NO ACTION
+        );`
+      );
+
+      // Phase 4 DB Indexes (DB-INDEX-FIX v1.6 + IDX-COMPOSITE-6 v1.9 + IDX-SOURCE-LOT v1.9 + v1.22/v1.31 unique)
       const indexes = [
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_karigar_returns_item ON karigar_returns(item_id) WHERE item_id IS NOT NULL;',
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_metal_fy_balances_firm_fy_metal ON metal_fy_balances(firm_id, fy_id, metal);',
         'CREATE INDEX IF NOT EXISTS idx_refinery_batches_firm ON refinery_batches(firm_id);',
         'CREATE INDEX IF NOT EXISTS idx_refinery_batch_lots_batch ON refinery_batch_lots(batch_id);',
         'CREATE INDEX IF NOT EXISTS idx_refinery_batch_lots_lot ON refinery_batch_lots(lot_id);',
         'CREATE INDEX IF NOT EXISTS idx_refinery_output_lots_batch ON refinery_output_lots(batch_id);',
         'CREATE INDEX IF NOT EXISTS idx_melt_batches_firm ON melt_batches(firm_id);',
         'CREATE INDEX IF NOT EXISTS idx_melt_batch_inputs_batch ON melt_batch_inputs(batch_id);',
+        'CREATE INDEX IF NOT EXISTS idx_melt_batch_inputs_lot ON melt_batch_inputs(lot_id);',
         'CREATE INDEX IF NOT EXISTS idx_karigar_issues_firm ON karigar_issues(firm_id);',
         'CREATE INDEX IF NOT EXISTS idx_karigar_issues_karigar ON karigar_issues(karigar_id);',
         'CREATE INDEX IF NOT EXISTS idx_karigar_returns_issue ON karigar_returns(issue_id);',
@@ -299,16 +321,23 @@ export const stepMMigrationPhase4Service = {
       ];
 
       for (const idxSql of indexes) {
-        try {
-          executeRawSql(conn, idxSql);
-        } catch (e) {
-          console.warn('[stepMMigrationPhase4Service] Index creation warning:', e);
-        }
+        executeRawSql(conn, idxSql);
+      }
+
+      // Sync schema_version table to SCHEMA_VERSION (11) if present (FIX-P4-SCHEMAVER-1 / FIX-P4-BACKUP-4)
+      const svTable = queryAllRaw(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version';"
+      );
+      if (svTable.length > 0) {
+        executeRawSql(conn, 'UPDATE schema_version SET current_version = ? WHERE id = 1;', [
+          SCHEMA_VERSION,
+        ]);
       }
 
       this.recordStep(
         STEP_KEY,
-        'Created 7 Phase 4 tables and all 16 performance indexes',
+        `Created 8 Phase 4 tables, 19 indexes, and set schema_version = ${SCHEMA_VERSION}`,
         customDb
       );
     } catch (err) {
@@ -322,14 +351,13 @@ export const stepMMigrationPhase4Service = {
    */
   runAllStepMMigrations(customDb?: any): StepMPhase4Status {
     this.ensureMigrationLogTable(customDb);
-    this.runP4M5KarigarWastageColumns(customDb);
     this.runP4M6CreateTablesAndIndexes(customDb);
 
     const MASTER_KEY = 'STEP_P4_MIGRATION_ORDER';
     if (!this.isStepApplied(MASTER_KEY, customDb)) {
       this.recordStep(
         MASTER_KEY,
-        'All Phase 4 Step M migrations deployed successfully (0006_phase4_gold_intelligence.sql)',
+        'All Phase 4 Step M migrations deployed successfully (v1.38)',
         customDb
       );
     }
@@ -340,9 +368,7 @@ export const stepMMigrationPhase4Service = {
 
     return {
       deployComplete:
-        stepKeys.includes('STEP_P4_M5_KARIGAR_COLUMNS') &&
-        stepKeys.includes('STEP_P4_M6_TABLES_AND_INDEXES') &&
-        stepKeys.includes(MASTER_KEY),
+        stepKeys.includes('STEP_P4_M6_TABLES_AND_INDEXES') && stepKeys.includes(MASTER_KEY),
       migrationLogEntries: stepKeys,
     };
   },

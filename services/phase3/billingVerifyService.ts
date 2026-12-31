@@ -27,7 +27,10 @@ import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepo
 import { paymentRepository } from '@/repositories/phase3/paymentRepository';
 import { metalBookingRepository } from '@/repositories/phase3/metalBookingRepository';
 import { accountingTruthService } from '@/services/phase3/accountingTruthService';
-import type { VerifyFinding } from '@/services/phase1/verifyService';
+import {
+  registerVerifyFirmCheck,
+  type VerifyFinding,
+} from '@/services/phase1/verifyService';
 import type { MetalType } from '@/types/phase3/phase3.types';
 
 export const billingVerifyService = {
@@ -592,6 +595,10 @@ export const billingVerifyService = {
       : findings;
   },
 };
+
+registerVerifyFirmCheck('phase3_billing', (firmId: string) =>
+  billingVerifyService.runBillingChecks(firmId)
+);
 
 export const phase3VerifyService = billingVerifyService;
 export const runBillingChecks = billingVerifyService.runBillingChecks.bind(billingVerifyService);

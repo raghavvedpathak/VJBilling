@@ -37,7 +37,7 @@ import { safeModeService } from '@/services/phase1/safeModeService';
 import { SCHEMA_VERSION, BACKUP_SCHEMA_VERSION, MIN_AUDIT_RETENTION_DAYS } from '@/constants';
 import { ERR } from '@/constants/errorCodes';
 import type { BackupEnvelope } from '@/services/phase1/backupService';
-import { getRestoreHandlers } from '@/services/phase1/backupService';
+import { getRestoreHandlers, getRestoreWarningProviders } from '@/services/phase1/backupService';
 
 export const MAX_BACKUP_FILE_BYTES = 96 * 1024 * 1024; // 96 MB ceiling (FIX-V741-5 / FIX-V80-3)
 export const MAX_BACKUP_FILE_CHARS = MAX_BACKUP_FILE_BYTES;
@@ -747,20 +747,24 @@ export const restoreService = {
       );
     }
 
-    // PAST schema: warn the user, do NOT block, and do NOT write an audit row here (FIX-V743-2)
+    // PAST schema: warn the user via registered phase providers, do NOT block, and do NOT write an audit row here (FIX-V743-2)
     if (schemaVersion < currentMaxSchema) {
-      let warning = `${ERR.RESTORE_OLD_SCHEMA}: backup v${schemaVersion} < app ${currentMaxSchema}. Proceed with user acknowledgement.`;
-      if (schemaVersion === 5) {
-        warning =
-          'This backup was created before Gold Intelligence features were available.\n' +
-          'Refinery batches, melt batches, and karigar issue history will NOT be in this backup.\n' +
-          'All current Phase 4 data will be permanently lost on restore.';
-      } else if (schemaVersion < 5) {
-        warning =
-          `This backup was created before Gold Intelligence features were available (schema v${schemaVersion} < 5).\n` +
-          'Earlier phase warning escalation applies; refinery batches, melt batches, and karigar issue history will NOT be in this backup.\n' +
-          'All current Phase 4 data will be permanently lost on restore.';
+      const providerWarnings: string[] = [];
+      for (const provider of getRestoreWarningProviders().values()) {
+        try {
+          const msg = provider(schemaVersion, currentMaxSchema);
+          if (msg && !providerWarnings.includes(msg)) {
+            providerWarnings.push(msg);
+          }
+        } catch {
+          /* ignore warning provider errors so restore preview remains non-blocking */
+        }
       }
+
+      const warning =
+        providerWarnings.length > 0
+          ? providerWarnings.join('\n\n')
+          : `${ERR.RESTORE_OLD_SCHEMA}: backup v${schemaVersion} < app ${currentMaxSchema}. Proceed with user acknowledgement.`;
 
       return { warning };
     }

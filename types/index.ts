@@ -1,4 +1,4 @@
-// types/index.ts — Phase 1 & Phase 2 Type Exports
+// types/index.ts — Phase 1–4 Type Exports
 
 export * from './phase1/firm';
 export * from './phase1/audit';
@@ -7,7 +7,10 @@ export type { FinancialYear, NewFinancialYear, FYStatus } from './phase1/fy.type
 export * from './phase2/phase2.types';
 export * from './phase3/phase3.types';
 export type {
+  Phase4Metal,
   RefineryBatchStatus,
+  RefinerySettlementMode,
+  RefineryPaymentMode,
   RefineryBatch,
   NewRefineryBatch,
   RefineryBatchLot,
@@ -15,10 +18,13 @@ export type {
   RefineryOutputLot,
   NewRefineryOutputLot,
   CreateRefineryBatchInput,
+  ReceiveRefineryMetalPart,
   ReceiveRefineryInput,
   SettlementResult,
   BatchAnalytics,
   RefineryGainLossReport,
+  RefineryBatchResult,
+  UrdToFineChain,
   MeltBatchStatus,
   MeltBatch,
   NewMeltBatch,
@@ -31,18 +37,19 @@ export type {
   NewKarigarIssue,
   KarigarReturn,
   NewKarigarReturn,
-  IssueGoldInput,
-  IssueGoldToKarigarInput,
+  IssueMetalInput,
+  ReturnTerms,
+  ReturnNewItemInput,
+  ReturnExistingItemInput,
   ReturnInput,
-  ReturnGoldFromKarigarInput,
   KarigarReturnResult,
-  KarigarBalance,
+  KarigarMetalBalance,
+  MetalFyBalance,
+  NewMetalFyBalance,
   FineBalanceBreakdown,
   MetalLocationBucket,
+  FineStockLocationBucket,
   KarigarMetalLocationBucket,
   MetalLocationSummary,
-  FYCloseHook,
   Phase4AuditPayload,
 } from './phase4/phase4.types';
-
-

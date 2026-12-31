@@ -8,6 +8,7 @@ import { getDeviceId, getOrGenerateDeviceId, auditDeviceIdIfNew } from '@/utils/
 import { encryptSnapshot } from '@/utils/backupCrypto';
 import { isHealthyVerifyCacheValid } from '@/utils/verifyCache';
 import { verifyService } from '@/services/phase1/verifyService';
+import '@/services/centralVerifyService';
 import { registerAutoBackupTask } from '@/services/phase1/autoBackupService';
 import {
   initBackupNotifications,

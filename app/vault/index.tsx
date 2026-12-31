@@ -1,5 +1,5 @@
-// app/vault/index.tsx — Phase 4: Vault & Refinery Command Center
-// Integrates Metal Balance Engine, Location Summary & Refinery Yield Analytics
+// app/vault/index.tsx — Phase 4 v1.38: Vault & Refinery Command Center
+// Integrates Per-Metal Fine Balance Engine, Fine Stock, Location Summary & Refinery Yield Analytics
 
 import React, { useState, useCallback } from 'react';
 import {
@@ -24,7 +24,7 @@ import { metalFlowService } from '@/services/phase4/metalFlowService';
 import { refineryBatchService } from '@/services/phase4/refineryBatchService';
 import { formatWeightMg } from '@/utils/calculations';
 import type {
-  FineBalanceBreakdown,
+  Phase4Metal,
   MetalLocationSummary,
   RefineryGainLossReport,
 } from '@/types/phase4/phase4.types';
@@ -37,11 +37,8 @@ import {
   Scale,
   TrendingUp,
   TrendingDown,
-  ShieldCheck,
-  Package,
   Layers,
   Sparkles,
-  ArrowRight,
 } from 'lucide-react-native';
 
 export default function VaultRefineryHubScreen() {
@@ -56,11 +53,10 @@ export default function VaultRefineryHubScreen() {
   const colors = getThemeColors(activeTheme);
   const isDark = activeTheme === 'dark';
 
-  const [loading, setLoading] = useState(true);
+  const [selectedMetal, setSelectedMetal] = useState<Phase4Metal>('GOLD');
   const [refreshing, setRefreshing] = useState(false);
 
   const [fineBalanceMg, setFineBalanceMg] = useState<number>(0);
-  const [breakdown, setBreakdown] = useState<FineBalanceBreakdown | null>(null);
   const [locationSummary, setLocationSummary] = useState<MetalLocationSummary | null>(null);
   const [yieldReport, setYieldReport] = useState<RefineryGainLossReport | null>(null);
 
@@ -68,25 +64,23 @@ export default function VaultRefineryHubScreen() {
     if (!activeFirmId) return;
     try {
       const fyId = activeFY?.id;
-      const [breakd, locSummary, rep] = await Promise.all([
-        metalFlowService.getFineBalance(activeFirmId, fyId).catch(() => null),
+      const [bal, locSummary, rep] = await Promise.all([
+        fyId
+          ? metalFlowService.getFineBalance(activeFirmId, fyId, selectedMetal).catch(() => 0)
+          : Promise.resolve(0),
         metalFlowService.getMetalLocationSummary(activeFirmId, fyId).catch(() => null),
-        refineryBatchService.getGainLossReport(activeFirmId).catch(() => null),
+        refineryBatchService.getGainLossReport(activeFirmId, selectedMetal).catch(() => null),
       ]);
 
-      if (breakd) {
-        setFineBalanceMg(breakd.currentFineBalanceMg || 0);
-        setBreakdown(breakd);
-      }
+      setFineBalanceMg(bal ?? 0);
       setLocationSummary(locSummary);
       setYieldReport(rep);
     } catch (e) {
       console.warn('[VaultRefineryHub] Error loading data:', e);
     } finally {
-      setLoading(false);
       setRefreshing(false);
     }
-  }, [activeFirmId, activeFY?.id]);
+  }, [activeFirmId, activeFY?.id, selectedMetal]);
 
   useFocusEffect(
     useCallback(() => {
@@ -99,20 +93,27 @@ export default function VaultRefineryHubScreen() {
     loadData();
   };
 
+  const selectedFineStockMg =
+    selectedMetal === 'GOLD'
+      ? (locationSummary?.fineStock.goldFineWeightMg ?? 0)
+      : (locationSummary?.fineStock.silverFineWeightMg ?? 0);
+
+  const metalLabel = selectedMetal === 'GOLD' ? 'Gold' : 'Silver';
+
   const headerPills = (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
       <HeaderPill
         icon={<Scale size={12} color="#4ADE80" />}
-        label={`Fine Balance: ${formatWeightMg(fineBalanceMg)}`}
+        label={`${metalLabel} Balance: ${formatWeightMg(fineBalanceMg)}`}
         variant="success"
       />
       <HeaderPill
-        icon={<Coins size={12} color={colors.vjBg} />}
-        label={`In-Hand: ${formatWeightMg(locationSummary?.inHand.fineWeightMg || 0)}`}
+        icon={<Sparkles size={12} color={colors.vjBg} />}
+        label={`Fine Stock: ${formatWeightMg(selectedFineStockMg)}`}
       />
       <HeaderPill
         icon={<Hammer size={12} color="#38BDF8" />}
-        label={`At Karigar: ${formatWeightMg(locationSummary?.withKarigar.fineWeightMg || 0)}`}
+        label={`At Karigar: ${formatWeightMg(locationSummary?.withKarigar.fineWeightMg ?? 0)}`}
       />
     </View>
   );
@@ -136,6 +137,48 @@ export default function VaultRefineryHubScreen() {
           />
         }
       >
+        {/* METAL SELECTOR (GOLD / SILVER — FIX-P4-METALSPLIT-1) */}
+        <View style={s.metalToggleRow}>
+          {(['GOLD', 'SILVER'] as const).map((metal) => {
+            const active = selectedMetal === metal;
+            return (
+              <TouchableOpacity
+                key={metal}
+                onPress={() => {
+                  try {
+                    Haptics.selectionAsync();
+                  } catch {}
+                  setSelectedMetal(metal);
+                }}
+                style={[
+                  s.metalChip,
+                  {
+                    backgroundColor: active
+                      ? colors.vjAccent
+                      : isDark
+                        ? 'rgba(255,255,255,0.06)'
+                        : 'rgba(0,0,0,0.05)',
+                    borderColor: active
+                      ? colors.vjAccent
+                      : isDark
+                        ? 'rgba(255,255,255,0.12)'
+                        : 'rgba(0,0,0,0.10)',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    s.metalChipText,
+                    { color: active ? colors.vjBg : colors.vjText },
+                  ]}
+                >
+                  {metal === 'GOLD' ? 'Gold (Fine)' : 'Silver (Fine)'}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
         {/* 1. MASTER METAL BALANCE BANNER */}
         <GlassCard
           style={{
@@ -151,27 +194,52 @@ export default function VaultRefineryHubScreen() {
                 <Landmark size={24} color={colors.vjAccent} />
               </View>
               <View>
-                <Text style={[s.bannerSubtitle, { color: colors.vjText }]}>Firm Fine Gold Balance</Text>
+                <Text style={[s.bannerSubtitle, { color: colors.vjText }]}>
+                  Firm Fine {metalLabel} Balance
+                </Text>
                 <Text style={[s.bannerValue, { color: colors.vjAccent }]}>
                   {formatWeightMg(fineBalanceMg)}
                 </Text>
               </View>
             </View>
-            <View style={[s.badgeActive, { backgroundColor: 'rgba(16, 185, 129, 0.12)', borderColor: 'rgba(16, 185, 129, 0.28)' }]}>
+            <View
+              style={[
+                s.badgeActive,
+                {
+                  backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                  borderColor: 'rgba(16, 185, 129, 0.28)',
+                },
+              ]}
+            >
               <View style={s.dotActive} />
               <Text style={s.badgeActiveText}>FY ACTIVE</Text>
             </View>
           </View>
 
-          {/* Location breakdown mini-strip */}
-          <View style={[s.stripContainer, { borderTopColor: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.08)' }]}>
+          {/* Location breakdown mini-strip (includes Fine Stock — D23) */}
+          <View
+            style={[
+              s.stripContainer,
+              { borderTopColor: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.08)' },
+            ]}
+          >
             <View style={s.stripCol}>
-              <Text style={[s.stripLabel, { color: colors.vjText }]}>Vault In-Hand</Text>
+              <Text style={[s.stripLabel, { color: colors.vjText }]}>Fine Stock</Text>
+              <Text style={[s.stripVal, { color: '#10B981' }]}>
+                {formatWeightMg(selectedFineStockMg)}
+              </Text>
+              <Text style={[s.stripSub, { color: colors.vjText }]}>{metalLabel} Free</Text>
+            </View>
+
+            <View style={s.stripDivider} />
+
+            <View style={s.stripCol}>
+              <Text style={[s.stripLabel, { color: colors.vjText }]}>In-Hand Lots</Text>
               <Text style={[s.stripVal, { color: colors.vjText }]}>
-                {formatWeightMg(locationSummary?.inHand.fineWeightMg || 0)}
+                {formatWeightMg(locationSummary?.inHand.fineWeightMg ?? 0)}
               </Text>
               <Text style={[s.stripSub, { color: colors.vjText }]}>
-                {locationSummary?.inHand.lotCount || 0} Lots
+                {locationSummary?.inHand.lotCount ?? 0} Lots
               </Text>
             </View>
 
@@ -180,10 +248,10 @@ export default function VaultRefineryHubScreen() {
             <View style={s.stripCol}>
               <Text style={[s.stripLabel, { color: colors.vjText }]}>With Karigars</Text>
               <Text style={[s.stripVal, { color: '#0284C7' }]}>
-                {formatWeightMg(locationSummary?.withKarigar.fineWeightMg || 0)}
+                {formatWeightMg(locationSummary?.withKarigar.fineWeightMg ?? 0)}
               </Text>
               <Text style={[s.stripSub, { color: colors.vjText }]}>
-                {locationSummary?.withKarigar.karigarCount || 0} Artisans
+                {locationSummary?.withKarigar.karigarCount ?? 0} Artisans
               </Text>
             </View>
 
@@ -192,10 +260,10 @@ export default function VaultRefineryHubScreen() {
             <View style={s.stripCol}>
               <Text style={[s.stripLabel, { color: colors.vjText }]}>At Refinery</Text>
               <Text style={[s.stripVal, { color: '#D97706' }]}>
-                {formatWeightMg(locationSummary?.atRefinery.fineWeightMg || 0)}
+                {formatWeightMg(locationSummary?.atRefinery.fineWeightMg ?? 0)}
               </Text>
               <Text style={[s.stripSub, { color: colors.vjText }]}>
-                {locationSummary?.atRefinery.lotCount || 0} Lots
+                {locationSummary?.atRefinery.lotCount ?? 0} Lots
               </Text>
             </View>
           </View>
@@ -209,7 +277,15 @@ export default function VaultRefineryHubScreen() {
               Metal Conversion Operations
             </Text>
           </View>
-          <View style={[s.sectionBadge, { backgroundColor: 'rgba(217, 119, 6, 0.12)', borderColor: 'rgba(217, 119, 6, 0.30)' }]}>
+          <View
+            style={[
+              s.sectionBadge,
+              {
+                backgroundColor: 'rgba(217, 119, 6, 0.12)',
+                borderColor: 'rgba(217, 119, 6, 0.30)',
+              },
+            ]}
+          >
             <Flame size={11} color="#D97706" />
             <Text style={s.sectionBadgeText}>WORKFLOW</Text>
           </View>
@@ -219,11 +295,11 @@ export default function VaultRefineryHubScreen() {
           <MenuTile
             containerStyle={tileContainerStyle}
             title="Melt Batches"
-            subtitle="Produce Assayed Bars"
+            subtitle="Unassayed Melt Consolidation"
             icon={<Flame size={22} color="#EA580C" />}
             iconBg="rgba(234, 88, 12, 0.12)"
             borderColor="rgba(234, 88, 12, 0.3)"
-            badgeText="ASSAY BAR"
+            badgeText="MELT RUN"
             badgeVariant="active"
             onPress={() => router.push('/vault/melt')}
           />
@@ -231,7 +307,7 @@ export default function VaultRefineryHubScreen() {
           <MenuTile
             containerStyle={tileContainerStyle}
             title="Refinery Batches"
-            subtitle="Scrap Dispatch & Settlement"
+            subtitle="Assay, Cash & Fine Stock"
             icon={<Factory size={22} color="#D97706" />}
             iconBg="rgba(217, 119, 6, 0.12)"
             borderColor="rgba(217, 119, 6, 0.3)"
@@ -241,15 +317,23 @@ export default function VaultRefineryHubScreen() {
           />
         </View>
 
-        {/* SECTION 2: SCRAP & ARTISAN TRACKING */}
+        {/* SECTION 2: METAL VAULT & STOCK REGISTERS */}
         <View style={[s.sectionHeaderRow, { marginTop: 24 }]}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
             <View style={[s.sectionHeaderDiamond, { backgroundColor: '#2563EB' }]} />
             <Text style={[s.sectionHeaderTitle, { color: colors.vjText }]}>
-              Gold Lot Registers
+              Metal Vault & Stock Registers
             </Text>
           </View>
-          <View style={[s.sectionBadge, { backgroundColor: 'rgba(37, 99, 235, 0.12)', borderColor: 'rgba(37, 99, 235, 0.30)' }]}>
+          <View
+            style={[
+              s.sectionBadge,
+              {
+                backgroundColor: 'rgba(37, 99, 235, 0.12)',
+                borderColor: 'rgba(37, 99, 235, 0.30)',
+              },
+            ]}
+          >
             <Layers size={11} color="#2563EB" />
             <Text style={[s.sectionBadgeText, { color: '#2563EB' }]}>REGISTERS</Text>
           </View>
@@ -258,23 +342,35 @@ export default function VaultRefineryHubScreen() {
         <View style={s.menuGrid}>
           <MenuTile
             containerStyle={tileContainerStyle}
+            title="Fine Metal Stock"
+            subtitle="Refined Free Stock Ledger"
+            icon={<Sparkles size={22} color="#10B981" />}
+            iconBg="rgba(16, 185, 129, 0.12)"
+            borderColor="rgba(16, 185, 129, 0.3)"
+            badgeText={formatWeightMg(selectedFineStockMg)}
+            badgeVariant="active"
+            onPress={() => router.push('/inventory/fine-stock')}
+          />
+
+          <MenuTile
+            containerStyle={tileContainerStyle}
             title="Old Metal Vault"
-            subtitle="Customer Scrap Lots"
+            subtitle="Raw & Melted Lots"
             icon={<Coins size={22} color="#D97706" />}
             iconBg="rgba(217, 119, 6, 0.12)"
             borderColor="rgba(217, 119, 6, 0.3)"
-            badgeText={`${locationSummary?.inHand.lotCount || 0} IN-HAND`}
+            badgeText={`${locationSummary?.inHand.lotCount ?? 0} IN-HAND`}
             onPress={() => router.push('/inventory/old-metal-lots')}
           />
 
           <MenuTile
             containerStyle={tileContainerStyle}
             title="Karigar Artisans"
-            subtitle="Dual Ledger & Issues"
+            subtitle="Fine Issues & Returns"
             icon={<Hammer size={22} color="#0284C7" />}
             iconBg="rgba(2, 132, 199, 0.12)"
             borderColor="rgba(2, 132, 199, 0.3)"
-            badgeText={`${locationSummary?.withKarigar.karigarCount || 0} ACTIVE`}
+            badgeText={`${locationSummary?.withKarigar.karigarCount ?? 0} ACTIVE`}
             onPress={() => router.push('/billing/karigars')}
           />
         </View>
@@ -284,10 +380,18 @@ export default function VaultRefineryHubScreen() {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
             <View style={[s.sectionHeaderDiamond, { backgroundColor: '#10B981' }]} />
             <Text style={[s.sectionHeaderTitle, { color: colors.vjText }]}>
-              Refinery Yield & Gain/Loss Report
+              {metalLabel} Refinery Yield & Gain/Loss
             </Text>
           </View>
-          <View style={[s.sectionBadge, { backgroundColor: 'rgba(16, 185, 129, 0.12)', borderColor: 'rgba(16, 185, 129, 0.30)' }]}>
+          <View
+            style={[
+              s.sectionBadge,
+              {
+                backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                borderColor: 'rgba(16, 185, 129, 0.30)',
+              },
+            ]}
+          >
             <TrendingUp size={11} color="#10B981" />
             <Text style={[s.sectionBadgeText, { color: '#10B981' }]}>ANALYTICS</Text>
           </View>
@@ -302,9 +406,11 @@ export default function VaultRefineryHubScreen() {
         >
           <View style={s.analyticsTopRow}>
             <View>
-              <Text style={[s.analyticsLabel, { color: colors.vjText }]}>Total Refinery Batches</Text>
+              <Text style={[s.analyticsLabel, { color: colors.vjText }]}>
+                Total {metalLabel} Batches
+              </Text>
               <Text style={[s.analyticsValue, { color: colors.vjText }]}>
-                {yieldReport?.totalBatches || 0} Batches
+                {yieldReport?.totalBatches ?? 0} Batches
               </Text>
             </View>
 
@@ -318,25 +424,30 @@ export default function VaultRefineryHubScreen() {
             </View>
           </View>
 
-          <View style={[s.analyticsGrid, { borderTopColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)' }]}>
+          <View
+            style={[
+              s.analyticsGrid,
+              { borderTopColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)' },
+            ]}
+          >
             <View style={s.analyticsCol}>
               <Text style={[s.analyticsSubLabel, { color: colors.vjText }]}>Total Input Fine</Text>
               <Text style={[s.analyticsSubVal, { color: colors.vjText }]}>
-                {formatWeightMg(yieldReport?.totalInputFineMg || 0)}
+                {formatWeightMg(yieldReport?.totalInputFineMg ?? 0)}
               </Text>
             </View>
 
             <View style={s.analyticsCol}>
               <Text style={[s.analyticsSubLabel, { color: colors.vjText }]}>Total Output Fine</Text>
               <Text style={[s.analyticsSubVal, { color: colors.vjText }]}>
-                {formatWeightMg(yieldReport?.totalOutputFineMg || 0)}
+                {formatWeightMg(yieldReport?.totalOutputFineMg ?? 0)}
               </Text>
             </View>
 
             <View style={s.analyticsCol}>
               <Text style={[s.analyticsSubLabel, { color: colors.vjText }]}>Net Gain / Loss</Text>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                {(yieldReport?.netGainLossMg || 0) >= 0 ? (
+                {(yieldReport?.netGainLossMg ?? 0) >= 0 ? (
                   <TrendingUp size={13} color="#10B981" />
                 ) : (
                   <TrendingDown size={13} color="#EF4444" />
@@ -345,14 +456,12 @@ export default function VaultRefineryHubScreen() {
                   style={[
                     s.analyticsSubVal,
                     {
-                      color:
-                        (yieldReport?.netGainLossMg || 0) >= 0
-                          ? '#10B981'
-                          : '#EF4444',
+                      color: (yieldReport?.netGainLossMg ?? 0) >= 0 ? '#10B981' : '#EF4444',
                     },
                   ]}
                 >
-                  {formatWeightMg(Math.abs(yieldReport?.netGainLossMg || 0))}
+                  {(yieldReport?.netGainLossMg ?? 0) > 0 ? '+' : ''}
+                  {formatWeightMg(yieldReport?.netGainLossMg ?? 0)}
                 </Text>
               </View>
             </View>
@@ -364,6 +473,22 @@ export default function VaultRefineryHubScreen() {
 }
 
 const s = StyleSheet.create({
+  metalToggleRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 14,
+  },
+  metalChip: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  metalChipText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
   bannerTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -429,17 +554,17 @@ const s = StyleSheet.create({
     backgroundColor: 'rgba(212, 175, 55, 0.2)',
   },
   stripLabel: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
     opacity: 0.6,
     marginBottom: 2,
   },
   stripVal: {
-    fontSize: 14,
+    fontSize: 12.5,
     fontWeight: '900',
   },
   stripSub: {
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '600',
     opacity: 0.5,
     marginTop: 1,
@@ -481,6 +606,7 @@ const s = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
+    rowGap: 12,
   },
   analyticsTopRow: {
     flexDirection: 'row',

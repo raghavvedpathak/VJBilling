@@ -124,3 +124,21 @@ export * from './phase4/bootstrapPhase4';
 export * from './phase4/goldIntelligenceVerifyService';
 export * from './phase4/goldIntelligenceBackupService';
 export * from './phase4/goldIntelligenceRestoreService';
+
+export {
+  centralVerifyService,
+} from './centralVerifyService';
+export {
+  centralBackupService,
+  assembleFullBackupPayload,
+  getRegisteredBackupExporterIds,
+  getAllBackupRecordCounts,
+} from './centralBackupService';
+export {
+  centralRestoreService,
+  validate8PointDryRunRestore,
+  getRegisteredRestoreHandlerIds,
+  getRegisteredWarningProviderIds,
+  type DryRunPointCheck,
+  type DryRunRestoreResult,
+} from './centralRestoreService';

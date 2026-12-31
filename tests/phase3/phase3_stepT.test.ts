@@ -133,8 +133,8 @@ import { purchaseInvoiceService } from '@/services/phase3/purchaseInvoiceService
 import { invoicePrintSettingsService } from '@/services/phase3/invoicePrintSettingsService';
 import { invoicePdfService } from '@/services/phase3/invoicePdfService';
 import { billingVerifyService } from '@/services/phase3/billingVerifyService';
-import { billingBackupService } from '@/services/phase3/billingBackupService';
-import { billingRestoreService } from '@/services/phase3/billingRestoreService';
+import { centralBackupService } from '@/services/centralBackupService';
+import { centralRestoreService } from '@/services/centralRestoreService';
 import { stepMMigrationService } from '@/services/phase3/stepMMigrationService';
 import { fineStockService } from '@/services/phase2/fineStockService';
 import {
@@ -383,11 +383,11 @@ describe('VJ BILLING — Phase 3 v5.80 Master Test Suite (T1–T113)', () => {
     expect(indexMatches?.length).toBe(40);
     expect(migrationSql).toContain('idx_suppliers_firm_name` ON `suppliers` (`firm_id`, `name`) WHERE `is_archived` = 0');
 
-    // T82: Three-part schemaVersion = 10 alignment
-    expect(SCHEMA_VERSION).toBe(10);
-    expect(BACKUP_SCHEMA_VERSION).toBe(10);
+    // T82: Three-part schemaVersion = 11 alignment (with Phase 4 v1.38 0006 applied)
+    expect(SCHEMA_VERSION).toBe(11);
+    expect(BACKUP_SCHEMA_VERSION).toBe(11);
     const svRow = sqlite.prepare('SELECT current_version FROM schema_version WHERE id = 1').get();
-    expect(svRow.current_version).toBe(10);
+    expect(svRow.current_version).toBe(11);
 
     // T83: safeTransaction rejects async callbacks
     expect(() => {
@@ -1819,16 +1819,16 @@ describe('VJ BILLING — Phase 3 v5.80 Master Test Suite (T1–T113)', () => {
     stepMMigrationService.runStep1eKarigarBackfill();
     expect(sqlite.prepare("SELECT karigar_id FROM item_events WHERE id = 'ie-bf-1'").get().karigar_id).toBe(kBack.id);
 
-    // T50: Backup export & 8-point dry-run validation includes metalBookings & metalBookingEvents
-    const backup = billingBackupService.assembleBackupPayload();
-    expect(backup.schemaVersion).toBe(10);
+    // T50: Central backup export & 8-point dry-run validation includes metalBookings & metalBookingEvents
+    const backup = centralBackupService.assembleFullBackupPayload();
+    expect(backup.schemaVersion).toBe(11);
     expect(Array.isArray(backup.metalBookings)).toBe(true);
     expect(Array.isArray(backup.metalBookingEvents)).toBe(true);
     expect(Array.isArray(backup.purchaseInvoiceItems)).toBe(true);
     expect(Array.isArray(backup.bisLogos)).toBe(true);
     expect(Array.isArray(backup.fineStockMovements)).toBe(true);
 
-    const dryRun = await billingRestoreService.validate8PointDryRunRestore(backup);
+    const dryRun = await centralRestoreService.validate8PointDryRunRestore(backup);
     expect(dryRun.passed).toBe(true);
 
     // Step 4 setDocPrefix lock check (SALE already used -> INVOICE_PREFIX_LOCKED)

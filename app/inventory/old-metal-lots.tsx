@@ -1,6 +1,6 @@
-// app/inventory/old-metal-lots.tsx — Phase 2 v2.59 & Phase 4 Canonical Screen (Screen F)
-// Aligned with STEP 12.6B (FIX-OLDMETAL-INVENTORY-1 v2.38), FIX-OLDMETAL-STAGES-1 (v2.55),
-// FIX-OLDMETAL-SUPPLIER-1 (v2.55), FIX-URD-CANCEL-1 (v2.57), and Phase 4 Metallurgy Linking.
+// app/inventory/old-metal-lots.tsx — Phase 2 v2.66 & Phase 4 v1.38 Canonical Screen (Screen F)
+// Preserves STEP 12.6B (FIX-OLDMETAL-INVENTORY-1), FIX-OLDMETAL-STAGES-1, FIX-OLDMETAL-SUPPLIER-1,
+// FIX-URD-CANCEL-1, and aligns Phase 4 melt/refinery dispatch with v1.38 (D20, FIX-P4-MELTREFINE-1).
 
 import React, { useState, useCallback, useMemo, memo } from 'react';
 import {
@@ -27,13 +27,14 @@ import {
   type OldMetalInventoryLot,
   type OldMetalInventoryView,
 } from '@/services/phase2/oldMetalLotService';
+import { supplierService } from '@/services/phase3/supplierService';
 import { meltBatchService } from '@/services/phase4/meltBatchService';
 import { refineryBatchService } from '@/services/phase4/refineryBatchService';
-import { supplierRepository } from '@/repositories/phase3/supplierRepository';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { formatWeightMg as formatWeight } from '@/utils/calculations';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 import { formatDate } from '@/utils/formatDate';
+import { now } from '@/utils/now';
 import {
   Coins,
   Scale,
@@ -154,7 +155,12 @@ const LotCard = memo(
     };
 
     const footerHint = {
-      RECEIVED: 'Tap to send to Melt Run or Refinery',
+      RECEIVED:
+        lot.metalSource === 'MELT_OUTPUT'
+          ? 'Melted lot · Tap to dispatch to Refinery'
+          : lot.metalSource === 'REFINERY_OUTPUT'
+            ? 'Legacy refined lot'
+            : 'Tap to send to Melt Run or Refinery',
       SENT_TO_MELT: batchId
         ? `In furnace Melt Run #${batchId.slice(0, 8).toUpperCase()} · Tap to view in Melt Batches`
         : 'In furnace melt run · Tap to view in Melt Batches',
@@ -164,7 +170,7 @@ const LotCard = memo(
       ISSUED_TO_KARIGAR: 'Issued to karigar · Tap to view in Karigar Register',
       SETTLED: 'Purified & settled · Tap to view in Refinery Batches',
       VOIDED: 'Voided transaction · Excluded from vault',
-      PENDING: 'Pending dispatch',
+      PENDING: 'Pending dispatch · Tap to send to Refinery',
       GIVEN_TO_SUPPLIER: 'Given to supplier · Excluded from on-hand vault',
     }[lot.status as OldMetalLotStatus] || 'Tap to manage lifecycle';
 
@@ -243,7 +249,7 @@ const LotCard = memo(
 
           <View style={[s.cardMiddle, { backgroundColor: `${colors.vjAccent}08` }]}>
             <View style={s.detailCol}>
-              <Text style={[s.detailLabel, { color: colors.vjText }]}>Gross Wt</Text>
+              <Text style={[s.detailLabel, { color: colors.vjText }]}>Net Wt</Text>
               <Text style={[s.detailValue, { color: colors.vjText }, strikeStyle]}>
                 {formatWeight(lot.grossWeightMg)}
               </Text>
@@ -284,7 +290,7 @@ export default function OldMetalLotsScreen() {
   const isTablet = width >= 768;
   const { activeFirmId } = useFirmStore();
   const [lots, setLots] = useState<OldMetalInventoryLot[]>([]);
-  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [refinerySuppliers, setRefinerySuppliers] = useState<Supplier[]>([]);
   const [loading, setLoading] = useState(true);
 
   // STEP 12.6B (v2.38) + FIX-OLDMETAL-STAGES-1 (v2.55): View, Metal, and Stage chip rows
@@ -309,12 +315,15 @@ export default function OldMetalLotsScreen() {
     try {
       const [results, suppList] = await Promise.all([
         oldMetalLotService.getOldMetalLotsForInventory(activeFirmId, 'ALL'),
-        Promise.resolve(supplierRepository.listByFirm(activeFirmId) || []),
+        supplierService.listSuppliers(activeFirmId).catch(() => [] as Supplier[]),
       ]);
       setLots(results || []);
-      setSuppliers(suppList || []);
-      if (suppList && suppList.length > 0) {
-        setSelectedSupplierId((prev) => prev || suppList[0].id);
+      const onlyRefineries = (suppList || []).filter((s) => s.type === 'REFINERY');
+      setRefinerySuppliers(onlyRefineries);
+      if (onlyRefineries.length > 0) {
+        setSelectedSupplierId((prev) => prev || onlyRefineries[0].id);
+      } else {
+        setSelectedSupplierId('');
       }
 
       const bMap: Record<string, string> = {};
@@ -392,12 +401,16 @@ export default function OldMetalLotsScreen() {
     } catch {}
     setUpdating(true);
     try {
-      const batch = await meltBatchService.createMeltBatch({ lotIds: [lot.id] }, activeFirmId);
+      const meltDate = now().slice(0, 10);
+      const batch = await meltBatchService.createMeltBatch(
+        { lotIds: [lot.id], meltDate },
+        activeFirmId
+      );
       setSelectedLot(null);
       await loadData();
       Alert.alert(
         'Melt Run Initiated',
-        `Lot from "${lot.receivedFrom}" has been sent to the furnace in Melt Batch #${batch.id
+        `Lot from "${lot.receivedFrom}" has been sent to Melt Batch #${batch.id
           .slice(0, 8)
           .toUpperCase()}.`,
         [
@@ -415,7 +428,7 @@ export default function OldMetalLotsScreen() {
   const handleSendToRefinery = async (lot: OldMetalInventoryLot, supplierId: string) => {
     if (!activeFirmId) return;
     if (!supplierId) {
-      Alert.alert('Supplier Required', 'Please select a refinery house vendor.');
+      Alert.alert('Supplier Required', 'Please select a REFINERY vendor.');
       return;
     }
     try {
@@ -423,10 +436,11 @@ export default function OldMetalLotsScreen() {
     } catch {}
     setUpdating(true);
     try {
-      const chosenSupplier = suppliers.find((supp) => supp.id === supplierId);
+      const chosenSupplier = refinerySuppliers.find((supp) => supp.id === supplierId);
       const batch = await refineryBatchService.createRefineryBatch(
         {
           supplierId,
+          metal: lot.metal,
           lotIds: [lot.id],
           notes: `Dispatched from Old Metal Vault: ${lot.receivedFrom}`,
         },
@@ -437,7 +451,7 @@ export default function OldMetalLotsScreen() {
       await loadData();
       Alert.alert(
         'Refinery Batch Created',
-        `Lot from "${lot.receivedFrom}" has been dispatched to ${
+        `Lot from "${lot.receivedFrom}" has been assigned to ${
           chosenSupplier?.name || 'Refinery'
         } in Batch #${batch.id.slice(0, 8).toUpperCase()}.`,
         [
@@ -499,6 +513,15 @@ export default function OldMetalLotsScreen() {
       />
     </View>
   );
+
+  const canMeltSelectedLot =
+    selectedLot?.status === 'RECEIVED' &&
+    selectedLot?.metalSource !== 'MELT_OUTPUT' &&
+    selectedLot?.metalSource !== 'REFINERY_OUTPUT';
+
+  const canRefineSelectedLot =
+    (selectedLot?.status === 'RECEIVED' || selectedLot?.status === 'PENDING') &&
+    selectedLot?.metalSource !== 'REFINERY_OUTPUT';
 
   return (
     <TwoToneWrapper title="Old Metal" showBack headerContent={headerPills}>
@@ -709,12 +732,14 @@ export default function OldMetalLotsScreen() {
         )}
       </View>
 
-      {/* Lot Management Modal (Phase 4 Metallurgy Workflows Preserved) */}
+      {/* Lot Management Modal (Phase 4 v1.38 Metallurgy Workflows) */}
       <Modal
         visible={!!selectedLot}
         transparent
         animationType="fade"
-        onRequestClose={() => { if (!updating) setSelectedLot(null); }}
+        onRequestClose={() => {
+          if (!updating) setSelectedLot(null);
+        }}
       >
         <TouchableOpacity
           style={s.modalOverlay}
@@ -771,7 +796,7 @@ export default function OldMetalLotsScreen() {
               ]}
             >
               <View style={s.detailCol}>
-                <Text style={[s.detailLabel, { color: colors.vjText }]}>Gross</Text>
+                <Text style={[s.detailLabel, { color: colors.vjText }]}>Net Wt</Text>
                 <Text style={[s.detailValue, { color: colors.vjText }]}>
                   {formatWeight(selectedLot?.grossWeightMg || 0)}
                 </Text>
@@ -790,7 +815,7 @@ export default function OldMetalLotsScreen() {
               </View>
             </View>
 
-            {selectedLot?.status === 'RECEIVED' ? (
+            {selectedLot?.status === 'RECEIVED' || selectedLot?.status === 'PENDING' ? (
               <View style={{ width: '100%', gap: 10, marginTop: 14 }}>
                 <Text
                   style={{
@@ -804,163 +829,167 @@ export default function OldMetalLotsScreen() {
                   Choose Metallurgy Workflow:
                 </Text>
 
-                <TouchableOpacity
-                  style={[
-                    s.workflowBtn,
-                    {
-                      borderColor: 'rgba(234, 88, 12, 0.4)',
-                      backgroundColor: 'rgba(234, 88, 12, 0.08)',
-                    },
-                  ]}
-                  onPress={() => selectedLot && handleSendToMelt(selectedLot)}
-                  disabled={updating}
-                  activeOpacity={0.8}
-                >
-                  <View style={[s.workflowIconBox, { backgroundColor: 'rgba(234, 88, 12, 0.15)' }]}>
-                    <Flame size={18} color="#EA580C" />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[s.workflowBtnTitle, { color: colors.vjText }]}>
-                      Send to Furnace (Melt Run)
-                    </Text>
-                    <Text style={[s.workflowBtnSub, { color: colors.vjText, opacity: 0.65 }]}>
-                      Groups this lot into an active Melt Batch to produce assayed pure bullion
-                    </Text>
-                  </View>
-                </TouchableOpacity>
-
-                {showRefineryPicker ? (
-                  <View
-                    style={[
-                      s.refineryPickerBox,
-                      {
-                        borderColor: `${colors.vjAccent}35`,
-                        backgroundColor: `${colors.vjAccent}06`,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        fontWeight: '800',
-                        color: colors.vjText,
-                        marginBottom: 8,
-                      }}
-                    >
-                      Select Refinery House Vendor:
-                    </Text>
-                    {suppliers.length === 0 ? (
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: colors.vjText,
-                          opacity: 0.6,
-                          marginBottom: 8,
-                        }}
-                      >
-                        No refinery suppliers registered. Add a refinery supplier in Settings first.
-                      </Text>
-                    ) : (
-                      <ScrollView
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        style={{ marginBottom: 10 }}
-                      >
-                        {suppliers.map((supp) => {
-                          const isSel = selectedSupplierId === supp.id;
-                          return (
-                            <TouchableOpacity
-                              key={supp.id}
-                              onPress={() => setSelectedSupplierId(supp.id)}
-                              style={[
-                                s.suppChip,
-                                {
-                                  backgroundColor: isSel
-                                    ? colors.vjAccent
-                                    : isDark
-                                      ? 'rgba(255,255,255,0.06)'
-                                      : 'rgba(0,0,0,0.05)',
-                                  borderColor: isSel
-                                    ? colors.vjAccent
-                                    : isDark
-                                      ? 'rgba(255,255,255,0.1)'
-                                      : 'rgba(0,0,0,0.1)',
-                                },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  s.suppChipText,
-                                  { color: isSel ? colors.vjBg : colors.vjText },
-                                ]}
-                              >
-                                {supp.name}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </ScrollView>
-                    )}
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
-                      <TouchableOpacity
-                        style={[s.cancelMiniBtn, { borderColor: colors.border }]}
-                        onPress={() => setShowRefineryPicker(false)}
-                      >
-                        <Text style={{ fontSize: 12, fontWeight: '700', color: colors.vjText }}>
-                          Cancel
-                        </Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[
-                          s.confirmMiniBtn,
-                          {
-                            backgroundColor: colors.vjAccent,
-                            opacity: !selectedSupplierId ? 0.5 : 1,
-                          },
-                        ]}
-                        onPress={() =>
-                          selectedLot &&
-                          selectedSupplierId &&
-                          handleSendToRefinery(selectedLot, selectedSupplierId)
-                        }
-                        disabled={!selectedSupplierId || updating}
-                      >
-                        <Send size={12} color={colors.vjBg} style={{ marginRight: 4 }} />
-                        <Text style={{ fontSize: 12, fontWeight: '800', color: colors.vjBg }}>
-                          Confirm Dispatch
-                        </Text>
-                      </TouchableOpacity>
-                    </View>
-                  </View>
-                ) : (
+                {canMeltSelectedLot && (
                   <TouchableOpacity
                     style={[
                       s.workflowBtn,
                       {
-                        borderColor: 'rgba(217, 119, 6, 0.4)',
-                        backgroundColor: 'rgba(217, 119, 6, 0.08)',
+                        borderColor: 'rgba(234, 88, 12, 0.4)',
+                        backgroundColor: 'rgba(234, 88, 12, 0.08)',
                       },
                     ]}
-                    onPress={() => setShowRefineryPicker(true)}
+                    onPress={() => selectedLot && handleSendToMelt(selectedLot)}
                     disabled={updating}
                     activeOpacity={0.8}
                   >
                     <View
-                      style={[s.workflowIconBox, { backgroundColor: 'rgba(217, 119, 6, 0.15)' }]}
+                      style={[s.workflowIconBox, { backgroundColor: 'rgba(234, 88, 12, 0.15)' }]}
                     >
-                      <Factory size={18} color="#D97706" />
+                      <Flame size={18} color="#EA580C" />
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={[s.workflowBtnTitle, { color: colors.vjText }]}>
-                        Dispatch to Refinery
+                        Send to Furnace (Melt Run)
                       </Text>
                       <Text style={[s.workflowBtnSub, { color: colors.vjText, opacity: 0.65 }]}>
-                        Creates a tracked Refinery Batch with vendor dispatch &amp; pro-rata
-                        settlement
+                        Consolidates raw scrap into an unassayed MELT_OUTPUT lot with pooled cost for refining
                       </Text>
                     </View>
                   </TouchableOpacity>
                 )}
+
+                {canRefineSelectedLot &&
+                  (showRefineryPicker ? (
+                    <View
+                      style={[
+                        s.refineryPickerBox,
+                        {
+                          borderColor: `${colors.vjAccent}35`,
+                          backgroundColor: `${colors.vjAccent}06`,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: '800',
+                          color: colors.vjText,
+                          marginBottom: 8,
+                        }}
+                      >
+                        Select Refinery House Vendor:
+                      </Text>
+                      {refinerySuppliers.length === 0 ? (
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: colors.vjText,
+                            opacity: 0.6,
+                            marginBottom: 8,
+                          }}
+                        >
+                          No REFINERY suppliers registered. Add a REFINERY supplier in Suppliers first.
+                        </Text>
+                      ) : (
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          style={{ marginBottom: 10 }}
+                        >
+                          {refinerySuppliers.map((supp) => {
+                            const isSel = selectedSupplierId === supp.id;
+                            return (
+                              <TouchableOpacity
+                                key={supp.id}
+                                onPress={() => setSelectedSupplierId(supp.id)}
+                                style={[
+                                  s.suppChip,
+                                  {
+                                    backgroundColor: isSel
+                                      ? colors.vjAccent
+                                      : isDark
+                                        ? 'rgba(255,255,255,0.06)'
+                                        : 'rgba(0,0,0,0.05)',
+                                    borderColor: isSel
+                                      ? colors.vjAccent
+                                      : isDark
+                                        ? 'rgba(255,255,255,0.1)'
+                                        : 'rgba(0,0,0,0.1)',
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    s.suppChipText,
+                                    { color: isSel ? colors.vjBg : colors.vjText },
+                                  ]}
+                                >
+                                  {supp.name}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </ScrollView>
+                      )}
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <TouchableOpacity
+                          style={[s.cancelMiniBtn, { borderColor: colors.border }]}
+                          onPress={() => setShowRefineryPicker(false)}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '700', color: colors.vjText }}>
+                            Cancel
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[
+                            s.confirmMiniBtn,
+                            {
+                              backgroundColor: colors.vjAccent,
+                              opacity: !selectedSupplierId ? 0.5 : 1,
+                            },
+                          ]}
+                          onPress={() =>
+                            selectedLot &&
+                            selectedSupplierId &&
+                            handleSendToRefinery(selectedLot, selectedSupplierId)
+                          }
+                          disabled={!selectedSupplierId || updating}
+                        >
+                          <Send size={12} color={colors.vjBg} style={{ marginRight: 4 }} />
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: colors.vjBg }}>
+                            Confirm Dispatch
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  ) : (
+                    <TouchableOpacity
+                      style={[
+                        s.workflowBtn,
+                        {
+                          borderColor: 'rgba(217, 119, 6, 0.4)',
+                          backgroundColor: 'rgba(217, 119, 6, 0.08)',
+                        },
+                      ]}
+                      onPress={() => setShowRefineryPicker(true)}
+                      disabled={updating}
+                      activeOpacity={0.8}
+                    >
+                      <View
+                        style={[s.workflowIconBox, { backgroundColor: 'rgba(217, 119, 6, 0.15)' }]}
+                      >
+                        <Factory size={18} color="#D97706" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[s.workflowBtnTitle, { color: colors.vjText }]}>
+                          Dispatch to Refinery
+                        </Text>
+                        <Text style={[s.workflowBtnSub, { color: colors.vjText, opacity: 0.65 }]}>
+                          Creates a tracked Refinery Batch for assay &amp; CASH / METAL / BOTH settlement
+                        </Text>
+                      </View>
+                    </TouchableOpacity>
+                  ))}
 
                 <TouchableOpacity
                   style={[

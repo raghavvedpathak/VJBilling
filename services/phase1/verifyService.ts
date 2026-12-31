@@ -18,10 +18,6 @@ import { verifyStore } from '@/store/phase1/verifyStore';
 import { clearVerifyCache, writeVerifyCache } from '@/utils/verifyCache';
 import { now } from '@/utils/now';
 import { SCHEMA_VERSION } from '@/constants';
-import { inventoryVerifyService } from '@/services/phase2/inventoryVerifyService';
-import { inventoryVerifyRepository } from '@/repositories/phase2/inventoryVerifyRepository';
-import { billingVerifyService } from '@/services/phase3/billingVerifyService';
-import { goldIntelligenceVerifyService } from '@/services/phase4/goldIntelligenceVerifyService';
 
 export type VerifyStatus = 'HEALTHY' | 'WARNING' | 'CRITICAL';
 export type VerifySeverity = 'INFO' | VerifyStatus;
@@ -36,6 +32,27 @@ export interface VerifyFinding {
 export interface VerifyResult {
   status: VerifyStatus;
   findings: VerifyFinding[];
+}
+
+export type VerifyGlobalCheckHook = () => Promise<VerifyFinding[]>;
+export type VerifyFirmCheckHook = (firmId: string) => Promise<VerifyFinding[]>;
+
+const verifyGlobalChecks = new Map<string, VerifyGlobalCheckHook>();
+const verifyFirmChecks = new Map<string, VerifyFirmCheckHook>();
+
+export function registerVerifyGlobalCheck(id: string, hook: VerifyGlobalCheckHook): void {
+  verifyGlobalChecks.set(id, hook);
+}
+
+export function registerVerifyFirmCheck(id: string, hook: VerifyFirmCheckHook): void {
+  verifyFirmChecks.set(id, hook);
+}
+
+export function getRegisteredVerifyCheckIds(): { global: string[]; firm: string[] } {
+  return {
+    global: Array.from(verifyGlobalChecks.keys()),
+    firm: Array.from(verifyFirmChecks.keys()),
+  };
 }
 
 export const verifyService = {
@@ -198,18 +215,14 @@ export const verifyService = {
       }
     } catch {}
 
-    // Phase 2 Global: Duplicate HUID
+    // Registered Phase 2+ global checks
     if (!firmId && allFirmIds.length > 0) {
-      try {
-        const dupHuids = await inventoryVerifyRepository.findGlobalDuplicateHuids();
-        for (const dup of dupHuids) {
-          findings.push({
-            severity: 'CRITICAL',
-            check: 'DUPLICATE_HUID',
-            detail: `Duplicate HUID detected: '${dup.huid}' appears on ${dup.count} items across the database.`,
-          });
-        }
-      } catch {}
+      for (const hook of verifyGlobalChecks.values()) {
+        try {
+          const extGlobal = await hook();
+          findings.push(...extGlobal);
+        } catch {}
+      }
     }
 
     // =========================================================================
@@ -245,38 +258,16 @@ export const verifyService = {
         }
       } catch {}
 
-      // If firmId was passed, only run heavy Phase 2–4 checks for the requested firm
+      // If firmId was passed, only run heavy Phase 2+ checks for the requested firm
       if (firmId && fid !== firmId) continue;
 
-      // Phase 2: Inventory Ledger & Stock Truth Checks
-      try {
-        const p2Issues = await inventoryVerifyService.runInventoryChecks(fid);
-        for (const issue of p2Issues) {
-          findings.push({
-            severity:
-              issue.severity === 'CRITICAL'
-                ? 'CRITICAL'
-                : issue.severity === 'WARNING'
-                  ? 'WARNING'
-                  : 'INFO',
-            check: issue.code,
-            detail: issue.message,
-            firmId: fid,
-          });
-        }
-      } catch {}
-
-      // Phase 3: Billing, Money Truth & Karigar Integrity Checks
-      try {
-        const p3Findings = await billingVerifyService.runBillingChecks(fid);
-        findings.push(...p3Findings);
-      } catch {}
-
-      // Phase 4: Gold Intelligence & Metal Integrity Checks
-      try {
-        const p4Findings = await goldIntelligenceVerifyService.runGoldIntelligenceChecks(fid);
-        findings.push(...p4Findings);
-      } catch {}
+      // Registered Phase 2–4 firm-scoped integrity checks
+      for (const hook of verifyFirmChecks.values()) {
+        try {
+          const extFindings = await hook(fid);
+          findings.push(...extFindings);
+        } catch {}
+      }
     }
 
     // =========================================================================

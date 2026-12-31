@@ -1,34 +1,52 @@
 // services/phase4/metalFlowService.ts
-// Phase 4: Gold Intelligence — Metal Balance Engine
-// Complies with:
-// - Fine Balance Formula (firm-level, FY-scoped)
-// - P3-FIX-5: LABOUR_IN_GOLD no-multiply rule (weightMg is already fine mg, purityPct = 0)
-// - FIX-METALOUT-REVERSAL v1.8: + Karigar Issue Reversal Fine
-// - REVIEW-3: Metal Location Summary (do NOT sum ISSUED_TO_KARIGAR lots from old_metal_lots)
+// Phase 4: Metal Intelligence Layer v1.38 — Metal Balance Engine & Analytics (Steps 8, 10, 11)
+// Enforces: D7 (derived balance), D23 (fine stock), D24 (in-hand opening), FIX-P4-METALSPLIT-1,
+//           FIX-P4-FINEBAL-1 (no LABOUR_IN_METAL firm term), FIX-P4-FINEBAL-2 (event-based),
+//           FIX-P4-OPENBAL-2, FIX-P4-OPENSTOCK-1, FIX-P4-ITEMCARRY-1, FIX-P4-PURCHFINE-1,
+//           FIX-P4-KPAY-1, FIX-P4-KPAYREV-1, FIX-P4-KARIGAR100-1, FIX-P4-PROFIT-1,
+//           FIX-P4-INHAND-1, REVIEW-3
 
 import Decimal from 'decimal.js';
-import { eq, and, inArray, desc } from 'drizzle-orm';
+import { eq, and, ne } from 'drizzle-orm';
 import db, { db as dbNamed } from '@/db/client';
 import { ERR } from '@/constants/errorCodes';
+import { financialYears } from '@/db/schema/phase1_core';
+import { items, fineStockMovements } from '@/db/schema/phase2_inventory';
 import {
-  oldMetalLots,
-  items,
-  karigarLedger,
   karigar,
-  auditLogs,
-} from '@/db/schema';
-import { auditRepository } from '@/repositories/phase1/auditRepository';
+  karigarLedger,
+  saleInvoices,
+  saleInvoiceItems,
+} from '@/db/schema/phase3_money_truth';
+import {
+  meltBatches,
+  meltBatchInputs,
+  refineryBatches,
+  refineryBatchLots,
+} from '@/db/schema/phase4_gold_intelligence';
+import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
+import { itemRepository } from '@/repositories/phase2/itemRepository';
+import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepository';
+import { refineryBatchRepository } from '@/repositories/phase4/refineryBatchRepository';
+import { meltBatchRepository } from '@/repositories/phase4/meltBatchRepository';
+import { metalFyBalanceRepository } from '@/repositories/phase4/metalFyBalanceRepository';
+import { fineStockService } from '@/services/phase2/fineStockService';
+import { karigarFlowService } from '@/services/phase4/karigarFlowService';
+import { resolveFineWeightMg } from '@/utils/purity.constants';
+import type { DrizzleTransaction, OldMetalLot } from '@/types/phase2/phase2.types';
 import type {
+  Phase4Metal,
   FineBalanceBreakdown,
   MetalLocationSummary,
   MetalLocationBucket,
+  FineStockLocationBucket,
   KarigarMetalLocationBucket,
-  KarigarBalance,
+  KarigarMetalBalance,
+  RefineryBatchResult,
+  UrdToFineChain,
 } from '@/types/phase4/phase4.types';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
@@ -36,239 +54,619 @@ function getDb(customTx?: any): DbOrTx {
   return (fallback as any)?.db ? (fallback as any).db : fallback;
 }
 
+function isoDateOnly(value: string | null | undefined): string {
+  return value ? String(value).slice(0, 10) : '';
+}
+
+function isDateInRange(
+  value: string | null | undefined,
+  startDate: string,
+  endDate: string
+): boolean {
+  const day = isoDateOnly(value);
+  if (!day) return false;
+  return day >= startDate && day <= endDate;
+}
+
 export const metalFlowService = {
   /**
-   * FINE BALANCE FORMULA (firm-level, FY-scoped)
-   *
-   * Fine Balance (firm-level, FY-scoped) =
-   *   Opening Fine Balance (from FY close carry-forward — FY_CLOSE_FINE_BALANCE audit event)
-   * + Purchase Fine (Phase 2/3 — CUSTOMER_OLD_ORNAMENTS + SUPPLIER_PURCHASE lots)
-   * + Refinery Output Fine (REFINERY_OUTPUT lots — fine metal settled)
-   * + Melt Output Fine (MELT_OUTPUT lots created after melting)
-   * + Karigar Return Fine (METAL_IN entries in karigar_ledger)
-   * − Sale Fine (Phase 3 — fine weight of sold items)
-   * − Karigar Issue Fine (METAL_OUT entries in karigar_ledger)
-   * + Karigar Issue Reversal Fine (METAL_OUT_REVERSAL entries in karigar_ledger) [FIX-METALOUT-REVERSAL v1.8]
-   * − Refinery Input Fine (fine weight of lots SENT_TO_REFINERY)
-   * − Melt Input Fine (fine weight of lots SENT_TO_MELT)
-   * − Karigar Labour Gold (LABOUR_IN_GOLD entries — agreed wastage)
-   * = Current Fine Balance in milligrams
-   *
-   * ⚠️ CRITICAL RULE — LABOUR_IN_GOLD no-multiply (P3-FIX-5)
-   * LABOUR_IN_GOLD.weightMg is already fine milligrams. Do NOT apply purityPct/100 multiplier
-   * to LABOUR_IN_GOLD rows. purityPct stored for LABOUR_IN_GOLD rows = 0.
+   * STEP 8 — EVENT-BASED PER-METAL FIRM FINE BALANCE BREAKDOWN (FY-SCOPED)
+   * Purely derived (D7). Every term counts events in the FY, never lot current status (FIX-P4-FINEBAL-2).
+   * NO LABOUR_IN_METAL term at firm level (FIX-P4-FINEBAL-1).
    */
-  async getFineBalance(
+  getFineBalanceBreakdownTx(
+    tx: DrizzleTransaction | null,
     firmId: string,
-    fyId?: string,
-    customTx?: any
-  ): Promise<FineBalanceBreakdown> {
+    fyId: string,
+    metal: Phase4Metal
+  ): FineBalanceBreakdown {
     if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (metal !== 'GOLD' && metal !== 'SILVER') {
+      throw new Error(ERR.OLD_METAL_TYPE_INVALID);
+    }
 
-    const conn = getDb(customTx);
+    const conn = getDb(tx);
 
-    // 1. Opening Fine Balance from FY_CLOSE_FINE_BALANCE audit event (Step 11 — MISALIGN-2 FIX v1.4)
-    let openingFineBalanceMg = 0;
-    try {
-      const priorFyCloseEvent = await auditRepository.findLatest(conn, {
-        eventType: 'FY_CLOSE_FINE_BALANCE',
+    // Resolve FY date bounds for date-scoped event terms
+    const fyRow = conn
+      .select({
+        startDate: financialYears.startDate,
+        endDate: financialYears.endDate,
+      })
+      .from(financialYears)
+      .where(and(eq(financialYears.id, fyId), eq(financialYears.firmId, firmId)))
+      .get() as { startDate: string; endDate: string } | undefined;
+
+    const startDate = fyRow ? isoDateOnly(fyRow.startDate) : '0000-01-01';
+    const endDate = fyRow ? isoDateOnly(fyRow.endDate) : '9999-12-31';
+
+    // 1. Opening Fine Balance (D24 / FIX-P4-OPENBAL-2 / FIX-P4-ITEMCARRY-1):
+    //    prior closed FY metal_fy_balances.openLotFineMg + openItemFineMg
+    const openingFineBalanceMg = metalFyBalanceRepository.getOpeningFineMgTx(
+      conn,
+      firmId,
+      fyId,
+      metal
+    );
+
+    // 2. Purchase Fine (items bought for resale only — NEVER JOB_WORK_RETURN or old_metal_lots)
+    const purchaseFineMg =
+      itemRepository.sumFineCreatedTx(
+        conn,
         firmId,
-      });
+        metal,
+        'CUSTOMER_OLD_ORNAMENTS',
+        startDate,
+        endDate
+      ) +
+      itemRepository.sumFineCreatedTx(
+        conn,
+        firmId,
+        metal,
+        'SUPPLIER_PURCHASE',
+        startDate,
+        endDate
+      );
 
-      if (priorFyCloseEvent) {
-        let payload = priorFyCloseEvent.payload;
-        if (typeof payload === 'string') {
-          try {
-            payload = JSON.parse(payload);
-          } catch {
-            payload = {};
-          }
-        }
+    // 3. Opening Item Fine (Phase 2 seam P2-19: items.metal_source = 'OPENING_BALANCE' in FY)
+    const openingItemFineMg = itemRepository.sumFineCreatedTx(
+      conn,
+      firmId,
+      metal,
+      'OPENING_BALANCE',
+      startDate,
+      endDate
+    );
 
-        // CORRECT — matches Phase 2 v1.12 P4-FIX-3 payload structure (MISALIGN-2 FIX):
-        // payload?.fineBalanceComponents?.totalOpeningFineMg ?? 0
-        openingFineBalanceMg =
-          payload?.fineBalanceComponents?.totalOpeningFineMg ??
-          payload?.fineBalanceComponents?.totalFineBalanceMg ??
-          payload?.totalOpeningFineMg ??
-          0;
+    // 4. Old Metal Intake Fine: raw URD & in-sale old metal lots (not MELT_OUTPUT / REFINERY_OUTPUT, not VOIDED)
+    const allFirmLots = oldMetalLotRepository.findByFirmId(conn, firmId) as OldMetalLot[];
+    let oldMetalIntakeFineMg = 0;
+    for (const lot of allFirmLots) {
+      if (
+        lot.metal === metal &&
+        lot.status !== 'VOIDED' &&
+        lot.metalSource !== 'MELT_OUTPUT' &&
+        lot.metalSource !== 'REFINERY_OUTPUT' &&
+        isDateInRange(lot.receivedDate, startDate, endDate)
+      ) {
+        oldMetalIntakeFineMg += Number(lot.fineWeightMg ?? 0);
       }
-    } catch {
-      openingFineBalanceMg = 0;
     }
 
-    // 2. Fetch all relevant old metal lots for this firm (GOLD only)
-    const lots = conn
-      .select()
-      .from(oldMetalLots)
-      .where(and(eq(oldMetalLots.firmId, firmId), eq(oldMetalLots.metal, 'GOLD')))
-      .all?.() ?? [];
+    // 5, 9, 10, 14, 16. Fine Stock Movement event terms in FY
+    const stockRows = (conn
+      .select({
+        direction: fineStockMovements.direction,
+        movementType: fineStockMovements.movementType,
+        fineWeightMg: fineStockMovements.fineWeightMg,
+        movementDate: fineStockMovements.movementDate,
+      })
+      .from(fineStockMovements)
+      .where(
+        and(
+          eq(fineStockMovements.firmId, firmId),
+          eq(fineStockMovements.metal, metal)
+        )
+      )
+      .all() || []) as Array<{
+      direction: string;
+      movementType: string;
+      fineWeightMg: number;
+      movementDate: string;
+    }>;
 
-    let purchaseFineMg = 0;
+    let openingFineStockMg = 0;
     let refineryOutputFineMg = 0;
-    let meltOutputFineMg = 0;
-    let refineryInputFineMg = 0;
-    let meltInputFineMg = 0;
+    let purchasedFineMg = 0;
+    let karigarCreditPaidFineMg = 0;
+    let supplierMetalGivenFineMg = 0;
 
-    const purchaseSources = new Set([
-      'CUSTOMER',
-      'CUSTOMER_OLD_ORNAMENTS',
-      'CUSTOMER_OLD_GOLD',
-      'PURCHASE',
-      'SUPPLIER_PURCHASE',
-    ]);
+    for (const m of stockRows) {
+      if (!isDateInRange(m.movementDate, startDate, endDate)) continue;
+      const wt = Number(m.fineWeightMg ?? 0);
 
-    for (const lot of lots) {
-      if (lot.status === 'VOIDED') continue;
-
-      const fineMg = lot.fineWeightMg || 0;
-
-      // Purchase Fine
-      if (lot.metalSource && purchaseSources.has(lot.metalSource)) {
-        purchaseFineMg += fineMg;
-      }
-
-      // Refinery Output Fine
-      if (lot.metalSource === 'REFINERY_OUTPUT') {
-        refineryOutputFineMg += fineMg;
-      }
-
-      // Melt Output Fine
-      if (lot.metalSource === 'MELT_OUTPUT') {
-        meltOutputFineMg += fineMg;
-      }
-
-      // Refinery Input Fine (lots SENT_TO_REFINERY)
-      if (lot.status === 'SENT_TO_REFINERY') {
-        refineryInputFineMg += fineMg;
-      }
-
-      // Melt Input Fine (lots SENT_TO_MELT)
-      if (lot.status === 'SENT_TO_MELT') {
-        meltInputFineMg += fineMg;
+      switch (m.movementType) {
+        case 'OPENING':
+          openingFineStockMg += wt;
+          break;
+        case 'OPENING_REVERSAL':
+          openingFineStockMg -= wt;
+          break;
+        case 'REFINERY_RECEIPT':
+          refineryOutputFineMg += wt;
+          break;
+        case 'PURCHASE_RECEIPT':
+          // FIX-P4-PURCHFINE-1 (v1.32)
+          purchasedFineMg += wt;
+          break;
+        case 'PAID_TO_KARIGAR':
+          // FIX-P4-KPAY-1 (v1.35)
+          karigarCreditPaidFineMg += wt;
+          break;
+        case 'KARIGAR_PAYMENT_REVERSAL':
+          // FIX-P4-KPAYREV-1 (v1.36)
+          karigarCreditPaidFineMg -= wt;
+          break;
+        case 'GIVEN_TO_SUPPLIER':
+          // FIX-P4-FINESTOCK-1 (v1.31)
+          supplierMetalGivenFineMg += wt;
+          break;
+        case 'SUPPLIER_PAYMENT_REVERSAL':
+          supplierMetalGivenFineMg -= wt;
+          break;
+        default:
+          break;
       }
     }
 
-    // 3. Karigar Ledger Entries
-    const ledgerEntries = conn
-      .select()
+    // 6. Melt Input Fine: SUM(melt_batch_inputs.input_fine_mg) for melt_date in FY, status <> CANCELLED
+    const meltInputRows = (conn
+      .select({
+        inputFineMg: meltBatchInputs.inputFineMg,
+        meltDate: meltBatches.meltDate,
+      })
+      .from(meltBatchInputs)
+      .innerJoin(meltBatches, eq(meltBatchInputs.batchId, meltBatches.id))
+      .where(
+        and(
+          eq(meltBatches.firmId, firmId),
+          eq(meltBatches.metal, metal),
+          ne(meltBatches.status, 'CANCELLED')
+        )
+      )
+      .all() || []) as Array<{ inputFineMg: number; meltDate: string }>;
+
+    let meltInputFineMg = 0;
+    for (const row of meltInputRows) {
+      if (isDateInRange(row.meltDate, startDate, endDate)) {
+        meltInputFineMg += Number(row.inputFineMg ?? 0);
+      }
+    }
+
+    // 7. Melt Output Fine: SUM(melt_batches.output_fine_weight_mg) for CLOSED batches with closed_at in FY
+    const closedMelts = (conn
+      .select({
+        outputFineWeightMg: meltBatches.outputFineWeightMg,
+        closedAt: meltBatches.closedAt,
+      })
+      .from(meltBatches)
+      .where(
+        and(
+          eq(meltBatches.firmId, firmId),
+          eq(meltBatches.metal, metal),
+          eq(meltBatches.status, 'CLOSED')
+        )
+      )
+      .all() || []) as Array<{ outputFineWeightMg: number | null; closedAt: string | null }>;
+
+    let meltOutputFineMg = 0;
+    for (const row of closedMelts) {
+      if (isDateInRange(row.closedAt, startDate, endDate)) {
+        meltOutputFineMg += Number(row.outputFineWeightMg ?? 0);
+      }
+    }
+
+    // 8. Refinery Input Fine: SUM(refinery_batch_lots.input_fine_mg) for status <> CANCELLED, created_at in FY
+    const refineryInputRows = (conn
+      .select({
+        inputFineMg: refineryBatchLots.inputFineMg,
+        createdAt: refineryBatchLots.createdAt,
+      })
+      .from(refineryBatchLots)
+      .innerJoin(refineryBatches, eq(refineryBatchLots.batchId, refineryBatches.id))
+      .where(
+        and(
+          eq(refineryBatches.firmId, firmId),
+          eq(refineryBatches.metal, metal),
+          ne(refineryBatches.status, 'CANCELLED')
+        )
+      )
+      .all() || []) as Array<{ inputFineMg: number; createdAt: string }>;
+
+    let refineryInputFineMg = 0;
+    for (const row of refineryInputRows) {
+      if (isDateInRange(row.createdAt, startDate, endDate)) {
+        refineryInputFineMg += Number(row.inputFineMg ?? 0);
+      }
+    }
+
+    // 11, 13, 15. Karigar Ledger terms in FY (shared 100%-purity rule; NO LABOUR_IN_METAL firm term)
+    const ledgerRows = (conn
+      .select({
+        type: karigarLedger.type,
+        weightMg: karigarLedger.weightMg,
+        purityPct: karigarLedger.purityPct,
+        fyId: karigarLedger.fyId,
+      })
       .from(karigarLedger)
-      .where(eq(karigarLedger.firmId, firmId))
-      .all?.() ?? [];
+      .where(
+        and(
+          eq(karigarLedger.firmId, firmId),
+          eq(karigarLedger.fyId, fyId),
+          eq(karigarLedger.metal, metal)
+        )
+      )
+      .all() || []) as Array<{
+      type: string;
+      weightMg: number;
+      purityPct: number;
+      fyId: string | null;
+    }>;
 
     let karigarReturnFineMg = 0;
     let karigarIssueFineMg = 0;
     let karigarIssueReversalFineMg = 0;
-    let karigarLabourGoldFineMg = 0;
 
-    for (const entry of ledgerEntries) {
+    for (const entry of ledgerRows) {
+      const wt = Number(entry.weightMg ?? 0);
+      const purity = Number(entry.purityPct ?? 0);
+
       switch (entry.type) {
         case 'METAL_IN':
-          karigarReturnFineMg += Math.round(
-            (entry.weightMg * (entry.purityPct || 0)) / 100
-          );
+          karigarReturnFineMg += resolveFineWeightMg(wt, purity, metal).fineWeightMg;
           break;
         case 'METAL_OUT':
-          karigarIssueFineMg += Math.round(
-            (entry.weightMg * (entry.purityPct || 0)) / 100
-          );
+          karigarIssueFineMg += resolveFineWeightMg(wt, purity, metal).fineWeightMg;
           break;
         case 'METAL_OUT_REVERSAL':
-          // FIX-METALOUT-REVERSAL v1.8
-          karigarIssueReversalFineMg += Math.round(
-            (entry.weightMg * (entry.purityPct || 0)) / 100
-          );
-          break;
-        case 'LABOUR_IN_METAL':
-          // P3-FIX-5: weightMg is already fine mg (purityPct = 0) — NO multiply
-          karigarLabourGoldFineMg += entry.weightMg || 0;
+          karigarIssueReversalFineMg += resolveFineWeightMg(wt, purity, metal).fineWeightMg;
           break;
         default:
-          if ((entry.type as string) === 'LABOUR_IN_GOLD') {
-            karigarLabourGoldFineMg += entry.weightMg || 0;
-          }
+          // LABOUR_IN_METAL intentionally excluded at firm level (FIX-P4-FINEBAL-1 v1.26)
           break;
       }
     }
 
-    // 4. Sale Fine (Phase 3 — fine weight of sold items)
-    const soldItems = conn
-      .select({ fineWeightMg: items.fineWeightMg })
-      .from(items)
-      .where(and(eq(items.firmId, firmId), eq(items.status, 'SOLD')))
-      .all?.() ?? [];
+    // 12. Sale Fine: fine weight of sold items on POSTED sale invoices in this FY (excluding returned items)
+    const soldRows = (conn
+      .select({
+        fineWeightMg: items.fineWeightMg,
+      })
+      .from(saleInvoiceItems)
+      .innerJoin(saleInvoices, eq(saleInvoiceItems.invoiceId, saleInvoices.id))
+      .innerJoin(items, eq(saleInvoiceItems.stockLotId, items.id))
+      .where(
+        and(
+          eq(saleInvoices.firmId, firmId),
+          eq(saleInvoices.fyId, fyId),
+          eq(saleInvoices.status, 'POSTED'),
+          eq(items.firmId, firmId),
+          eq(items.metal, metal),
+          eq(items.status, 'SOLD')
+        )
+      )
+      .all() || []) as Array<{ fineWeightMg: number }>;
 
     let saleFineMg = 0;
-    for (const item of soldItems) {
-      saleFineMg += item.fineWeightMg || 0;
+    for (const row of soldRows) {
+      saleFineMg += Number(row.fineWeightMg ?? 0);
     }
 
-    // 5. Total fine balance calculation using Decimal
+    // Exact 16-term STEP 8 formula (Decimal.js)
     const currentFineBalanceMg = new Decimal(openingFineBalanceMg)
       .plus(purchaseFineMg)
-      .plus(refineryOutputFineMg)
+      .plus(openingItemFineMg)
+      .plus(oldMetalIntakeFineMg)
+      .plus(openingFineStockMg)
+      .minus(meltInputFineMg)
       .plus(meltOutputFineMg)
+      .minus(refineryInputFineMg)
+      .plus(refineryOutputFineMg)
+      .plus(purchasedFineMg)
       .plus(karigarReturnFineMg)
       .minus(saleFineMg)
       .minus(karigarIssueFineMg)
+      .minus(karigarCreditPaidFineMg)
       .plus(karigarIssueReversalFineMg)
-      .minus(refineryInputFineMg)
-      .minus(meltInputFineMg)
-      .minus(karigarLabourGoldFineMg)
+      .minus(supplierMetalGivenFineMg)
       .toNumber();
 
     return {
+      metal,
       openingFineBalanceMg,
       purchaseFineMg,
-      refineryOutputFineMg,
+      openingItemFineMg,
+      oldMetalIntakeFineMg,
+      openingFineStockMg,
+      meltInputFineMg,
       meltOutputFineMg,
+      refineryInputFineMg,
+      refineryOutputFineMg,
+      purchasedFineMg,
       karigarReturnFineMg,
       saleFineMg,
       karigarIssueFineMg,
+      karigarCreditPaidFineMg,
       karigarIssueReversalFineMg,
-      refineryInputFineMg,
-      meltInputFineMg,
-      karigarLabourGoldFineMg,
+      supplierMetalGivenFineMg,
       currentFineBalanceMg,
     };
   },
 
+  async getFineBalanceBreakdown(
+    firmId: string,
+    fyId: string,
+    metal: Phase4Metal,
+    customTx?: DrizzleTransaction
+  ): Promise<FineBalanceBreakdown> {
+    return this.getFineBalanceBreakdownTx(customTx ?? null, firmId, fyId, metal);
+  },
+
   /**
-   * METAL LOCATION SUMMARY (REVIEW-3: ISSUED_TO_KARIGAR clarification)
-   *
-   * Location Breakdown:
-   * - IN HAND: OldMetalLots WHERE status = 'RECEIVED' (does NOT include ISSUED_TO_KARIGAR)
-   * - AT REFINERY: OldMetalLots WHERE status = 'SENT_TO_REFINERY'
-   * - WITH KARIGAR: karigar_ledger outstanding balance per karigar
-   *   (REVIEW-3 FIX: Do NOT sum ISSUED_TO_KARIGAR lots from old_metal_lots — already reflected in karigar_ledger METAL_OUT)
-   * - CONSUMED (MELT): OldMetalLots WHERE status = 'SENT_TO_MELT' (Terminal)
-   * - SETTLED (REFINERY): OldMetalLots WHERE status = 'SETTLED' (Terminal)
+   * STEP 10: getFineBalance(firmId, fyId, metal): Promise<number>
+   * Returns current derived fine balance in milligrams for firm + FY + metal.
+   */
+  async getFineBalance(
+    firmId: string,
+    fyId: string,
+    metal: Phase4Metal,
+    customTx?: DrizzleTransaction
+  ): Promise<number> {
+    const breakdown = this.getFineBalanceBreakdownTx(customTx ?? null, firmId, fyId, metal);
+    return breakdown.currentFineBalanceMg;
+  },
+
+  /**
+   * STEP 10 (FIX-P4-PROFIT-1 v1.31):
+   * Detailed result for a refinery batch (grams, rupees, signed loss/gain, profit).
+   */
+  async getRefineryBatchResult(
+    batchId: string,
+    firmId: string
+  ): Promise<RefineryBatchResult> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!batchId) throw new Error(ERR.REFINERY_BATCH_NOT_FOUND);
+
+    const batch = refineryBatchRepository.getBatchById(batchId, firmId);
+    if (!batch) {
+      throw new Error(ERR.REFINERY_BATCH_NOT_FOUND);
+    }
+
+    const inputNetWeightMg = batch.totalInputNetWeightMg ?? 0;
+    const inputFineMg = batch.totalInputFineMg ?? 0;
+    const totalOutputFineMg = batch.totalOutputFineMg ?? null;
+
+    const gainLossMg =
+      batch.status === 'CLOSED'
+        ? (batch.gainLossMg ?? (totalOutputFineMg !== null ? totalOutputFineMg - inputFineMg : null))
+        : totalOutputFineMg !== null
+          ? totalOutputFineMg - inputFineMg
+          : null;
+
+    const yieldPct =
+      inputFineMg > 0 && totalOutputFineMg !== null
+        ? new Decimal(totalOutputFineMg)
+            .dividedBy(inputFineMg)
+            .times(100)
+            .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+            .toNumber()
+        : null;
+
+    const costNotRecorded = batch.totalInputCostPaise === null;
+    const profitPaise =
+      batch.status === 'CLOSED'
+        ? batch.profitPaise
+        : !costNotRecorded && batch.totalValuePaise !== null
+          ? batch.totalValuePaise - batch.totalInputCostPaise!
+          : null;
+
+    return {
+      batchId: batch.id,
+      firmId: batch.firmId,
+      supplierId: batch.supplierId,
+      metal: batch.metal,
+      status: batch.status,
+      settlementMode: batch.settlementMode,
+      sentDate: batch.sentDate,
+      receivedDate: batch.receivedDate,
+      inputNetWeightMg,
+      inputFineMg,
+      inputCostPaise: batch.totalInputCostPaise,
+      outputNetWeightMg: batch.outputNetWeightMg,
+      testedPurityPct: batch.testedPurityPct,
+      totalOutputFineMg,
+      metalFineMg: batch.metalFineMg ?? 0,
+      cashFineMg: batch.cashFineMg ?? 0,
+      ratePerGramPaise: batch.ratePerGramPaise,
+      totalValuePaise: batch.totalValuePaise,
+      cashValuePaise: batch.cashValuePaise,
+      refineryLossNetMg: batch.refineryLossNetMg,
+      gainLossMg,
+      yieldPct,
+      profitPaise,
+      costNotRecorded,
+    };
+  },
+
+  /**
+   * STEP 10 (FIX-P4-PROFIT-1 v1.31):
+   * Walks raw URD / old-metal lot -> optional melt batch -> refinery batch chain.
+   * Allocates batch value/cost/profit to lots by shareRatio (batch totals remain authoritative).
+   */
+  async getUrdToFineChain(
+    firmId: string,
+    fyId: string,
+    metal: Phase4Metal,
+    range?: { from: string; to: string }
+  ): Promise<UrdToFineChain[]> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+
+    const conn = getDb();
+    let startDate = range?.from ? isoDateOnly(range.from) : '0000-01-01';
+    let endDate = range?.to ? isoDateOnly(range.to) : '9999-12-31';
+
+    if (!range && fyId) {
+      const fyRow = conn
+        .select({ startDate: financialYears.startDate, endDate: financialYears.endDate })
+        .from(financialYears)
+        .where(and(eq(financialYears.id, fyId), eq(financialYears.firmId, firmId)))
+        .get() as { startDate: string; endDate: string } | undefined;
+      if (fyRow) {
+        startDate = isoDateOnly(fyRow.startDate);
+        endDate = isoDateOnly(fyRow.endDate);
+      }
+    }
+
+    const firmLots = oldMetalLotRepository.findByFirmId(conn, firmId) as OldMetalLot[];
+    const rawLots = firmLots.filter(
+      (l) =>
+        l.metal === metal &&
+        l.status !== 'VOIDED' &&
+        l.metalSource !== 'MELT_OUTPUT' &&
+        l.metalSource !== 'REFINERY_OUTPUT' &&
+        isDateInRange(l.receivedDate, startDate, endDate)
+    );
+
+    const chains: UrdToFineChain[] = [];
+
+    for (const rawLot of rawLots) {
+      // Optional melt step
+      const meltInput = meltBatchRepository.getBatchInputByLotId(conn, rawLot.id);
+      const meltBatch =
+        meltInput ? meltBatchRepository.getBatchById(conn, meltInput.batchId, firmId) : null;
+      const activeMelt = meltBatch && meltBatch.status !== 'CANCELLED' ? meltBatch : null;
+
+      // Lot sent to refinery is either the melt output lot or the raw lot directly
+      const refineryCandidateLotId = activeMelt?.outputLotId ?? rawLot.id;
+      const refLotRow = refineryBatchRepository.getBatchLotByLot(refineryCandidateLotId);
+      const refBatch =
+        refLotRow ? refineryBatchRepository.getBatchById(conn, refLotRow.batchId, firmId) : null;
+      const activeRef = refBatch && refBatch.status !== 'CANCELLED' ? refBatch : null;
+
+      const shareRatio = activeRef && refLotRow ? (refLotRow.shareRatio ?? null) : null;
+      const refInputFineMg = activeRef && refLotRow ? refLotRow.inputFineMg : null;
+      const refOutputFineMg = activeRef && refLotRow ? (refLotRow.outputFineMg ?? null) : null;
+
+      const purityGainMg =
+        refOutputFineMg !== null && refInputFineMg !== null
+          ? refOutputFineMg - refInputFineMg
+          : null;
+      const endToEndGainMg =
+        refOutputFineMg !== null ? refOutputFineMg - rawLot.fineWeightMg : null;
+
+      const allocatedValuePaise =
+        activeRef && activeRef.totalValuePaise !== null && shareRatio !== null
+          ? new Decimal(activeRef.totalValuePaise)
+              .times(shareRatio)
+              .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+              .toNumber()
+          : null;
+
+      const allocatedCostPaise =
+        activeRef && activeRef.totalInputCostPaise !== null && shareRatio !== null
+          ? new Decimal(activeRef.totalInputCostPaise)
+              .times(shareRatio)
+              .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+              .toNumber()
+          : (rawLot.totalAmountPaise ?? null);
+
+      const costNotRecorded = allocatedCostPaise === null;
+      const allocatedProfitPaise =
+        !costNotRecorded && allocatedValuePaise !== null
+          ? allocatedValuePaise - allocatedCostPaise!
+          : null;
+
+      chains.push({
+        urdLotId: rawLot.id,
+        urdPurchaseId: (rawLot as any).urdPurchaseId ?? null,
+        metal,
+        urdNetWeightMg: rawLot.grossWeightMg,
+        urdPurityPct: rawLot.purityPercent,
+        urdFineMg: rawLot.fineWeightMg,
+        urdCostPaise: rawLot.totalAmountPaise ?? null,
+        meltBatchId: activeMelt?.id ?? null,
+        meltOutputLotId: activeMelt?.outputLotId ?? null,
+        meltOutputNetWeightMg: activeMelt?.outputGrossWeightMg ?? null,
+        meltOutputFineMg: activeMelt?.outputFineWeightMg ?? null,
+        meltLossNetMg: activeMelt?.meltLossNetMg ?? null,
+        meltLossFineMg: activeMelt?.meltLossFineMg ?? null,
+        refineryBatchId: activeRef?.id ?? null,
+        settlementMode: activeRef?.settlementMode ?? null,
+        shareRatio,
+        refineryInputNetMg: activeRef && refLotRow ? refLotRow.inputNetWeightMg : null,
+        refineryInputFineMg: refInputFineMg,
+        refineryLossNetMg: activeRef?.refineryLossNetMg ?? null,
+        testedPurityPct: activeRef?.testedPurityPct ?? null,
+        refineryOutputFineMg: refOutputFineMg,
+        purityGainMg,
+        endToEndGainMg,
+        allocatedValuePaise,
+        allocatedCostPaise,
+        allocatedProfitPaise,
+        costNotRecorded,
+      });
+    }
+
+    return chains;
+  },
+
+  /**
+   * STEP 10: Thin wrappers over Phase 2 FineStockService (STEP 6A / D23)
+   */
+  async getFineStockBalance(firmId: string, metal: Phase4Metal): Promise<number> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    return fineStockService.getBalanceTx(getDb(), firmId, metal);
+  },
+
+  async listFineStockMovements(
+    firmId: string,
+    metal: Phase4Metal,
+    range?: { from?: string; to?: string }
+  ) {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    return fineStockService.listMovements(firmId, metal, range);
+  },
+
+  /**
+   * STEP 10 (FIX-P4-KBAL-1 / v1.35):
+   * Delegates per-metal cross-FY karigar balance to KarigarFlowService (zero duplication).
+   */
+  async getKarigarMetalBalance(
+    karigarId: string,
+    firmId: string,
+    metal: Phase4Metal
+  ): Promise<KarigarMetalBalance> {
+    return karigarFlowService.getKarigarMetalBalance(karigarId, firmId, metal);
+  },
+
+  /**
+   * STEP 8 / STEP 10 — METAL LOCATION SUMMARY
+   * - IN HAND: old_metal_lots status IN ('RECEIVED','PENDING') (FIX-P4-INHAND-1; excludes ISSUED_TO_KARIGAR & GIVEN_TO_SUPPLIER)
+   * - FINE STOCK: FineStockService.getBalanceTx for GOLD and SILVER (D23)
+   * - AT REFINERY: status = 'SENT_TO_REFINERY'
+   * - WITH KARIGAR: karigar_ledger per-karigar per-metal balances (REVIEW-3: NEVER sum ISSUED_TO_KARIGAR lots)
+   * - CONSUMED (MELT): status = 'SENT_TO_MELT'
+   * - SETTLED (REFINERY): status = 'SETTLED'
    */
   async getMetalLocationSummary(
     firmId: string,
-    second?: string | any,
-    third?: any
+    _fyId?: string,
+    customTx?: DrizzleTransaction
   ): Promise<MetalLocationSummary> {
     if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
 
-    let fyId: string | undefined;
-    let customTx: any;
-
-    if (typeof second === 'string') {
-      fyId = second;
-      customTx = third;
-    } else {
-      customTx = second;
-      fyId = undefined;
-    }
-
     const conn = getDb(customTx);
-
-    const lots = conn
-      .select()
-      .from(oldMetalLots)
-      .where(and(eq(oldMetalLots.firmId, firmId), eq(oldMetalLots.metal, 'GOLD')))
-      .all?.() ?? [];
+    const lots = oldMetalLotRepository.findByFirmId(conn, firmId) as OldMetalLot[];
 
     const inHand: MetalLocationBucket = { grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 };
     const atRefinery: MetalLocationBucket = { grossWeightMg: 0, fineWeightMg: 0, lotCount: 0 };
@@ -277,223 +675,94 @@ export const metalFlowService = {
 
     for (const lot of lots) {
       if (lot.status === 'VOIDED') continue;
-
-      const grossMg = lot.grossWeightMg || 0;
-      const fineMg = lot.fineWeightMg || 0;
+      const grossMg = Number(lot.grossWeightMg ?? 0);
+      const fineMg = Number(lot.fineWeightMg ?? 0);
 
       switch (lot.status) {
         case 'RECEIVED':
-          // Physical gold in the shop. Does NOT include ISSUED_TO_KARIGAR lots.
+        case 'PENDING':
+          // FIX-P4-INHAND-1 v1.27: RECEIVED + PENDING (raw URD and MELT_OUTPUT lots)
           inHand.grossWeightMg += grossMg;
           inHand.fineWeightMg += fineMg;
           inHand.lotCount += 1;
           break;
         case 'SENT_TO_REFINERY':
-          // Lots currently at refinery awaiting output.
           atRefinery.grossWeightMg += grossMg;
           atRefinery.fineWeightMg += fineMg;
           atRefinery.lotCount += 1;
           break;
         case 'SENT_TO_MELT':
-          // Terminal. Consumed in melting.
           consumedMelt.grossWeightMg += grossMg;
           consumedMelt.fineWeightMg += fineMg;
           consumedMelt.lotCount += 1;
           break;
         case 'SETTLED':
-          // Terminal. Settlement completed.
           settledRefinery.grossWeightMg += grossMg;
           settledRefinery.fineWeightMg += fineMg;
           settledRefinery.lotCount += 1;
           break;
         default:
+          // ISSUED_TO_KARIGAR and GIVEN_TO_SUPPLIER intentionally excluded
           break;
       }
     }
 
-    // WITH KARIGAR: karigar_ledger outstanding balance per karigar
-    // REVIEW-3 FIX: Do NOT sum ISSUED_TO_KARIGAR lots from old_metal_lots
-    const karigars = conn
-      .select()
+    // FINE STOCK (v1.31 / D23)
+    const goldFineWeightMg = fineStockService.getBalanceTx(conn, firmId, 'GOLD');
+    const silverFineWeightMg = fineStockService.getBalanceTx(conn, firmId, 'SILVER');
+    const fineStock: FineStockLocationBucket = {
+      goldFineWeightMg,
+      silverFineWeightMg,
+      totalFineWeightMg: goldFineWeightMg + silverFineWeightMg,
+    };
+
+    // WITH KARIGAR: Phase 3 karigarLedgerRepository.getMetalBalanceByMetal (REVIEW-3, 100%-rule)
+    const karigars = (conn
+      .select({ id: karigar.id, name: karigar.name })
       .from(karigar)
       .where(eq(karigar.firmId, firmId))
-      .all?.() ?? [];
-
-    const ledgerEntries = conn
-      .select()
-      .from(karigarLedger)
-      .where(eq(karigarLedger.firmId, firmId))
-      .all?.() ?? [];
-
-    // Group ledger entries by karigarId
-    const entriesByKarigar = new Map<string, any[]>();
-    for (const entry of ledgerEntries) {
-      if (!entriesByKarigar.has(entry.karigarId)) {
-        entriesByKarigar.set(entry.karigarId, []);
-      }
-      entriesByKarigar.get(entry.karigarId)!.push(entry);
-    }
+      .all() || []) as Array<{ id: string; name: string }>;
 
     let totalWithKarigarFineMg = 0;
-    const perKarigar: Array<{ karigarId: string; karigarName: string; fineWeightMg: number }> = [];
+    const perKarigar: KarigarMetalLocationBucket['perKarigar'] = [];
 
     for (const k of karigars) {
-      const kEntries = entriesByKarigar.get(k.id) || [];
-      let kBalanceMg = 0;
-
-      for (const entry of kEntries) {
-        switch (entry.type) {
-          case 'METAL_OUT':
-            kBalanceMg += Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-            break;
-          case 'METAL_IN':
-            kBalanceMg -= Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-            break;
-          case 'METAL_OUT_REVERSAL':
-            kBalanceMg -= Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-            break;
-          case 'LABOUR_IN_METAL':
-            // P3-FIX-5: NO purity multiplier — already fine mg
-            kBalanceMg -= entry.weightMg || 0;
-            break;
-          case 'METAL_SETTLED_AS_MONEY':
-            // Decision D2: NO purity multiplier — already fine mg
-            kBalanceMg -= entry.weightMg || 0;
-            break;
-          case 'METAL_CREDIT_PAID_FINE':
-          case 'METAL_CREDIT_PAID_CASH':
-            kBalanceMg += entry.weightMg || 0;
-            break;
-          default:
-            if ((entry.type as string) === 'LABOUR_IN_GOLD') {
-              kBalanceMg -= entry.weightMg || 0;
-            }
-            break;
+      const bal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, k.id, conn);
+      for (const m of ['GOLD', 'SILVER'] as const) {
+        const fineMg = Number(bal?.[m] ?? 0);
+        if (fineMg !== 0) {
+          totalWithKarigarFineMg += fineMg;
+          perKarigar.push({
+            karigarId: k.id,
+            karigarName: k.name,
+            metal: m,
+            fineWeightMg: fineMg,
+          });
         }
-      }
-
-      if (kBalanceMg !== 0) {
-        totalWithKarigarFineMg += kBalanceMg;
-        perKarigar.push({
-          karigarId: k.id,
-          karigarName: k.name,
-          fineWeightMg: kBalanceMg,
-        });
       }
     }
 
+    const uniqueKarigars = new Set(perKarigar.map((p) => p.karigarId));
     const withKarigar: KarigarMetalLocationBucket = {
       fineWeightMg: totalWithKarigarFineMg,
-      karigarCount: perKarigar.length,
+      karigarCount: uniqueKarigars.size,
       perKarigar,
     };
 
     const totalFineWeightMg =
-      inHand.fineWeightMg + atRefinery.fineWeightMg + withKarigar.fineWeightMg;
+      inHand.fineWeightMg +
+      fineStock.totalFineWeightMg +
+      atRefinery.fineWeightMg +
+      withKarigar.fineWeightMg;
 
     return {
       inHand,
+      fineStock,
       atRefinery,
       withKarigar,
       consumedMelt,
       settledRefinery,
       totalFineWeightMg,
     };
-  },
-
-  /**
-   * Outstanding Karigar fine gold balance (per karigar) — Step 10
-   * KARIGAR-BALANCE-SCOPE v1.9: fyId REMOVED per Phase 3 v5.17 decision.
-   * karigar_ledger rows are FY-scoped at write time (each row has a fyId FK)
-   * BUT getKarigarBalance() aggregates CROSS-FY — Phase 3 v5.17 removed fyId param.
-   * D6 caveat: firm-level fine balance IS FY-scoped; karigar-level is NOT.
-   * getFineBalance(firmId, fyId) retains fyId — correct for firm-level only.
-   * NEVER pass fyId to getKarigarBalance() — Phase 3 implementation will reject it.
-   *
-   * Returns { issued, returned, labourGold, outstanding }
-   * outstanding = METAL_OUT − METAL_IN − LABOUR_IN_GOLD
-   * ⚠️ LABOUR_IN_GOLD: no purityPct multiply. weightMg is already fine mg. (D2)
-   */
-  async getKarigarBalance(
-    karigarId: string,
-    firmId: string,
-    customTx?: any
-  ): Promise<KarigarBalance> {
-    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
-    if (!karigarId) throw new Error(ERR.KARIGAR_NOT_FOUND);
-
-    // Guard: NEVER pass fyId to getKarigarBalance() per KARIGAR-BALANCE-SCOPE v1.9
-    if (typeof customTx === 'string') {
-      throw new Error(
-        'INVALID_ARGUMENT: fyId is not accepted by getKarigarBalance (cross-FY aggregate per Phase 3 v5.17)'
-      );
-    }
-
-    const conn = getDb(customTx);
-
-    const entries =
-      conn
-        .select()
-        .from(karigarLedger)
-        .where(
-          and(
-            eq(karigarLedger.firmId, firmId),
-            eq(karigarLedger.karigarId, karigarId)
-          )
-        )
-        .all?.() ?? [];
-
-    let issued = 0;
-    let returned = 0;
-    let labourGold = 0;
-    let settledAsMoney = 0;
-
-    for (const entry of entries) {
-      switch (entry.type) {
-        case 'METAL_OUT':
-          issued += Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-          break;
-        case 'METAL_OUT_REVERSAL':
-          issued -= Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-          break;
-        case 'METAL_IN':
-          returned += Math.round((entry.weightMg * (entry.purityPct || 0)) / 100);
-          break;
-        case 'LABOUR_IN_METAL':
-          // D2 & P3-FIX-5: purityPct stored = 0, weightMg is already fine mg — NO MULTIPLY
-          labourGold += entry.weightMg || 0;
-          break;
-        case 'METAL_SETTLED_AS_MONEY':
-          settledAsMoney += entry.weightMg || 0;
-          break;
-        case 'METAL_CREDIT_PAID_FINE':
-        case 'METAL_CREDIT_PAID_CASH':
-          issued += entry.weightMg || 0;
-          break;
-        default:
-          if ((entry.type as string) === 'LABOUR_IN_GOLD') {
-            labourGold += entry.weightMg || 0;
-          }
-          break;
-      }
-    }
-
-    const outstanding = issued - returned - labourGold - settledAsMoney;
-
-    const result = {
-      issued,
-      returned,
-      labourGold,
-      outstanding,
-      valueOf(): number {
-        return outstanding;
-      },
-      [Symbol.toPrimitive](hint: string) {
-        if (hint === 'string') return String(outstanding);
-        return outstanding;
-      },
-    };
-
-    return result;
   },
 };

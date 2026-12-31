@@ -6,6 +6,21 @@ const compat = new FlatCompat({
   resolvePluginsRelativeTo: __dirname,
 });
 
+const SAFE_TX_SYNTAX_RULES = [
+  {
+    selector: "CallExpression[callee.name='safeTransaction'] > ArrowFunctionExpression[async=true]",
+    message: 'ASYNC_TX_CALLBACK: transaction callback must not be async',
+  },
+  {
+    selector: "CallExpression[callee.name='safeTransaction'] > FunctionExpression[async=true]",
+    message: 'ASYNC_TX_CALLBACK: transaction callback must not be async',
+  },
+  {
+    selector: "CallExpression[callee.name='safeTransaction'] AwaitExpression",
+    message: 'ASYNC_TX_CALLBACK: no await inside a transaction callback',
+  },
+];
+
 module.exports = [
   // 1. Global Ignores for Native, Metro, and Generated Drizzle Artifacts
   {
@@ -99,7 +114,7 @@ module.exports = [
     },
   },
 
-  // 5. Synchronous Transaction Enforcement (FIX-V740-8)
+  // 5. Synchronous Transaction Enforcement (FIX-V740-8 / FIX-P4-SYNC-1)
   {
     files: [
       'services/**/*.ts',
@@ -118,23 +133,31 @@ module.exports = [
           message: 'Use safeTransaction() from @/db/safeTransaction (FIX-V740-8)',
         },
       ],
+      'no-restricted-syntax': ['error', ...SAFE_TX_SYNTAX_RULES],
+    },
+  },
+
+  // 6. Phase 4 Decimal.js Enforcement (ESLINT-DECIMAL v1.9)
+  // Spreads SAFE_TX_SYNTAX_RULES so flat config does not overwrite Section 5.
+  {
+    files: [
+      'services/phase4/refineryBatchService.ts',
+      'services/phase4/meltBatchService.ts',
+      'services/phase4/karigarFlowService.ts',
+    ],
+    rules: {
       'no-restricted-syntax': [
         'error',
+        ...SAFE_TX_SYNTAX_RULES,
         {
-          selector: "CallExpression[callee.name='safeTransaction'] > ArrowFunctionExpression[async=true]",
-          message: 'ASYNC_TX_CALLBACK: transaction callback must not be async',
-        },
-        {
-          selector: "CallExpression[callee.name='safeTransaction'] > FunctionExpression[async=true]",
-          message: 'ASYNC_TX_CALLBACK: transaction callback must not be async',
-        },
-        {
-          selector: "CallExpression[callee.name='safeTransaction'] AwaitExpression",
-          message: 'ASYNC_TX_CALLBACK: no await inside a transaction callback',
+          selector: 'CallExpression[callee.object.name="Math"][callee.property.name="round"]',
+          message:
+            'DECIMAL_REQUIRED: Use decimal.js for purity math in Phase 4 services (ESLINT-DECIMAL).',
         },
       ],
     },
   },
+
   {
     files: ['db/safeTransaction.ts'],
     rules: {

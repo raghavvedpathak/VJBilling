@@ -3,12 +3,8 @@
 
 import * as TaskManager from 'expo-task-manager';
 import * as BackgroundTask from 'expo-background-task';
-import '@/services/phase2/inventoryBackupService';
-import '@/services/phase2/inventoryRestoreService';
-import '@/services/phase3/billingBackupService';
-import '@/services/phase3/billingRestoreService';
-import '@/services/phase4/goldIntelligenceBackupService';
-import '@/services/phase4/goldIntelligenceRestoreService';
+import '@/services/centralBackupService';
+import '@/services/centralRestoreService';
 import { storage, initEncryptedStorage } from '@/utils/storage';
 import { assertCryptoAvailable } from '@/utils/backupCrypto';
 import { openDatabase } from '@/db';

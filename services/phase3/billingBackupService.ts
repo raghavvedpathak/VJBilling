@@ -1,9 +1,7 @@
 // services/phase3/billingBackupService.ts — Phase 3 STEP 21 Billing Backup Extension (v5.80)
-// Canonical camelCase payload keys (FIX-P3-BACKUPKEYS-1), includes metalBookings &
-// metalBookingEvents (FIX-P3-BACKUPKEYS-2), bisLogos (FIX-P3-BACKUP-BISLOGOS-1),
-// fineStockMovements (FIX-P3-SCHEMAVER-BUMP-2), and purchaseInvoiceItems (FIX-BACKUP-PII-1).
+// Exports ONLY Phase 3 financial & tax-master tables (FIX-P3-BACKUPKEYS-1, FIX-P3-BACKUPKEYS-2,
+// FIX-BACKUP-PII-1, FIX-P4-BACKUP-GST-1). Cross-phase assembly lives in centralBackupService.ts.
 
-import quickCrypto from 'react-native-quick-crypto';
 import {
   rateEngineConfig,
   customers,
@@ -27,37 +25,9 @@ import {
   purchaseInvoiceItems,
   bankAccounts,
 } from '@/db/schema/phase3_money_truth';
-import {
-  firms,
-  financialYears,
-  appSettings,
-  auditLogs,
-  safeModeState,
-  bisLogos,
-  taxRates,
-  taxGroups,
-  taxGroupComponents,
-} from '@/db/schema/phase1_core';
-import {
-  categories,
-  designs,
-  designPurityThresholds,
-  designCategoryMap,
-  stones,
-  gemstoneLots,
-  hsnCodes,
-  sequenceCounters,
-  items,
-  oldMetalLots,
-  urdPurchases,
-  itemEvents,
-  looseStockLots,
-  looseStockEvents,
-  fineStockMovements,
-} from '@/db/schema/phase2_inventory';
+import { taxRates, taxGroups, taxGroupComponents } from '@/db/schema/phase1_core';
 import { registerBackupExporter } from '@/services/phase1/backupService';
 import db, { db as dbNamed, expoDb } from '@/db/client';
-import { BACKUP_SCHEMA_VERSION } from '@/constants';
 
 function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
@@ -91,7 +61,6 @@ export interface BillingBackupPayload {
   karigar: (typeof karigar.$inferSelect)[];
   karigarLedger: (typeof karigarLedger.$inferSelect)[];
   bankAccounts: (typeof bankAccounts.$inferSelect)[];
-  gstConfig: any[];
   invoiceNumberConfig: (typeof invoiceNumberConfig.$inferSelect)[];
   metalBookings: (typeof metalBookings.$inferSelect)[];
   metalBookingEvents: (typeof metalBookingEvents.$inferSelect)[];
@@ -116,7 +85,7 @@ export interface BillingBackupPayload {
 
 /**
  * Reads all Phase 3 billing tables synchronously inside the active backup transaction.
- * Exports canonical camelCase keys (zero duplicate snake_case payload bloat).
+ * Exports canonical camelCase keys (zero Phase 1/2/4 duplication, zero retired gstConfig).
  */
 export function exportBillingData(tx: any): BillingBackupPayload {
   const targetTx = getDb(tx);
@@ -126,10 +95,9 @@ export function exportBillingData(tx: any): BillingBackupPayload {
     customers: targetTx.select().from(customers).all(),
     suppliers: targetTx.select().from(suppliers).all(),
     karigars: karigarRows,
-    karigar: karigarRows, // Alias preserved for Phase 4 / legacy backup readers
+    karigar: karigarRows, // Alias preserved for legacy backup readers
     karigarLedger: targetTx.select().from(karigarLedger).all(),
     bankAccounts: targetTx.select().from(bankAccounts).all(),
-    gstConfig: safeQueryTable('gst_config'), // Downgrade compatibility only
     invoiceNumberConfig: targetTx.select().from(invoiceNumberConfig).all(),
     metalBookings: targetTx.select().from(metalBookings).all(),
     metalBookingEvents: targetTx.select().from(metalBookingEvents).all(),
@@ -153,57 +121,10 @@ export function exportBillingData(tx: any): BillingBackupPayload {
   };
 }
 
-/**
- * Assembles the complete STEP 21 plaintext backupPayload (Phase 1 + 15 Phase 2 + all Phase 3 tables).
- */
-export function assembleBackupPayload(tx?: any): Record<string, any> {
-  const targetTx = getDb(tx);
-  const exportedAt = new Date().toISOString();
-  const safeModeStateRows = targetTx.select().from(safeModeState).all();
-
-  const payload: Record<string, any> = {
-    schemaVersion: BACKUP_SCHEMA_VERSION ?? 10,
-    exportedAt,
-    // Phase 1 tables (including bisLogos per FIX-P3-BACKUP-BISLOGOS-1)
-    firms: targetTx.select().from(firms).all(),
-    financialYears: targetTx.select().from(financialYears).all(),
-    settings: targetTx.select().from(appSettings).all(),
-    auditLogs: targetTx.select().from(auditLogs).all(),
-    safeModeState: safeModeStateRows.length > 0 ? safeModeStateRows[0] : null,
-    bisLogos: targetTx.select().from(bisLogos).all(),
-    // Phase 2 tables — all 15 tables (including fineStockMovements per FIX-P3-SCHEMAVER-BUMP-2)
-    categories: targetTx.select().from(categories).all(),
-    designs: targetTx.select().from(designs).all(),
-    designPurityThresholds: targetTx.select().from(designPurityThresholds).all(),
-    designCategoryMap: targetTx.select().from(designCategoryMap).all(),
-    stones: targetTx.select().from(stones).all(),
-    gemstoneLots: targetTx.select().from(gemstoneLots).all(),
-    hsnCodes: targetTx.select().from(hsnCodes).all(),
-    sequenceCounters: targetTx.select().from(sequenceCounters).all(),
-    items: targetTx.select().from(items).all(),
-    oldMetalLots: targetTx.select().from(oldMetalLots).all(),
-    urdPurchases: targetTx.select().from(urdPurchases).all(),
-    itemEvents: targetTx.select().from(itemEvents).all(),
-    looseStockLots: targetTx.select().from(looseStockLots).all(),
-    looseStockEvents: targetTx.select().from(looseStockEvents).all(),
-    fineStockMovements: targetTx.select().from(fineStockMovements).all(),
-    // Phase 3 tables
-    ...exportBillingData(targetTx),
-  };
-
-  payload.checksum = quickCrypto
-    .createHash('sha256')
-    .update(JSON.stringify(payload))
-    .digest('hex');
-
-  return payload;
-}
-
 registerBackupExporter('phase3_billing', exportBillingData);
 
 export const billingBackupService = {
   exportBillingData,
-  assembleBackupPayload,
 };
 
 export default billingBackupService;

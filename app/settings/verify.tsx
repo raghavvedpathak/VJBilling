@@ -7,7 +7,7 @@ import { FlashList } from '@shopify/flash-list';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { verifyService, type VerifyFinding } from '@/services/phase1/verifyService';
+import { centralVerifyService, type VerifyFinding } from '@/services/centralVerifyService';
 import { verifyStore } from '@/store/phase1/verifyStore';
 import { HeaderPill, GlassCard, GlassButton } from '@/components/ui/Glass'; 
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
@@ -118,8 +118,8 @@ export default function VerifyDataScreen() {
     setStatus('IDLE');
 
     try {
-      // Step 11 G63: Calls verifyService.runVerify() once with zero duplicate query execution
-      const verifyResult = await verifyService.runVerify();
+      // Step 11 G63: Calls centralVerifyService.runVerify() once (Phases 1–4) with zero duplicate query execution
+      const verifyResult = await centralVerifyService.runVerify();
       const allFindings = verifyResult.findings || [];
 
       setResults(allFindings);

@@ -1,6 +1,6 @@
 // repositories/phase4/karigarFlowRepository.ts
-// Phase 4: Gold Intelligence — Karigar Flow Data Access Layer
-// Manages karigar_issues and karigar_returns
+// Phase 4: Metal Intelligence Layer v1.38 — Karigar Flow Data Access Layer
+// Manages karigar_issues and karigar_returns (strictly synchronous tx cores — FIX-P4-SYNC-1)
 
 import { eq, and, desc, sql } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
@@ -15,17 +15,134 @@ import type {
   NewKarigarIssue,
   KarigarReturn,
   NewKarigarReturn,
+  Phase4Metal,
 } from '@/types/phase4/phase4.types';
 import { now } from '@/utils/now';
 
-type DbOrTx = any;
-
-function getDb(customTx?: any): DbOrTx {
+function getDb(customTx?: any): any {
   if (customTx && typeof customTx === 'object' && typeof customTx.select === 'function') {
     return customTx;
   }
   const fallback = dbNamed || db;
   return (fallback as any)?.db ? (fallback as any).db : fallback;
+}
+
+function getIssueById(id: string, firmId?: string): KarigarIssue | null;
+function getIssueById(tx: DrizzleTransaction, id: string, firmId?: string): KarigarIssue | null;
+function getIssueById(
+  first: DrizzleTransaction | string,
+  second?: string,
+  third?: string
+): KarigarIssue | null {
+  const isTx = typeof first !== 'string';
+  const conn = isTx ? getDb(first) : getDb();
+  const id = isTx ? second! : first;
+  const firmId = isTx ? third : second;
+
+  const condition = firmId
+    ? and(eq(karigarIssues.id, id), eq(karigarIssues.firmId, firmId))
+    : eq(karigarIssues.id, id);
+
+  return (conn.select().from(karigarIssues).where(condition).get() as KarigarIssue | undefined) ?? null;
+}
+
+function listIssuesByFirm(firmId: string, metal?: Phase4Metal): KarigarIssue[];
+function listIssuesByFirm(tx: DrizzleTransaction, firmId: string, metal?: Phase4Metal): KarigarIssue[];
+function listIssuesByFirm(
+  first: DrizzleTransaction | string,
+  second?: string,
+  third?: Phase4Metal
+): KarigarIssue[] {
+  const isTx = typeof first !== 'string';
+  const conn = isTx ? getDb(first) : getDb();
+  const firmId = isTx ? second! : first;
+  const metal = isTx ? third : (second as Phase4Metal | undefined);
+
+  const condition = metal
+    ? and(eq(karigarIssues.firmId, firmId), eq(karigarIssues.metal, metal))
+    : eq(karigarIssues.firmId, firmId);
+
+  return (
+    (conn
+      .select()
+      .from(karigarIssues)
+      .where(condition)
+      .orderBy(desc(karigarIssues.createdAt))
+      .all() as KarigarIssue[]) || []
+  );
+}
+
+function listIssuesByKarigar(firmId: string, karigarId: string, metal?: Phase4Metal): KarigarIssue[];
+function listIssuesByKarigar(
+  tx: DrizzleTransaction,
+  firmId: string,
+  karigarId: string,
+  metal?: Phase4Metal
+): KarigarIssue[];
+function listIssuesByKarigar(
+  first: DrizzleTransaction | string,
+  second: string,
+  third?: string,
+  fourth?: Phase4Metal
+): KarigarIssue[] {
+  const isTx = typeof first !== 'string';
+  const conn = isTx ? getDb(first) : getDb();
+  const firmId = isTx ? second : first;
+  const karigarId = isTx ? third! : second;
+  const metal = isTx ? fourth : (third as Phase4Metal | undefined);
+
+  const condition = metal
+    ? and(
+        eq(karigarIssues.firmId, firmId),
+        eq(karigarIssues.karigarId, karigarId),
+        eq(karigarIssues.metal, metal)
+      )
+    : and(eq(karigarIssues.firmId, firmId), eq(karigarIssues.karigarId, karigarId));
+
+  return (
+    (conn
+      .select()
+      .from(karigarIssues)
+      .where(condition)
+      .orderBy(desc(karigarIssues.createdAt))
+      .all() as KarigarIssue[]) || []
+  );
+}
+
+function getReturnsByIssueId(issueId: string): KarigarReturn[];
+function getReturnsByIssueId(tx: DrizzleTransaction, issueId: string): KarigarReturn[];
+function getReturnsByIssueId(first: DrizzleTransaction | string, second?: string): KarigarReturn[] {
+  const isTx = typeof first !== 'string';
+  const conn = isTx ? getDb(first) : getDb();
+  const issueId = isTx ? second! : first;
+
+  return (
+    (conn
+      .select()
+      .from(karigarReturns)
+      .where(eq(karigarReturns.issueId, issueId))
+      .orderBy(desc(karigarReturns.createdAt))
+      .all() as KarigarReturn[]) || []
+  );
+}
+
+function getReturnByItemId(itemId: string): KarigarReturn | null;
+function getReturnByItemId(tx: DrizzleTransaction, itemId: string): KarigarReturn | null;
+function getReturnByItemId(
+  first: DrizzleTransaction | string,
+  second?: string
+): KarigarReturn | null {
+  const isTx = typeof first !== 'string';
+  const conn = isTx ? getDb(first) : getDb();
+  const itemId = isTx ? second! : first;
+
+  return (
+    (conn
+      .select()
+      .from(karigarReturns)
+      .where(eq(karigarReturns.itemId, itemId))
+      .get() as KarigarReturn | undefined) ?? null
+  );
 }
 
 export const karigarFlowRepository = {
@@ -56,40 +173,14 @@ export const karigarFlowRepository = {
       .get() as KarigarIssue;
   },
 
-  getIssueById(first: DrizzleTransaction | string, second?: string, third?: string): any {
-    if (typeof first === 'string') {
-      const id = first;
-      const firmId = second;
-      const conn = getDb();
-      if (firmId) {
-        return (
-          conn
-            .select()
-            .from(karigarIssues)
-            .where(and(eq(karigarIssues.id, id), eq(karigarIssues.firmId, firmId)))
-            .get() || null
-        );
-      }
-      return conn.select().from(karigarIssues).where(eq(karigarIssues.id, id)).get() || null;
-    }
+  getIssueById,
 
-    const tx = first as DrizzleTransaction;
-    const id = second!;
-    const firmId = third;
-    const conn = getDb(tx);
-    if (firmId) {
-      return (
-        conn
-          .select()
-          .from(karigarIssues)
-          .where(and(eq(karigarIssues.id, id), eq(karigarIssues.firmId, firmId)))
-          .get() || null
-      );
-    }
-    return conn.select().from(karigarIssues).where(eq(karigarIssues.id, id)).get() || null;
-  },
-
-  updateIssue(tx: DrizzleTransaction, id: string, firmId: string, data: Partial<NewKarigarIssue>): void {
+  updateIssue(
+    tx: DrizzleTransaction,
+    id: string,
+    firmId: string,
+    data: Partial<NewKarigarIssue>
+  ): void {
     const conn = getDb(tx);
     conn
       .update(karigarIssues)
@@ -101,61 +192,8 @@ export const karigarFlowRepository = {
       .run();
   },
 
-  listIssuesByFirm(first: DrizzleTransaction | string, second?: string): any {
-    if (typeof first === 'string') {
-      const firmId = first;
-      const conn = getDb();
-      return (
-        conn
-          .select()
-          .from(karigarIssues)
-          .where(eq(karigarIssues.firmId, firmId))
-          .orderBy(desc(karigarIssues.createdAt))
-          .all() || []
-      );
-    }
-
-    const tx = first as DrizzleTransaction;
-    const firmId = second!;
-    const conn = getDb(tx);
-    return (
-      conn
-        .select()
-        .from(karigarIssues)
-        .where(eq(karigarIssues.firmId, firmId))
-        .orderBy(desc(karigarIssues.createdAt))
-        .all() || []
-    );
-  },
-
-  listIssuesByKarigar(first: DrizzleTransaction | string, second: string, third?: string): any {
-    if (typeof first === 'string') {
-      const firmId = first;
-      const karigarId = second;
-      const conn = getDb();
-      return (
-        conn
-          .select()
-          .from(karigarIssues)
-          .where(and(eq(karigarIssues.firmId, firmId), eq(karigarIssues.karigarId, karigarId)))
-          .orderBy(desc(karigarIssues.createdAt))
-          .all() || []
-      );
-    }
-
-    const tx = first as DrizzleTransaction;
-    const firmId = second;
-    const karigarId = third!;
-    const conn = getDb(tx);
-    return (
-      conn
-        .select()
-        .from(karigarIssues)
-        .where(and(eq(karigarIssues.firmId, firmId), eq(karigarIssues.karigarId, karigarId)))
-        .orderBy(desc(karigarIssues.createdAt))
-        .all() || []
-    );
-  },
+  listIssuesByFirm,
+  listIssuesByKarigar,
 
   /**
    * Phase 3 STEP 0 Handoff Seam (FIX-PARTY-COUNT-1):
@@ -199,76 +237,22 @@ export const karigarFlowRepository = {
       .get() as KarigarReturn;
   },
 
-  getReturnsByIssueId(first: DrizzleTransaction | string, second?: string): any {
-    if (typeof first === 'string') {
-      const issueId = first;
-      const conn = getDb();
-      return (
-        conn
-          .select()
-          .from(karigarReturns)
-          .where(eq(karigarReturns.issueId, issueId))
-          .orderBy(desc(karigarReturns.createdAt))
-          .all() || []
-      );
-    }
-
-    const tx = first as DrizzleTransaction;
-    const issueId = second!;
-    const conn = getDb(tx);
-    return (
-      conn
-        .select()
-        .from(karigarReturns)
-        .where(eq(karigarReturns.issueId, issueId))
-        .orderBy(desc(karigarReturns.createdAt))
-        .all() || []
-    );
-  },
+  getReturnsByIssueId,
+  getReturnByItemId,
 
   /**
-   * GAP-KARIGAR-LOOP (v1.8):
-   * Counts karigar_returns across ALL issues for this karigar+lot lifetime within firm.
-   * Query: SELECT COUNT(*) FROM karigar_returns kr JOIN karigar_issues ki ON kr.issue_id = ki.id
-   *        WHERE ki.karigar_id = ? AND ki.source_lot_id = ? AND ki.firm_id = ?
+   * STEP 9 step 4 (v1.35): closedFine = SUM(returned fine + wastageMg) over an issue.
+   * Used inside recordKarigarReturn() transaction to decide CLOSED vs PARTIAL_RETURN.
    */
-  countLifetimeReturns(
-    first: DrizzleTransaction | string,
-    second: string,
-    third?: string,
-    fourth?: string
-  ): number {
-    let conn: any;
-    let karigarId: string;
-    let sourceLotId: string;
-    let firmId: string;
-
-    if (typeof first === 'string') {
-      conn = getDb();
-      karigarId = first;
-      sourceLotId = second;
-      firmId = third!;
-    } else {
-      conn = getDb(first);
-      karigarId = second;
-      sourceLotId = third!;
-      firmId = fourth!;
-    }
-
-    const rows = conn
-      .select({ count: sql<number>`count(*)` })
+  sumClosedFineForIssueTx(tx: DrizzleTransaction, issueId: string): number {
+    const conn = getDb(tx);
+    const row = conn
+      .select({
+        total: sql<number>`COALESCE(SUM(${karigarReturns.fineWeightMg} + ${karigarReturns.wastageMg}), 0)`,
+      })
       .from(karigarReturns)
-      .innerJoin(karigarIssues, eq(karigarReturns.issueId, karigarIssues.id))
-      .where(
-        and(
-          eq(karigarIssues.karigarId, karigarId),
-          eq(karigarIssues.sourceLotId, sourceLotId),
-          eq(karigarIssues.firmId, firmId)
-        )
-      )
-      .all();
-
-    const countVal = rows?.[0]?.count ?? 0;
-    return Number(countVal);
+      .where(eq(karigarReturns.issueId, issueId))
+      .get();
+    return Number(row?.total ?? 0);
   },
 };

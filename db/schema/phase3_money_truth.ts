@@ -110,9 +110,7 @@ export const suppliers = sqliteTable(
 // =============================================================================
 // TABLE: karigar (Step 3 — Karigar Master)
 // Independent party entity with cross-FY dual ledger (GOLD & SILVER separate).
-// NOTE: allowedWastagePct / wastageType / wastageFixedMg are added at SQL level
-// by Phase 4 migration 0006_phase4_gold_intelligence.sql (P4-M5) and preserved
-// here for Phase 4 TypeScript compatibility; excluded from KARIGAR_EDITABLE.
+// Wastage % & charges are stored per return on Phase 4 karigar_returns (FIX-P4-WASTAGE-2).
 // =============================================================================
 
 export const karigar = sqliteTable(
@@ -129,11 +127,6 @@ export const karigar = sqliteTable(
     bankName: text('bank_name'),
     bankAccount: text('bank_account'),
     ifsc: text('ifsc'),
-    allowedWastagePct: real('allowed_wastage_pct').notNull().default(0.0),
-    wastageType: text('wastage_type', { enum: ['PERCENT', 'FIXED_MG'] })
-      .notNull()
-      .default('PERCENT'),
-    wastageFixedMg: integer('wastage_fixed_mg'),
     isArchived: integer('is_archived').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),

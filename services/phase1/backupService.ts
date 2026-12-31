@@ -41,9 +41,14 @@ export type RestoreHandler = {
   clear: (tx: any) => void;
   restore: (tx: any, payload: Record<string, any>) => void;
 };
+export type RestoreWarningProvider = (
+  schemaVersion: number,
+  currentMaxSchema: number
+) => string | null | undefined;
 
 const backupExporters = new Map<string, BackupExporter>();
 const restoreHandlers = new Map<string, RestoreHandler>();
+const restoreWarningProviders = new Map<string, RestoreWarningProvider>();
 
 export function registerBackupExporter(id: string, exporter: BackupExporter): void {
   backupExporters.set(id, exporter);
@@ -53,12 +58,27 @@ export function registerRestoreHandler(id: string, handler: RestoreHandler): voi
   restoreHandlers.set(id, handler);
 }
 
+export function registerRestoreWarningProvider(
+  id: string,
+  provider: RestoreWarningProvider
+): void {
+  restoreWarningProviders.set(id, provider);
+}
+
 export function getBackupExporters(): Map<string, BackupExporter> {
   return backupExporters;
 }
 
 export function getRestoreHandlers(): Map<string, RestoreHandler> {
   return restoreHandlers;
+}
+
+export function getRestoreWarningProviders(): Map<string, RestoreWarningProvider> {
+  return restoreWarningProviders;
+}
+
+function toSnakeCaseKey(key: string): string {
+  return key.replace(/[A-Z]/g, (ch) => `_${ch.toLowerCase()}`);
 }
 
 export interface BackupResult {
@@ -132,6 +152,36 @@ export async function getOrCreateSafFolder(parentUri: string, name: string): Pro
   return await StorageAccessFramework.makeDirectoryAsync(parentUri, name);
 }
 
+export function exportPhase1Data(tx: any): {
+  firms: (typeof firms.$inferSelect)[];
+  financialYears: (typeof financialYears.$inferSelect)[];
+  settings: (typeof appSettings.$inferSelect)[];
+  auditLogs: (typeof auditLogs.$inferSelect)[];
+  bisLogos: (typeof bisLogos.$inferSelect)[];
+  safeModeState: typeof safeModeState.$inferSelect;
+  writerLeases: any[];
+} {
+  const firmsRows = tx.select().from(firms).all();
+  const financialYearsRows = tx.select().from(financialYears).all();
+  const settingsRows = tx.select().from(appSettings).all();
+  const auditLogsRows = tx.select().from(auditLogs).all();
+  const safeModeStateRows = tx.select().from(safeModeState).all();
+  const bisLogosRows = tx.select().from(bisLogos).all();
+
+  return {
+    firms: firmsRows,
+    financialYears: financialYearsRows,
+    settings: settingsRows,
+    auditLogs: auditLogsRows,
+    bisLogos: bisLogosRows,
+    safeModeState:
+      safeModeStateRows.length > 0
+        ? safeModeStateRows[0]
+        : { id: 1, isActive: 0, reason: null, activatedAt: null, clearedAt: null },
+    writerLeases: [],
+  };
+}
+
 export async function createBackup(
   password?: string,
   opts: BackupOptions = {}
@@ -154,25 +204,7 @@ export async function createBackup(
   try {
     // 1. Synchronous JSI transaction callback DB reads (FIX-V717-1, FIX-V740-8)
     const payload = safeTransaction((tx) => {
-      const firmsRows = tx.select().from(firms).all();
-      const financialYearsRows = tx.select().from(financialYears).all();
-      const settingsRows = tx.select().from(appSettings).all();
-      const auditLogsRows = tx.select().from(auditLogs).all();
-      const safeModeStateRows = tx.select().from(safeModeState).all();
-      const bisLogosRows = tx.select().from(bisLogos).all();
-
-      const corePayload: Record<string, any> = {
-        firms: firmsRows,
-        financialYears: financialYearsRows,
-        settings: settingsRows,
-        auditLogs: auditLogsRows,
-        bisLogos: bisLogosRows,
-        safeModeState:
-          safeModeStateRows.length > 0
-            ? safeModeStateRows[0]
-            : { id: 1, isActive: 0, reason: null, activatedAt: null, clearedAt: null },
-        writerLeases: [],
-      };
+      const corePayload: Record<string, any> = exportPhase1Data(tx);
 
       // Collect registered extension data (Phase 2–4 tables)
       for (const [id, exporter] of backupExporters.entries()) {
@@ -228,7 +260,7 @@ export async function createBackup(
     const effectiveSchemaVersion = BACKUP_SCHEMA_VERSION ?? SCHEMA_VERSION;
 
     const tables: Record<string, any[]> = {
-      // Phase 1
+      // Phase 1 core tables only
       firms: payload.firms ?? [],
       financial_years: payload.financialYears ?? payload.financial_years ?? [],
       audit_log: payload.auditLogs ?? payload.audit_log ?? [],
@@ -238,62 +270,32 @@ export async function createBackup(
           : [payload.safeModeState]
         : [],
       settings: payload.settings ?? [],
-
-      // Phase 2 (all 15 Phase 2 v2.62 tables + bisLogos)
-      categories: payload.categories ?? [],
-      designs: payload.designs ?? [],
-      stones: payload.stones ?? [],
-      designPurityThresholds: payload.designPurityThresholds ?? [],
-      designCategoryMap: payload.designCategoryMap ?? [],
-      gemstoneLots: payload.gemstoneLots ?? [],
-      hsnCodes: payload.hsnCodes ?? [],
-      items: payload.items ?? [],
-      looseStockLots: payload.looseStockLots ?? [],
-      looseStockEvents: payload.looseStockEvents ?? [],
-      itemEvents: payload.itemEvents ?? [],
-      oldMetalLots: payload.oldMetalLots ?? payload.oldGoldLots ?? [],
-      urdPurchases: payload.urdPurchases ?? [],
-      fineStockMovements: payload.fineStockMovements ?? [],
-      sequenceCounters: payload.sequenceCounters ?? [],
       bisLogos: payload.bisLogos ?? [],
-
-      // Phase 3 (all Phase 3 v5.80 tables including rate_engine_config & bookings)
-      customers: payload.customers ?? [],
-      suppliers: payload.suppliers ?? [],
-      karigar: payload.karigars ?? payload.karigar ?? [],
-      karigar_ledger: payload.karigar_ledger ?? payload.karigarLedger ?? [],
-      bank_accounts: payload.bank_accounts ?? payload.bankAccounts ?? [],
-      invoice_number_config: payload.invoice_number_config ?? payload.invoiceNumberConfig ?? [],
-      rate_engine_config: payload.rate_engine_config ?? payload.rateEngineConfig ?? [],
-      metal_bookings: payload.metal_bookings ?? payload.metalBookings ?? [],
-      metal_booking_events: payload.metal_booking_events ?? payload.metalBookingEvents ?? [],
-      tax_groups: payload.tax_groups ?? payload.taxGroups ?? [],
-      tax_rates: payload.tax_rates ?? payload.taxRates ?? [],
-      tax_group_components: payload.tax_group_components ?? payload.taxGroupComponents ?? [],
-      sale_invoices: payload.sale_invoices ?? payload.saleInvoices ?? [],
-      sale_invoice_items: payload.sale_invoice_items ?? payload.saleInvoiceItems ?? [],
-      purchase_invoices: payload.purchase_invoices ?? payload.purchaseInvoices ?? [],
-      purchase_invoice_items: payload.purchase_invoice_items ?? payload.purchaseInvoiceItems ?? [],
-      payments: payload.payments ?? [],
-      ledger_entries: payload.ledger_entries ?? payload.ledgerEntries ?? [],
-      credit_notes: payload.credit_notes ?? payload.creditNotes ?? [],
-      debit_notes: payload.debit_notes ?? payload.debitNotes ?? [],
-      migration_log: payload.migration_log ?? payload.migrationLog ?? [],
-      invoice_print_settings: payload.invoice_print_settings ?? payload.invoicePrintSettings ?? [],
-      estimate_invoices: payload.estimate_invoices ?? payload.estimateInvoices ?? [],
-      estimate_items: payload.estimate_items ?? payload.estimateItems ?? [],
-      supplier_metal_payments:
-        payload.supplier_metal_payments ?? payload.supplierMetalPayments ?? [],
-
-      // Phase 4
-      refinery_batches: payload.refinery_batches ?? payload.refineryBatches ?? [],
-      refinery_batch_lots: payload.refinery_batch_lots ?? payload.refineryBatchLots ?? [],
-      refinery_output_lots: payload.refinery_output_lots ?? payload.refineryOutputLots ?? [],
-      melt_batches: payload.melt_batches ?? payload.meltBatches ?? [],
-      melt_batch_inputs: payload.melt_batch_inputs ?? payload.meltBatchInputs ?? [],
-      karigar_issues: payload.karigar_issues ?? payload.karigarIssues ?? [],
-      karigar_returns: payload.karigar_returns ?? payload.karigarReturns ?? [],
     };
+
+    // Dynamically mirror all registered Phase 2+ exporter arrays (both camelCase & snake_case)
+    // so new phases never require edits to Phase 1 backupService.ts.
+    const phase1CoreKeys = new Set([
+      'firms',
+      'financialYears',
+      'financial_years',
+      'settings',
+      'auditLogs',
+      'audit_log',
+      'safeModeState',
+      'safe_mode_state',
+      'bisLogos',
+      'writerLeases',
+      'tables',
+    ]);
+    for (const [key, value] of Object.entries(payload)) {
+      if (phase1CoreKeys.has(key) || !Array.isArray(value)) continue;
+      tables[key] = value;
+      const snakeKey = toSnakeCaseKey(key);
+      if (snakeKey !== key && tables[snakeKey] === undefined) {
+        tables[snakeKey] = value;
+      }
+    }
 
     const firmId = payload.firms?.[0]?.id ?? null;
 

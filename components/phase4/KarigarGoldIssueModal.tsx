@@ -1,13 +1,13 @@
 // components/phase4/KarigarGoldIssueModal.tsx
-// Implements KARIGAR LOT SELECTION CALL-SITE RULE (v1.5 — DOMAIN-FIX-1 v1.7):
-// Only lots where status = 'RECEIVED' AND metal_source = 'MELT_OUTPUT' can be issued to a karigar.
+// Phase 4 v1.38 — Karigar Fine Metal Issuance Modal (STEP 9 / D23 / FIX-P4-FINESTOCK-1)
+// Draws fine metal from Fine Stock by amount at 100% purity (no lot selection).
+// Enforces whole-mg UI conversion (FIX-P4-MGINPUT-1) and two-step balance verification (D9).
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
   Modal,
-  ScrollView,
   TouchableOpacity,
   TextInput,
   Alert,
@@ -15,14 +15,16 @@ import {
   StyleSheet,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
 import { karigarFlowService } from '@/services/phase4/karigarFlowService';
+import { metalFlowService } from '@/services/phase4/metalFlowService';
 import { formatWeightMg } from '@/utils/calculations';
 import { getThemeColors } from '@/constants/theme';
+import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
+import { now } from '@/utils/now';
 import type { Karigar } from '@/types/phase3/phase3.types';
-import type { OldMetalLot } from '@/types/phase2/phase2.types';
-import { Hammer, X, Sparkles, Scale, CheckSquare, Square } from 'lucide-react-native';
+import type { Phase4Metal } from '@/types/phase4/phase4.types';
+import { Hammer, X, Sparkles } from 'lucide-react-native';
 
 interface KarigarGoldIssueModalProps {
   visible: boolean;
@@ -43,92 +45,102 @@ export function KarigarGoldIssueModal({
   const colors = getThemeColors(activeTheme);
   const isDark = activeTheme === 'dark';
 
-  const [lots, setLots] = useState<OldMetalLot[]>([]);
-  const [loadingLots, setLoadingLots] = useState(false);
-  const [selectedLot, setSelectedLot] = useState<OldMetalLot | null>(null);
+  const [selectedMetal, setSelectedMetal] = useState<Phase4Metal>('GOLD');
+  const [stockBalanceMg, setStockBalanceMg] = useState<number>(0);
+  const [loadingStock, setLoadingStock] = useState(false);
 
   const [issueWeightGrams, setIssueWeightGrams] = useState('');
-  const [issuePurityPct, setIssuePurityPct] = useState('99.50');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const loadStockBalance = useCallback(
+    async (metal: Phase4Metal) => {
+      if (!firmId) return;
+      setLoadingStock(true);
+      try {
+        const balance = await metalFlowService.getFineStockBalance(firmId, metal);
+        setStockBalanceMg(balance ?? 0);
+      } catch (e: unknown) {
+        Alert.alert('Load Error', getUserFriendlyErrorMessage(e));
+      } finally {
+        setLoadingStock(false);
+      }
+    },
+    [firmId]
+  );
+
   useEffect(() => {
     if (visible && firmId) {
-      loadLots();
-    } else {
-      setSelectedLot(null);
+      setSelectedMetal('GOLD');
       setIssueWeightGrams('');
       setNotes('');
+      void loadStockBalance('GOLD');
+    } else {
+      setIssueWeightGrams('');
+      setNotes('');
+      setStockBalanceMg(0);
     }
-  }, [visible, firmId]);
+  }, [visible, firmId, loadStockBalance]);
 
-  const loadLots = async () => {
-    setLoadingLots(true);
+  const handleSelectMetal = (metal: Phase4Metal) => {
     try {
-      // DOMAIN-FIX-1 (v1.7): returns ONLY lots with status='RECEIVED' and metalSource='MELT_OUTPUT'
-      const data = await oldMetalLotRepository.findAvailableForIssuance(firmId);
-      setLots(data || []);
-      if (data && data.length > 0) {
-        setSelectedLot(data[0]);
-        setIssueWeightGrams((data[0].grossWeightMg / 1000).toFixed(3));
-        setIssuePurityPct((data[0].purityPercent || 99.5).toString());
-      }
-    } catch (e: any) {
-      Alert.alert('Load Error', e.message || 'Could not load assayed gold lots.');
-    } finally {
-      setLoadingLots(false);
-    }
-  };
-
-  const handleSelectLot = (lot: OldMetalLot) => {
-    try { Haptics.selectionAsync(); } catch {}
-    setSelectedLot(lot);
-    setIssueWeightGrams((lot.grossWeightMg / 1000).toFixed(3));
-    setIssuePurityPct((lot.purityPercent || 99.5).toString());
+      Haptics.selectionAsync();
+    } catch {}
+    setSelectedMetal(metal);
+    void loadStockBalance(metal);
   };
 
   const handleSubmit = async () => {
-    if (!karigar || !selectedLot) {
-      Alert.alert('Selection Error', 'Please select an assayed MELT_OUTPUT gold lot.');
+    if (!karigar) {
+      Alert.alert('Selection Error', 'Please select a karigar.');
       return;
     }
 
     const parsedGrams = parseFloat(issueWeightGrams);
-    const parsedPurity = parseFloat(issuePurityPct);
-
-    if (isNaN(parsedGrams) || parsedGrams <= 0) {
-      Alert.alert('Invalid Weight', 'Please enter a valid weight in grams.');
+    if (Number.isNaN(parsedGrams) || parsedGrams <= 0) {
+      Alert.alert('Invalid Weight', 'Please enter a valid fine metal weight in grams.');
       return;
     }
 
-    const issuedGrossWeightMg = Math.round(parsedGrams * 1000);
-    if (issuedGrossWeightMg > selectedLot.grossWeightMg) {
-      Alert.alert('Weight Exceeds Lot', `Issued weight cannot exceed available lot weight of ${(selectedLot.grossWeightMg / 1000).toFixed(3)}g.`);
+    // FIX-P4-MGINPUT-1 (v1.37): convert grams to whole milligrams before calling service
+    const fineWeightMg = Math.round(parsedGrams * 1000);
+    if (fineWeightMg <= 0) {
+      Alert.alert('Invalid Weight', 'Issued weight must be at least 1 mg.');
+      return;
+    }
+
+    if (fineWeightMg > stockBalanceMg) {
+      Alert.alert(
+        'Insufficient Fine Stock',
+        `Issued weight (${formatWeightMg(fineWeightMg)}) exceeds available ${selectedMetal} fine stock (${formatWeightMg(stockBalanceMg)}).`
+      );
       return;
     }
 
     setIsSubmitting(true);
     try {
-      try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
-      await karigarFlowService.issueGoldToKarigar(
+      try {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } catch {}
+      await karigarFlowService.issueMetalToKarigar(
         {
           karigarId: karigar.id,
-          sourceLotId: selectedLot.id,
-          issuedGrossWeightMg,
-          issuedPurityPct: parsedPurity,
+          metal: selectedMetal,
+          fineWeightMg,
+          issueDate: now().slice(0, 10),
           ...(notes.trim() ? { notes: notes.trim() } : {}),
         },
         firmId
       );
 
       Alert.alert(
-        'Gold Issued',
-        `${parsedGrams.toFixed(3)}g gold issued to ${karigar.name}. Added to Karigar Ledger.`
+        'Fine Metal Issued',
+        `${formatWeightMg(fineWeightMg)} fine ${selectedMetal} issued to ${karigar.name}. Deducted from Fine Stock and added to Karigar Ledger.`
       );
       onSuccess();
       onClose();
-    } catch (e: any) {
-      Alert.alert('Issue Failed', e.message || 'Could not issue gold to karigar.');
+    } catch (e: unknown) {
+      Alert.alert('Issue Failed', getUserFriendlyErrorMessage(e));
     } finally {
       setIsSubmitting(false);
     }
@@ -142,7 +154,7 @@ export function KarigarGoldIssueModal({
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Hammer size={20} color="#10B981" />
               <Text style={[s.title, { color: colors.vjText }]}>
-                Issue Gold to {karigar?.name}
+                Issue Fine Metal to {karigar?.name}
               </Text>
             </View>
             <TouchableOpacity onPress={onClose}>
@@ -151,112 +163,141 @@ export function KarigarGoldIssueModal({
           </View>
 
           <Text style={[s.hint, { color: colors.vjText }]}>
-            DOMAIN-FIX-1: Only assayed MELT_OUTPUT bullion bars can be issued to artisans.
+            Fine metal is issued from Free Fine Stock at 100% purity. Any amount up to the available balance can be issued.
           </Text>
 
-          {loadingLots ? (
-            <View style={{ padding: 24, alignItems: 'center' }}>
-              <ActivityIndicator size="small" color={colors.vjAccent} />
-              <Text style={{ color: colors.vjText, marginTop: 8, fontSize: 12 }}>Loading assayed lots...</Text>
-            </View>
-          ) : lots.length === 0 ? (
-            <View style={{ padding: 20, alignItems: 'center' }}>
-              <Text style={{ color: '#EF4444', fontWeight: '700', textAlign: 'center' }}>
-                No MELT_OUTPUT lots available in vault!
+          {/* Metal Selector (GOLD / SILVER) */}
+          <View style={s.metalRow}>
+            {(['GOLD', 'SILVER'] as const).map((metal) => {
+              const active = selectedMetal === metal;
+              return (
+                <TouchableOpacity
+                  key={metal}
+                  onPress={() => handleSelectMetal(metal)}
+                  style={[
+                    s.metalChip,
+                    {
+                      backgroundColor: active
+                        ? colors.vjAccent
+                        : isDark
+                          ? 'rgba(255,255,255,0.06)'
+                          : 'rgba(0,0,0,0.05)',
+                      borderColor: active
+                        ? colors.vjAccent
+                        : isDark
+                          ? 'rgba(255,255,255,0.12)'
+                          : 'rgba(0,0,0,0.12)',
+                    },
+                  ]}
+                >
+                  <Text style={[s.metalChipText, { color: active ? colors.vjBg : colors.vjText }]}>
+                    {metal}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {/* Available Fine Stock Banner */}
+          <View
+            style={[
+              s.stockBanner,
+              {
+                backgroundColor: isDark ? 'rgba(16, 185, 129, 0.10)' : 'rgba(16, 185, 129, 0.08)',
+                borderColor: 'rgba(16, 185, 129, 0.30)',
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Sparkles size={15} color="#10B981" />
+              <Text style={[s.stockLabel, { color: colors.vjText }]}>
+                Available {selectedMetal} Fine Stock
               </Text>
-              <Text style={{ color: colors.vjText, opacity: 0.65, fontSize: 11, textAlign: 'center', marginTop: 4 }}>
-                Please run a Melt Batch first to convert customer scrap into assayed bars.
+            </View>
+            {loadingStock ? (
+              <ActivityIndicator size="small" color="#10B981" />
+            ) : (
+              <Text style={[s.stockValue, { color: stockBalanceMg > 0 ? '#10B981' : '#EF4444' }]}>
+                {formatWeightMg(stockBalanceMg)}
+              </Text>
+            )}
+          </View>
+
+          {!loadingStock && stockBalanceMg <= 0 ? (
+            <View style={{ paddingVertical: 14, alignItems: 'center' }}>
+              <Text style={{ color: '#EF4444', fontWeight: '700', textAlign: 'center', fontSize: 12.5 }}>
+                No {selectedMetal} fine stock available!
+              </Text>
+              <Text
+                style={{
+                  color: colors.vjText,
+                  opacity: 0.65,
+                  fontSize: 11,
+                  textAlign: 'center',
+                  marginTop: 4,
+                }}
+              >
+                Receive refined metal from a refinery batch, buy bullion into Fine Stock, or record Opening Fine Stock first.
               </Text>
             </View>
           ) : (
             <>
-              <Text style={[s.label, { color: colors.vjText, marginTop: 12 }]}>Select Assayed Lot</Text>
-              <ScrollView style={{ maxHeight: 150, marginVertical: 6 }}>
-                {lots.map((lot) => {
-                  const isSelected = selectedLot?.id === lot.id;
-                  return (
-                    <TouchableOpacity
-                      key={lot.id}
-                      onPress={() => handleSelectLot(lot)}
-                      style={[
-                        s.lotRow,
-                        {
-                          backgroundColor: isSelected
-                            ? isDark ? 'rgba(212, 175, 55, 0.15)' : 'rgba(16, 185, 129, 0.08)'
-                            : 'transparent',
-                          borderColor: isSelected ? '#10B981' : isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)',
-                        },
-                      ]}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        {isSelected ? <CheckSquare size={16} color="#10B981" /> : <Square size={16} color={colors.vjText} style={{ opacity: 0.4 }} />}
-                        <View>
-                          <Text style={[s.lotName, { color: colors.vjText }]}>Bar #{lot.id.slice(0, 8).toUpperCase()}</Text>
-                          <Text style={[s.lotSub, { color: colors.vjText }]}>
-                            {lot.purityPercent}% · Gross: {formatWeightMg(lot.grossWeightMg)}
-                          </Text>
-                        </View>
-                      </View>
-                      <Text style={[s.lotFine, { color: '#10B981' }]}>
-                        Fine: {formatWeightMg(lot.fineWeightMg)}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-
               <View style={{ gap: 10, marginVertical: 10 }}>
                 <View>
-                  <Text style={[s.label, { color: colors.vjText }]}>Issued Gross Weight (Grams)</Text>
+                  <Text style={[s.label, { color: colors.vjText }]}>
+                    Fine Weight to Issue (Grams · 100% Purity)
+                  </Text>
                   <TextInput
                     value={issueWeightGrams}
                     onChangeText={setIssueWeightGrams}
                     placeholder="e.g. 25.500"
                     placeholderTextColor="rgba(150, 150, 150, 0.6)"
                     keyboardType="decimal-pad"
-                    style={[s.input, { color: colors.vjText, borderColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)' }]}
+                    style={[
+                      s.input,
+                      {
+                        color: colors.vjText,
+                        borderColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)',
+                      },
+                    ]}
                   />
                 </View>
 
                 <View>
-                  <Text style={[s.label, { color: colors.vjText }]}>Issued Purity (%)</Text>
-                  <TextInput
-                    value={issuePurityPct}
-                    onChangeText={setIssuePurityPct}
-                    placeholder="e.g. 99.50"
-                    placeholderTextColor="rgba(150, 150, 150, 0.6)"
-                    keyboardType="decimal-pad"
-                    style={[s.input, { color: colors.vjText, borderColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)' }]}
-                  />
-                </View>
-
-                <View>
-                  <Text style={[s.label, { color: colors.vjText }]}>Notes / Job Work Instruction</Text>
+                  <Text style={[s.label, { color: colors.vjText }]}>
+                    Notes / Job Work Instruction (Optional)
+                  </Text>
                   <TextInput
                     value={notes}
                     onChangeText={setNotes}
                     placeholder="e.g. Making 2 Bangles 916"
                     placeholderTextColor="rgba(150, 150, 150, 0.6)"
-                    style={[s.input, { color: colors.vjText, borderColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)' }]}
+                    style={[
+                      s.input,
+                      {
+                        color: colors.vjText,
+                        borderColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)',
+                      },
+                    ]}
                   />
                 </View>
               </View>
 
               <TouchableOpacity
                 onPress={handleSubmit}
-                disabled={isSubmitting || !selectedLot}
+                disabled={isSubmitting || loadingStock || stockBalanceMg <= 0}
                 style={[
                   s.submitBtn,
                   {
                     backgroundColor: '#10B981',
-                    opacity: isSubmitting || !selectedLot ? 0.6 : 1,
+                    opacity: isSubmitting || loadingStock || stockBalanceMg <= 0 ? 0.6 : 1,
                   },
                 ]}
               >
                 {isSubmitting ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Text style={s.submitBtnText}>Confirm Gold Issuance</Text>
+                  <Text style={s.submitBtnText}>Confirm Fine {selectedMetal} Issuance</Text>
                 )}
               </TouchableOpacity>
             </>
@@ -266,6 +307,8 @@ export function KarigarGoldIssueModal({
     </Modal>
   );
 }
+
+export const KarigarMetalIssueModal = KarigarGoldIssueModal;
 
 const s = StyleSheet.create({
   overlay: {
@@ -289,44 +332,30 @@ const s = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 6,
   },
-  title: {
-    fontSize: 16,
-    fontWeight: '900',
+  title: { fontSize: 16, fontWeight: '900' },
+  hint: { fontSize: 11, fontWeight: '600', opacity: 0.65, lineHeight: 15 },
+  metalRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  metalChip: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
   },
-  hint: {
-    fontSize: 11,
-    fontWeight: '600',
-    opacity: 0.6,
-    lineHeight: 15,
-  },
-  label: {
-    fontSize: 11.5,
-    fontWeight: '700',
-    opacity: 0.8,
-    marginBottom: 4,
-  },
-  lotRow: {
+  metalChipText: { fontSize: 12, fontWeight: '800' },
+  stockBanner: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 9,
-    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
     borderWidth: 1,
-    marginBottom: 5,
+    marginTop: 10,
   },
-  lotName: {
-    fontSize: 12.5,
-    fontWeight: '800',
-  },
-  lotSub: {
-    fontSize: 10.5,
-    fontWeight: '600',
-    opacity: 0.6,
-  },
-  lotFine: {
-    fontSize: 12,
-    fontWeight: '900',
-  },
+  stockLabel: { fontSize: 12, fontWeight: '700' },
+  stockValue: { fontSize: 14, fontWeight: '900' },
+  label: { fontSize: 11.5, fontWeight: '700', opacity: 0.8, marginBottom: 4 },
   input: {
     borderWidth: 1,
     borderRadius: 10,
@@ -342,9 +371,5 @@ const s = StyleSheet.create({
     justifyContent: 'center',
     marginTop: 6,
   },
-  submitBtnText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '900',
-  },
+  submitBtnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '900' },
 });

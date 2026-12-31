@@ -6,6 +6,13 @@
 
 import { inventoryVerifyRepository } from '@/repositories/phase2/inventoryVerifyRepository';
 import { auditSequenceCounters } from '@/services/phase2/inventoryAuditService';
+import {
+  verifyService,
+  registerVerifyGlobalCheck,
+  registerVerifyFirmCheck,
+  getRegisteredVerifyCheckIds,
+  type VerifyFinding,
+} from '@/services/phase1/verifyService';
 import type { VerifyIssue } from '@/types/phase2/phase2.types';
 
 export const inventoryVerifyService = {
@@ -156,17 +163,29 @@ export const inventoryVerifyService = {
   },
 
   /**
+   * Runs Phase 2 global cross-firm inventory checks (e.g., global duplicate HUID).
+   */
+  async runGlobalInventoryChecks(): Promise<VerifyFinding[]> {
+    const dupHuids = await inventoryVerifyRepository.findGlobalDuplicateHuids();
+    return dupHuids.map((dup) => ({
+      severity: 'CRITICAL' as const,
+      check: 'DUPLICATE_HUID',
+      detail: `Duplicate HUID detected: '${dup.huid}' appears on ${dup.count} items across the database.`,
+    }));
+  },
+
+  /**
    * Universal verify entry point: runs Phase 1 core checks (adapted VerifyFinding[] -> VerifyIssue[])
-   * followed by Phase 2 inventory checks 1–8.
+   * followed by Phase 2 inventory checks 1–8 when not already executed via registered hooks.
    */
   async runVerify(
     firmId: string,
     options?: { includeCoreChecks?: boolean }
   ): Promise<VerifyIssue[]> {
     const issues: VerifyIssue[] = [];
+    const runCore = options?.includeCoreChecks !== false;
 
-    if (options?.includeCoreChecks !== false) {
-      const { verifyService } = require('@/services/phase1/verifyService');
+    if (runCore) {
       const p1Result = await verifyService.runVerify(firmId);
       for (const f of p1Result.findings) {
         if (f.severity === 'HEALTHY') continue;
@@ -178,12 +197,32 @@ export const inventoryVerifyService = {
       }
     }
 
-    const p2Issues = await this.runInventoryChecks(firmId);
-    issues.push(...p2Issues);
+    if (!runCore || !getRegisteredVerifyCheckIds().firm.includes('phase2_inventory')) {
+      const p2Issues = await this.runInventoryChecks(firmId);
+      issues.push(...p2Issues);
+    }
 
     return issues;
   },
 };
+
+registerVerifyGlobalCheck('phase2_global_huid', () =>
+  inventoryVerifyService.runGlobalInventoryChecks()
+);
+registerVerifyFirmCheck('phase2_inventory', async (firmId: string) => {
+  const p2Issues = await inventoryVerifyService.runInventoryChecks(firmId);
+  return p2Issues.map((issue) => ({
+    severity:
+      issue.severity === 'CRITICAL'
+        ? 'CRITICAL'
+        : issue.severity === 'WARNING'
+          ? 'WARNING'
+          : 'INFO',
+    check: issue.code,
+    detail: issue.message,
+    firmId,
+  }));
+});
 
 export const phase2VerifyService = inventoryVerifyService;
 export const runVerify = inventoryVerifyService.runVerify.bind(inventoryVerifyService);

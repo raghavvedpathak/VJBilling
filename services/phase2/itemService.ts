@@ -60,7 +60,7 @@ export function createItemTx(
   input: CreateItemInput,
   firmId: string,
   entryDate: string,
-  opts?: { bulkInsert?: boolean }
+  opts?: { bulkInsert?: boolean; initialStatus?: 'DRAFT' | 'AVAILABLE' }
 ): Item {
   const design = designRepository.getById(tx, input.designId, firmId);
   if (!design || design.firmId !== firmId) throw new Error(ERR.DESIGN_NOT_FOUND_OR_WRONG_FIRM);
@@ -127,6 +127,7 @@ export function createItemTx(
 
   const timestamp = now();
   const deviceId = getDeviceId();
+  const initialStatus: StockStatus = opts?.initialStatus ?? 'DRAFT';
 
   const item = itemRepository.insert(tx, {
     id: Crypto.randomUUID(),
@@ -160,7 +161,7 @@ export function createItemTx(
     huid: cleanHuid,
     metalSource: input.metalSource ?? 'SUPPLIER_PURCHASE',
     barcodeReprintRequired: 0,
-    status: 'DRAFT', // FIX-PURCHASE-DRAFT-1 (v2.41): purchase auto-stock also lands as DRAFT
+    status: initialStatus, // FIX-PURCHASE-DRAFT-1: purchase defaults to DRAFT; Phase 4 karigar returns pass AVAILABLE
     createdAt: `${entryDate}T${timestamp.split('T')[1]}`,
     updatedAt: timestamp,
   });

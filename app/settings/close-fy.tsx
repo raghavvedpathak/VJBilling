@@ -19,9 +19,7 @@ import { fyInventoryService } from '@/services/phase2/fyInventoryService';
 import { backupService } from '@/services/phase1/backupService';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { formatDate } from '@/utils/formatDate';
-import '@/services/phase2/inventoryBackupService';
-import '@/services/phase3/billingBackupService';
-import '@/services/phase4/goldIntelligenceBackupService';
+import '@/services/centralBackupService';
 import {
   Lock,
   ShieldAlert,

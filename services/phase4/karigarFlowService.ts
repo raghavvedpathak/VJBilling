@@ -1,605 +1,829 @@
 // services/phase4/karigarFlowService.ts
-// Phase 4: Gold Intelligence — Karigar Flow Services
-// Implements:
-// - issueGoldToKarigar (DOMAIN-FIX-1 v1.7, FIX-ISSUE-WEIGHT v1.8, GAP-KARIGAR-LOOP v1.8, ISSUANCE-FINE-WEIGHT v1.9)
-// - recordKarigarReturn (FIX-RETURN-TYPE v1.8, DECIMAL-FIX, WASTAGE-FIX v1.6)
-// - recordLabourInGold (D2, P3-FIX-5 no-multiply rule, weightMg is fine mg)
-// - reverseKarigarIssue (P3-FIX-3 build blocker, FIX-P4-SANITIZE-1, ALIGN-FIX-2)
+// Phase 4: Metal Intelligence Layer v1.38 — Karigar Flow Service
+// Enforces: FIX-P4-SYNC-1, FIX-P4-SAFETX-1, ESLINT-DECIMAL, G41, D1, D2, D5, D6, D23, D25,
+//           FIX-P4-FINESTOCK-1, FIX-P4-KARIGAR100-1, FIX-P4-KRETURNITEM-1, FIX-P4-WASTAGE-2,
+//           CHARGES-1, FIX-P4-MGINPUT-1, FIX-P4-LABOURPAYABLE-1, FIX-P4-REVSETTLE-1,
+//           FIX-P4-REVERSEEVENT-1, FIX-P4-SANITIZE-1, FIX-P4-KBAL-1, FIX-P4-FYCREDIT-1
 
 import Decimal from 'decimal.js';
-import db, { db as dbNamed } from '@/db/client';
+import * as Crypto from 'expo-crypto';
+import { eq, and, inArray } from 'drizzle-orm';
+import { safeTransaction } from '@/db/safeTransaction';
+import { karigarLedger } from '@/db/schema/phase3_money_truth';
 import { ERR } from '@/constants/errorCodes';
 import { now } from '@/utils/now';
 import { sanitizeText } from '@/utils/sanitize';
+import { resolveFineWeightMg } from '@/utils/purity.constants';
 import { karigarFlowRepository } from '@/repositories/phase4/karigarFlowRepository';
-import { oldMetalLotRepository } from '@/repositories/phase2/oldMetalLotRepository';
+import { itemRepository } from '@/repositories/phase2/itemRepository';
 import { karigarLedgerRepository } from '@/repositories/phase3/karigarLedgerRepository';
 import { karigarMasterRepository } from '@/repositories/phase3/karigarMasterRepository';
-import { itemEventRepository } from '@/repositories/phase2/itemEventRepository';
 import { auditRepository } from '@/repositories/phase1/auditRepository';
 import { leaseService } from '@/services/phase1/leaseService';
 import { safeModeService } from '@/services/phase1/safeModeService';
+import { fyService } from '@/services/phase1/fyService';
+import { fineStockService } from '@/services/phase2/fineStockService';
+import { itemService } from '@/services/phase2/itemService';
+import type { DrizzleTransaction } from '@/types/phase2/phase2.types';
 import type {
+  Phase4Metal,
   KarigarIssue,
-  IssueGoldInput,
+  KarigarReturn,
+  IssueMetalInput,
+  ReturnTerms,
   ReturnInput,
   KarigarReturnResult,
+  KarigarMetalBalance,
 } from '@/types/phase4/phase4.types';
 
-function getSafeDeviceId(): string {
-  try {
-    const { getDeviceId } = require('@/utils/deviceId');
-    return getDeviceId();
-  } catch {
-    return 'DEV-DEVICE-ID';
-  }
+function isPositiveWholeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
-async function executeTransaction<T>(
-  callback: (tx: any) => Promise<T> | T,
-  customTx?: any
-): Promise<T> {
-  if (customTx) {
-    return callback(customTx);
+function isNonNegativeWholeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function extractId(result: string | { id: string }): string {
+  return typeof result === 'string' ? result : result.id;
+}
+
+function validateReturnTerms(terms: ReturnTerms): {
+  wastagePct: number;
+  makingChargesPaise: number;
+  castingChargesPaise: number;
+  stoneChargesPaise: number;
+} {
+  const wastagePct = terms.wastagePct ?? 0;
+  if (
+    typeof wastagePct !== 'number' ||
+    !Number.isFinite(wastagePct) ||
+    wastagePct < 0 ||
+    wastagePct > 100
+  ) {
+    throw new Error(ERR.KARIGAR_WASTAGE_INVALID);
   }
-  const targetDb = dbNamed || db;
-  if (typeof (targetDb as any).transaction === 'function') {
-    return (targetDb as any).transaction(callback);
+
+  const makingChargesPaise = terms.makingChargesPaise ?? 0;
+  const castingChargesPaise = terms.castingChargesPaise ?? 0;
+  const stoneChargesPaise = terms.stoneChargesPaise ?? 0;
+
+  if (
+    !isNonNegativeWholeInt(makingChargesPaise) ||
+    !isNonNegativeWholeInt(castingChargesPaise) ||
+    !isNonNegativeWholeInt(stoneChargesPaise)
+  ) {
+    throw new Error(ERR.KARIGAR_CHARGE_INVALID);
   }
-  return callback(targetDb);
+
+  return {
+    wastagePct,
+    makingChargesPaise,
+    castingChargesPaise,
+    stoneChargesPaise,
+  };
+}
+
+function computeWastageMg(netWeightMg: number, wastagePct: number): number {
+  if (wastagePct <= 0) return 0;
+  return new Decimal(netWeightMg)
+    .times(wastagePct)
+    .dividedBy(100)
+    .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+    .toNumber();
 }
 
 export const karigarFlowService = {
   /**
-   * Issues gold lot to karigar.
-   *
-   * Guards:
-   * - assertNoActiveLease() + assertNotInSafeMode()
-   * - Validate input.issuedGrossWeightMg > 0 (KARIGAR_ISSUE_WEIGHT_INVALID)
-   * - Validate sourceLot.status === 'RECEIVED' AND sourceLot.firmId === firmId
-   * - DOMAIN-FIX-1 (v1.7): sourceLot.metalSource === 'MELT_OUTPUT' (INVALID_LOT_SOURCE)
-   * - FIX-ISSUE-WEIGHT (v1.8): input.issuedGrossWeightMg <= sourceLot.grossWeightMg (KARIGAR_ISSUE_EXCEEDS_LOT)
-   * - GAP-KARIGAR-LOOP (v1.8): lifetime returns for karigar+lot < 3 (KARIGAR_LOOP_LIMIT_EXCEEDED)
-   *
-   * Transaction:
-   * 1. Compute issuedFineWeightMg via Decimal (ISSUANCE-FINE-WEIGHT v1.9)
-   * 2. Insert karigar_issues row (status = 'ISSUED')
-   * 3. Append karigar_ledger: type = 'METAL_OUT', weightMg = gross, purityPct = issuedPurityPct
-   * 4. Update old_metal_lots.status -> 'ISSUED_TO_KARIGAR'
-   * 5. Audit: KARIGAR_GOLD_ISSUED (live tx — G41)
+   * STEP 9 — ISSUE METAL TO KARIGAR (FIX-P4-FINESTOCK-1 / D23 / FIX-P4-KARIGAR100-1)
+   * Draws fine metal from fine_stock_movements by amount (no source lot).
+   * Purity is 100, so issuedGrossWeightMg = issuedFineWeightMg = fineWeightMg.
    */
-  async issueGoldToKarigar(
-    input: IssueGoldInput,
-    firmId: string,
-    tx?: any
+  async issueMetalToKarigar(
+    input: IssueMetalInput,
+    firmId: string
   ): Promise<KarigarIssue> {
-    // Guards
-    leaseService.assertNoActiveLease();
+    await leaseService.assertNoActiveLease();
     safeModeService.assertNotInSafeMode();
 
-    if (!firmId) {
-      throw new Error(`${ERR.FIRM_ID_REQUIRED}: firmId is required`);
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!input.karigarId) throw new Error(ERR.KARIGAR_NOT_FOUND);
+    if (input.metal !== 'GOLD' && input.metal !== 'SILVER') {
+      throw new Error(ERR.OLD_METAL_TYPE_INVALID);
+    }
+    if (!isPositiveWholeInt(input.fineWeightMg)) {
+      throw new Error(ERR.KARIGAR_ISSUE_WEIGHT_INVALID);
     }
 
-    if (!input.karigarId) {
-      throw new Error(`${ERR.KARIGAR_NOT_FOUND}: karigarId is required`);
+    const issueDate = input.issueDate || now().slice(0, 10);
+    const today = now().slice(0, 10);
+    if (issueDate > today) {
+      throw new Error(ERR.ENTRY_DATE_IN_FUTURE);
     }
 
-    if (!input.sourceLotId) {
-      throw new Error(`${ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM}: sourceLotId is required`);
-    }
+    const sanitizedNotes = input.notes ? sanitizeText(input.notes) : null;
+    const fyId = await fyService.resolveTransactionFyId(firmId, issueDate);
 
-    // FIX-ISSUE-WEIGHT v1.8: weight guards
-    if (!input.issuedGrossWeightMg || input.issuedGrossWeightMg <= 0) {
-      throw new Error(
-        `${ERR.KARIGAR_ISSUE_WEIGHT_INVALID}: issuedGrossWeightMg must be greater than 0`
-      );
-    }
-
-    if (
-      input.issuedPurityPct === undefined ||
-      input.issuedPurityPct <= 0 ||
-      input.issuedPurityPct > 100
-    ) {
-      throw new Error(
-        `${ERR.ITEM_PURITY_PERCENT_INVALID}: issuedPurityPct must be between 0 and 100`
-      );
-    }
-
-    return executeTransaction(async (conn) => {
-      // In-tx atomic re-validation against race conditions
-      const sourceLot = oldMetalLotRepository.getById(conn, input.sourceLotId, firmId);
-      if (!sourceLot || sourceLot.firmId !== firmId) {
-        throw new Error(
-          `${ERR.ITEM_NOT_FOUND_OR_WRONG_FIRM}: Lot ${input.sourceLotId} not found or firm mismatch`
-        );
+    return safeTransaction((tx) => {
+      // Validate karigar exists and belongs to this firm
+      const karigarRecord = karigarMasterRepository.findById(tx, firmId, input.karigarId);
+      if (!karigarRecord || karigarRecord.firmId !== firmId) {
+        throw new Error(ERR.KARIGAR_NOT_FOUND);
       }
 
-      if (sourceLot.status !== 'RECEIVED') {
-        throw new Error(
-          `${ERR.INVALID_TRANSITION}: Lot status must be RECEIVED, got ${sourceLot.status}`
-        );
-      }
+      const issueId = Crypto.randomUUID();
 
-      // DOMAIN-FIX-1 (v1.7): Raw old metal (CUSTOMER) MUST NOT be issued to karigar.
-      // Karigar receives assayed fine gold only (MELT_OUTPUT).
-      if (sourceLot.metalSource !== 'MELT_OUTPUT') {
-        throw new Error(
-          `${ERR.INVALID_LOT_SOURCE}: Only MELT_OUTPUT lots may be issued to karigar. Melt raw gold first.`
-        );
-      }
+      // 1. Atomic fine-stock OUT (throws FINE_STOCK_INSUFFICIENT if over balance — D23 / D9)
+      const movementRes = fineStockService.recordOutTx(tx, {
+        firmId,
+        metal: input.metal,
+        fineWeightMg: input.fineWeightMg,
+        movementType: 'ISSUED_TO_KARIGAR',
+        movementDate: issueDate,
+        refType: 'KARIGAR_ISSUE',
+        refId: issueId,
+      });
+      const fineStockMovementId = extractId(movementRes);
 
-      // FIX-ISSUE-WEIGHT v1.8: weight exceeds lot
-      if (input.issuedGrossWeightMg > sourceLot.grossWeightMg) {
-        throw new Error(
-          `${ERR.KARIGAR_ISSUE_EXCEEDS_LOT}: Issued gross weight (${input.issuedGrossWeightMg} mg) exceeds lot gross weight (${sourceLot.grossWeightMg} mg)`
-        );
-      }
-
-      // GAP-KARIGAR-LOOP v1.8: loop guard across ALL issues for this karigar+lot lifetime
-      const lifetimeReturns = karigarFlowRepository.countLifetimeReturns(
-        conn,
-        input.karigarId,
-        input.sourceLotId,
-        firmId
-      );
-      if (lifetimeReturns >= 3) {
-        throw new Error(
-          `${ERR.KARIGAR_LOOP_LIMIT_EXCEEDED}: Karigar has returned this lot 3 or more times total (${lifetimeReturns})`
-        );
-      }
-
-      // ISSUANCE-FINE-WEIGHT v1.9: compute issuedFineWeightMg explicitly before insert
-      const issuedFineWeightMg = new Decimal(input.issuedGrossWeightMg)
-        .times(input.issuedPurityPct)
-        .dividedBy(100)
-        .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
-        .toNumber();
-
-      const issueDate = input.issueDate || now().slice(0, 10);
-
-      // 1. Insert karigar_issues row
-      const issue = karigarFlowRepository.insertIssue(conn, {
+      // 2. Insert karigar_issues (sourceLotId NULL; issuedPurityPct = 100)
+      const issue = karigarFlowRepository.insertIssue(tx, {
+        id: issueId,
         firmId,
         karigarId: input.karigarId,
-        sourceLotId: input.sourceLotId,
-        issuedGrossWeightMg: input.issuedGrossWeightMg,
-        issuedPurityPct: input.issuedPurityPct,
-        issuedFineWeightMg,
+        metal: input.metal,
+        sourceLotId: null,
+        issuedGrossWeightMg: input.fineWeightMg,
+        issuedPurityPct: 100,
+        issuedFineWeightMg: input.fineWeightMg,
+        fineStockMovementId,
         status: 'ISSUED',
         issueDate,
       });
 
-      // 2. Append karigar_ledger: type = METAL_OUT, gross weight stored
-      const issueMetal = sourceLot.metal === 'SILVER' ? 'SILVER' : 'GOLD';
-      karigarLedgerRepository.insert(conn, {
+      // 3. Append karigar_ledger METAL_OUT (GROSS = fine at purity 100; FY-scoped — D6)
+      karigarLedgerRepository.insert(tx, {
         firmId,
+        fyId,
         karigarId: input.karigarId,
         type: 'METAL_OUT',
-        metal: issueMetal,
-        weightMg: input.issuedGrossWeightMg, // GROSS — purity applied at query time via CASE WHEN
-        purityPct: input.issuedPurityPct,
+        metal: input.metal,
+        weightMg: input.fineWeightMg,
+        purityPct: 100,
         linkedEntityId: issue.id,
-        notes: input.notes || null,
+        notes: sanitizedNotes,
       });
 
-      // 3. Update old_metal_lots.status -> ISSUED_TO_KARIGAR
-      oldMetalLotRepository.updateStatus(conn, input.sourceLotId, firmId, 'ISSUED_TO_KARIGAR');
-
-      // 4. Audit: KARIGAR_GOLD_ISSUED (live tx — G41)
-      auditRepository.log(conn, {
-        eventType: 'KARIGAR_GOLD_ISSUED',
+      // 4. Audit: KARIGAR_METAL_ISSUED (live tx — G41)
+      auditRepository.log(tx, {
+        eventType: 'KARIGAR_METAL_ISSUED',
         firmId,
         entityId: issue.id,
         payload: {
-          issueId: issue.id,
           karigarId: input.karigarId,
-          sourceLotId: input.sourceLotId,
-          issuedGrossWeightMg: input.issuedGrossWeightMg,
-          issuedPurityPct: input.issuedPurityPct,
-          issuedFineWeightMg,
+          metal: input.metal,
+          fineWeightMg: input.fineWeightMg,
+          fineStockMovementId,
         },
       });
 
       return issue;
-    }, tx);
+    });
   },
 
   /**
-   * Records a return (partial or full) from karigar for an issue.
-   *
-   * FIX-RETURN-TYPE v1.8: returns Promise<KarigarReturnResult>
-   * interface KarigarReturnResult { wasteExceeded: boolean; excessMg: number; }
-   *
-   * Guards:
-   * - assertNoActiveLease() + assertNotInSafeMode()
-   * - Pre: issue.status === 'ISSUED' | 'PARTIAL_RETURN'
-   * - DECIMAL-FIX: fineWeightMg = round(grossWeightMg * purityPct / 100)
-   * - WASTAGE-FIX: compute actualWastageMg and allowedWastageMg.
-   *   If actualWastageMg > allowedWastageMg: audit KARIGAR_WASTAGE_EXCEEDED, wasteExceeded = true
-   *
-   * Transaction:
-   * 1. Insert karigar_returns row
-   * 2. Append karigar_ledger: type = METAL_IN, weightMg = gross, purityPct = purityPct
-   * 3. If totalReturnedFine >= issuedFineWeightMg -> issue.status = CLOSED, else PARTIAL_RETURN
-   * 4. Audit: KARIGAR_RETURN_RECORDED (live tx — G41)
+   * STEP 9 — RECORD KARIGAR RETURN (FIX-P4-KRETURNITEM-1 / FIX-P4-WASTAGE-2 / CHARGES-1 / FIX-P4-MGINPUT-1)
+   * Books returned items (newly created via Phase 2 createItemTx(JOB_WORK_RETURN) or existing
+   * unbooked JOB_WORK_RETURN items) and/or loose fine metal into fine stock.
+   * Writes per-item LABOUR_IN_METAL for wastage and one LABOUR_PAYABLE for total charges > 0.
    */
   async recordKarigarReturn(
     issueId: string,
     input: ReturnInput,
-    firmId: string,
-    tx?: any
+    firmId: string
   ): Promise<KarigarReturnResult> {
-    // Guards
-    leaseService.assertNoActiveLease();
+    await leaseService.assertNoActiveLease();
     safeModeService.assertNotInSafeMode();
 
-    if (!firmId) {
-      throw new Error(`${ERR.FIRM_ID_REQUIRED}: firmId is required`);
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!issueId) throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
+
+    const newItems = input.newItems ?? [];
+    const existingItems = input.items ?? [];
+    const hasLooseFine = input.looseFineMg !== undefined && input.looseFineMg !== null;
+
+    if (newItems.length === 0 && existingItems.length === 0 && !hasLooseFine) {
+      throw new Error(ERR.KARIGAR_RETURN_EMPTY);
     }
 
-    if (!issueId) {
-      throw new Error(`${ERR.KARIGAR_ISSUE_NOT_FOUND}: issueId is required`);
+    // FIX-P4-MGINPUT-1 (v1.37) + FIX-P4-TEST-MG-1 (v1.38): whole integer mg > 0 required
+    if (hasLooseFine && !isPositiveWholeInt(input.looseFineMg)) {
+      throw new Error(ERR.KARIGAR_RETURN_WEIGHT_INVALID);
     }
 
-    if (!input.grossWeightMg || input.grossWeightMg <= 0) {
-      throw new Error(
-        `${ERR.KARIGAR_RETURN_WEIGHT_INVALID}: returnGrossWeightMg must be greater than 0`
-      );
-    }
-
-    if (
-      input.purityPct === undefined ||
-      input.purityPct <= 0 ||
-      input.purityPct > 100
-    ) {
-      throw new Error(
-        `${ERR.ITEM_PURITY_PERCENT_INVALID}: purityPct must be between 0 and 100`
-      );
-    }
-
-    return executeTransaction(async (conn) => {
-      const issue = karigarFlowRepository.getIssueById(conn, issueId, firmId);
-      if (!issue || issue.firmId !== firmId) {
-        throw new Error(
-          `${ERR.KARIGAR_ISSUE_NOT_FOUND}: Karigar issue ${issueId} not found or firm mismatch`
-        );
-      }
-
-      if (issue.status !== 'ISSUED' && issue.status !== 'PARTIAL_RETURN') {
-        throw new Error(
-          `${ERR.INVALID_KARIGAR_ISSUE_STATUS}: Issue status must be ISSUED or PARTIAL_RETURN, got ${issue.status}`
-        );
-      }
-
-      // DECIMAL-FIX
-      const returnFineWeightMg = new Decimal(input.grossWeightMg)
-        .times(input.purityPct)
-        .dividedBy(100)
-        .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
-        .toNumber();
-
-      const returnDate = input.returnDate || now().slice(0, 10);
-
-      // Prior returns
-      const priorReturns = karigarFlowRepository.getReturnsByIssueId(conn, issueId);
-      const priorFineMg = (priorReturns || []).reduce(
-        (sum: number, r: any) => sum + (r.fineWeightMg || 0),
-        0
-      );
-      const totalReturnedFine = priorFineMg + returnFineWeightMg;
-
-      // WASTAGE-FIX: resolve allowed wastage from karigar master
-      let allowedWastageMg = 0;
-      if (input.allowedWastageMg !== undefined) {
-        allowedWastageMg = input.allowedWastageMg;
-      } else {
-        const karigarRecord = karigarMasterRepository.findById(conn, firmId, issue.karigarId);
-        if (karigarRecord) {
-          if (karigarRecord.wastageType === 'FIXED_MG') {
-            allowedWastageMg = karigarRecord.wastageFixedMg ?? 0;
-          } else {
-            allowedWastageMg = new Decimal(issue.issuedFineWeightMg)
-              .times(karigarRecord.allowedWastagePct || 0)
-              .dividedBy(100)
-              .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
-              .toNumber();
-          }
+    // Validate duplicate itemIds in the same return request
+    if (existingItems.length > 0) {
+      const seenIds = new Set<string>();
+      for (const entry of existingItems) {
+        if (!entry.itemId || seenIds.has(entry.itemId)) {
+          throw new Error(ERR.KARIGAR_RETURN_ITEM_INVALID);
         }
+        seenIds.add(entry.itemId);
+      }
+    }
+
+    // Validate wastage & charges before opening transaction
+    const validatedNewItems = newItems.map((entry) => ({
+      entry,
+      terms: validateReturnTerms(entry),
+    }));
+    const validatedExistingItems = existingItems.map((entry) => ({
+      entry,
+      terms: validateReturnTerms(entry),
+    }));
+
+    // Preconditions for Phase 2 createItemTx & FY scoping (must run BEFORE safeTransaction)
+    const returnDate = input.returnDate || now().slice(0, 10);
+    const today = now().slice(0, 10);
+    if (returnDate > today) {
+      throw new Error(ERR.ENTRY_DATE_IN_FUTURE);
+    }
+    const fyId = await fyService.resolveTransactionFyId(firmId, returnDate);
+
+    return safeTransaction((tx) => {
+      const issue = karigarFlowRepository.getIssueById(tx, issueId, firmId);
+      if (!issue || issue.firmId !== firmId) {
+        throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
+      }
+      if (issue.status !== 'ISSUED' && issue.status !== 'PARTIAL_RETURN') {
+        throw new Error(ERR.INVALID_KARIGAR_ISSUE_STATUS);
       }
 
-      // Compute actual wastage
-      let actualWastageMg = 0;
-      if (input.actualWastageMg !== undefined) {
-        actualWastageMg = input.actualWastageMg;
-      } else {
-        actualWastageMg = Math.max(0, issue.issuedFineWeightMg - totalReturnedFine);
-      }
+      let returnedFineMg = 0;
+      let totalWastageMg = 0;
+      let totalChargesPaise = 0;
+      const bookedItemIds: string[] = [];
 
-      const wasteExceeded = actualWastageMg > allowedWastageMg;
-      const excessMg = wasteExceeded ? actualWastageMg - allowedWastageMg : 0;
+      const recordItemReturnTx = (
+        item: {
+          id: string;
+          netWeightMg: number;
+          purityPercent: number;
+          fineWeightMg: number;
+        },
+        terms: {
+          wastagePct: number;
+          makingChargesPaise: number;
+          castingChargesPaise: number;
+          stoneChargesPaise: number;
+        }
+      ) => {
+        const wastageMg = computeWastageMg(item.netWeightMg, terms.wastagePct);
 
-      // If wastage exceeded, record audit log
-      if (wasteExceeded) {
-        auditRepository.log(conn, {
-          eventType: 'KARIGAR_WASTAGE_EXCEEDED',
+        // 1. Insert karigar_returns row (item.netWeightMg / purityPercent / STORED item.fineWeightMg)
+        karigarFlowRepository.insertReturn(tx, {
+          issueId: issue.id,
+          itemId: item.id,
+          grossWeightMg: item.netWeightMg,
+          purityPct: item.purityPercent,
+          fineWeightMg: item.fineWeightMg,
+          fineStockMovementId: null,
+          wastagePct: terms.wastagePct,
+          wastageMg,
+          makingChargesPaise: terms.makingChargesPaise,
+          castingChargesPaise: terms.castingChargesPaise,
+          stoneChargesPaise: terms.stoneChargesPaise,
+          returnDate,
+        });
+
+        // 2. Append karigar_ledger METAL_IN (GROSS = item.netWeightMg; purity applied at query time)
+        karigarLedgerRepository.insert(tx, {
           firmId,
-          entityId: issueId,
-          payload: {
-            issueId,
+          fyId,
+          karigarId: issue.karigarId,
+          type: 'METAL_IN',
+          metal: issue.metal,
+          weightMg: item.netWeightMg,
+          purityPct: item.purityPercent,
+          linkedEntityId: issue.id,
+          notes: null,
+        });
+
+        // 2A. Per item with wastageMg > 0: LABOUR_IN_METAL (weightMg IS fine mg, purityPct = 0 — D2)
+        if (wastageMg > 0) {
+          karigarLedgerRepository.insert(tx, {
+            firmId,
+            fyId,
             karigarId: issue.karigarId,
-            actualWastageMg,
-            allowedWastageMg,
-            excessMg,
+            type: 'LABOUR_IN_METAL',
+            metal: issue.metal,
+            weightMg: wastageMg,
+            purityPct: 0,
+            linkedEntityId: issue.id,
+            notes: null,
+          });
+
+          auditRepository.log(tx, {
+            eventType: 'KARIGAR_LABOUR_METAL_RECORDED',
+            firmId,
+            entityId: issue.id,
+            payload: {
+              issueId: issue.id,
+              karigarId: issue.karigarId,
+              metal: issue.metal,
+              wastageMg,
+              purityPct: 0,
+            },
+          });
+        }
+
+        returnedFineMg += item.fineWeightMg;
+        totalWastageMg += wastageMg;
+        totalChargesPaise +=
+          terms.makingChargesPaise + terms.castingChargesPaise + terms.stoneChargesPaise;
+        bookedItemIds.push(item.id);
+      };
+
+      // A. Newly returned items -> create via Phase 2 seam P2-9 (metalSource = JOB_WORK_RETURN)
+      for (const { entry, terms } of validatedNewItems) {
+        const {
+          wastagePct: _w,
+          makingChargesPaise: _m,
+          castingChargesPaise: _c,
+          stoneChargesPaise: _s,
+          ...createItemPayload
+        } = entry;
+
+        const resolvedMaking =
+          terms.makingChargesPaise > 0
+            ? terms.makingChargesPaise
+            : createItemPayload.makingChargePaise;
+        const resolvedStone =
+          terms.stoneChargesPaise > 0
+            ? terms.stoneChargesPaise
+            : createItemPayload.stoneCostPaise;
+
+        const createdItem = itemService.createItemTx(
+          tx,
+          {
+            ...createItemPayload,
+            metalSource: 'JOB_WORK_RETURN',
+            ...(resolvedMaking !== undefined ? { makingChargePaise: resolvedMaking } : {}),
+            ...(resolvedStone !== undefined ? { stoneCostPaise: resolvedStone } : {}),
           },
+          firmId,
+          returnDate,
+          { initialStatus: 'AVAILABLE' }
+        );
+
+        if (createdItem.metal !== issue.metal) {
+          throw new Error(ERR.KARIGAR_RETURN_ITEM_INVALID);
+        }
+
+        recordItemReturnTx(createdItem, terms);
+      }
+
+      // B. Existing inventory items -> atomic race guard via Phase 2 seam P2-18
+      for (const { entry, terms } of validatedExistingItems) {
+        const existingItem = itemRepository.getByIdForReturnTx(tx, entry.itemId);
+        if (
+          !existingItem ||
+          existingItem.firmId !== firmId ||
+          existingItem.status !== 'AVAILABLE' ||
+          existingItem.metal !== issue.metal ||
+          existingItem.metalSource !== 'JOB_WORK_RETURN'
+        ) {
+          throw new Error(ERR.KARIGAR_RETURN_ITEM_INVALID);
+        }
+
+        const alreadyBooked = karigarFlowRepository.getReturnByItemId(tx, existingItem.id);
+        if (alreadyBooked) {
+          throw new Error(ERR.KARIGAR_RETURN_ITEM_INVALID);
+        }
+
+        recordItemReturnTx(existingItem, terms);
+      }
+
+      // C. Loose fine metal return (no wastage, no charges -> IN to fine stock)
+      if (hasLooseFine) {
+        const looseFineMg = input.looseFineMg!;
+        const looseReturnId = Crypto.randomUUID();
+
+        const movementRes = fineStockService.recordInTx(tx, {
+          firmId,
+          metal: issue.metal,
+          fineWeightMg: looseFineMg,
+          movementType: 'KARIGAR_RETURN',
+          movementDate: returnDate,
+          refType: 'KARIGAR_RETURN',
+          refId: looseReturnId,
+        });
+        const fineStockMovementId = extractId(movementRes);
+
+        karigarFlowRepository.insertReturn(tx, {
+          id: looseReturnId,
+          issueId: issue.id,
+          itemId: null,
+          grossWeightMg: looseFineMg,
+          purityPct: 100,
+          fineWeightMg: looseFineMg,
+          fineStockMovementId,
+          wastagePct: 0,
+          wastageMg: 0,
+          makingChargesPaise: 0,
+          castingChargesPaise: 0,
+          stoneChargesPaise: 0,
+          returnDate,
+        });
+
+        karigarLedgerRepository.insert(tx, {
+          firmId,
+          fyId,
+          karigarId: issue.karigarId,
+          type: 'METAL_IN',
+          metal: issue.metal,
+          weightMg: looseFineMg,
+          purityPct: 100,
+          linkedEntityId: issue.id,
+          notes: null,
+        });
+
+        returnedFineMg += looseFineMg;
+      }
+
+      // 2B. Charges: ONE LABOUR_PAYABLE row if total charges > 0 (breakdown stays on karigar_returns)
+      if (totalChargesPaise > 0) {
+        karigarLedgerRepository.insert(tx, {
+          firmId,
+          fyId,
+          karigarId: issue.karigarId,
+          type: 'LABOUR_PAYABLE',
+          metal: null,
+          amountPaise: totalChargesPaise,
+          weightMg: 0,
+          purityPct: 0,
+          linkedEntityId: issue.id,
+          notes: null,
         });
       }
 
-      // 1. Insert karigar_returns row
-      const returnRecord = karigarFlowRepository.insertReturn(conn, {
-        issueId,
-        grossWeightMg: input.grossWeightMg,
-        purityPct: input.purityPct,
-        fineWeightMg: returnFineWeightMg,
-        returnDate,
-      });
-
-      // 2. Append karigar_ledger: type = METAL_IN
-      // WEIGHT_MG SEMANTICS: METAL_IN stores gross weight, purityPct, and metal (FIX-P3-KMETAL-1)
-      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
-      const returnMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
-      karigarLedgerRepository.insert(conn, {
-        firmId,
-        karigarId: issue.karigarId,
-        type: 'METAL_IN',
-        metal: returnMetal,
-        weightMg: input.grossWeightMg,
-        purityPct: input.purityPct,
-        linkedEntityId: returnRecord.id,
-        notes: input.notes || null,
-      });
-
-      // 3. Update issue status: CLOSED if full return, else PARTIAL_RETURN
-      const newStatus =
-        totalReturnedFine >= issue.issuedFineWeightMg ? 'CLOSED' : 'PARTIAL_RETURN';
-
-      karigarFlowRepository.updateIssue(conn, issueId, firmId, {
+      // 4. Issue status: closedFine = SUM(returned fine + wastageMg) >= issuedFineWeightMg -> CLOSED
+      const closedFine = karigarFlowRepository.sumClosedFineForIssueTx(tx, issue.id);
+      const newStatus = closedFine >= issue.issuedFineWeightMg ? 'CLOSED' : 'PARTIAL_RETURN';
+      karigarFlowRepository.updateIssue(tx, issue.id, firmId, {
         status: newStatus,
       });
 
-      // 4. Audit: KARIGAR_RETURN_RECORDED (live tx — G41)
-      auditRepository.log(conn, {
+      // 5. Audit: KARIGAR_RETURN_RECORDED (live tx — G41)
+      auditRepository.log(tx, {
         eventType: 'KARIGAR_RETURN_RECORDED',
         firmId,
-        entityId: returnRecord.id,
+        entityId: issue.id,
         payload: {
-          issueId,
-          returnId: returnRecord.id,
-          grossWeightMg: input.grossWeightMg,
-          purityPct: input.purityPct,
-          fineWeightMg: returnFineWeightMg,
-          totalReturnedFine,
-          newStatus,
-          wasteExceeded,
-          excessMg,
+          issueId: issue.id,
+          itemIds: bookedItemIds,
+          looseFineMg: hasLooseFine ? input.looseFineMg! : 0,
+          returnedFineMg,
+          wastageMg: totalWastageMg,
+          chargesPaise: totalChargesPaise,
         },
       });
+
+      const balance = this.getKarigarMetalBalanceTx(tx, issue.karigarId, firmId, issue.metal);
 
       return {
-        wasteExceeded,
-        excessMg,
-        issue: { ...issue, status: newStatus },
-        returnRecord,
+        returnedFineMg,
+        wastageMg: totalWastageMg,
+        chargesPaise: totalChargesPaise,
+        outstandingFineMg: balance.outstandingFineMg,
       };
-    }, tx);
+    });
   },
 
   /**
-   * Records karigar labour settled in gold (agreed wastage compensation).
-   *
-   * Guards:
-   * - assertNoActiveLease() + assertNotInSafeMode()
-   * - Pre: issue.status === 'CLOSED' (labour recorded only after full return)
-   * - ⚠️ weightMg IS fine milligrams. Do NOT multiply by purityPct. (D2, P3-FIX-5)
-   *
-   * Transaction:
-   * 1. Append karigar_ledger: type = 'LABOUR_IN_GOLD', weightMg, purityPct = 0
-   * 2. Audit: KARIGAR_LABOUR_GOLD_RECORDED (live tx — G41)
+   * STEP 9 — RECORD KARIGAR LABOUR PAYABLE (FIX-P4-LABOURPAYABLE-1 v1.22)
+   * Sign convention mirrors Phase 3 v5.55+: LABOUR_PAYABLE raises what the shop owes the karigar.
    */
-  async recordLabourInGold(
+  async recordKarigarLabourPayable(
     issueId: string,
-    weightMg: number,
-    firmId: string,
-    tx?: any
+    labourAmountPaise: number,
+    firmId: string
   ): Promise<void> {
-    // Guards
-    leaseService.assertNoActiveLease();
+    await leaseService.assertNoActiveLease();
     safeModeService.assertNotInSafeMode();
 
-    if (!firmId) {
-      throw new Error(`${ERR.FIRM_ID_REQUIRED}: firmId is required`);
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!issueId) throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
+    if (!isPositiveWholeInt(labourAmountPaise)) {
+      throw new Error(ERR.KARIGAR_LABOUR_AMOUNT_INVALID);
     }
 
-    if (!issueId) {
-      throw new Error(`${ERR.KARIGAR_ISSUE_NOT_FOUND}: issueId is required`);
-    }
+    const today = now().slice(0, 10);
+    const fyId = await fyService.resolveTransactionFyId(firmId, today);
 
-    if (!weightMg || weightMg <= 0) {
-      throw new Error(`${ERR.AMOUNT_NEGATIVE}: weightMg must be greater than 0`);
-    }
-
-    return executeTransaction(async (conn) => {
-      const issue = karigarFlowRepository.getIssueById(conn, issueId, firmId);
+    safeTransaction((tx) => {
+      const issue = karigarFlowRepository.getIssueById(tx, issueId, firmId);
       if (!issue || issue.firmId !== firmId) {
-        throw new Error(
-          `${ERR.KARIGAR_ISSUE_NOT_FOUND}: Karigar issue ${issueId} not found or firm mismatch`
-        );
+        throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
+      }
+      if (issue.status !== 'PARTIAL_RETURN' && issue.status !== 'CLOSED') {
+        throw new Error(ERR.INVALID_KARIGAR_ISSUE_STATUS);
       }
 
-      // Pre: issue.status === 'CLOSED' (labour recorded only after full return)
-      if (issue.status !== 'CLOSED') {
-        throw new Error(
-          `${ERR.INVALID_KARIGAR_ISSUE_STATUS}: Labour in gold can only be recorded after issue is CLOSED (current status: ${issue.status})`
-        );
-      }
-
-      // 1. Append karigar_ledger: type = LABOUR_IN_METAL, weightMg is fine mg, purityPct = 0 (D2, P3-FIX-5, FIX-P3-KMETAL-1)
-      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
-      const labourMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
-      karigarLedgerRepository.insert(conn, {
+      karigarLedgerRepository.insert(tx, {
         firmId,
+        fyId,
         karigarId: issue.karigarId,
-        type: 'LABOUR_IN_METAL',
-        metal: labourMetal,
-        weightMg,
+        type: 'LABOUR_PAYABLE',
+        metal: null,
+        amountPaise: labourAmountPaise,
+        weightMg: 0,
         purityPct: 0,
-        linkedEntityId: issueId,
-        notes: `Labour in gold for closed issue ${issueId}`,
+        linkedEntityId: issue.id,
+        notes: null,
       });
 
-      // 2. Audit: KARIGAR_LABOUR_GOLD_RECORDED (live tx — G41)
-      auditRepository.log(conn, {
-        eventType: 'KARIGAR_LABOUR_GOLD_RECORDED',
+      auditRepository.log(tx, {
+        eventType: 'KARIGAR_LABOUR_PAYABLE_RECORDED',
         firmId,
-        entityId: issueId,
+        entityId: issue.id,
         payload: {
-          issueId,
+          issueId: issue.id,
           karigarId: issue.karigarId,
-          weightMg,
+          labourAmountPaise,
         },
       });
-    }, tx);
+    });
   },
 
   /**
-   * P3-FIX-3 [Build Blocker — reverseKarigarIssue() fully defined]
-   *
-   * Pre-conditions (all must pass):
-   * - KarigarIssue must exist with status === 'ISSUED' (not PARTIAL_RETURN or CLOSED)
-   * - No KarigarReturn records may exist linked to this issueId
-   * - assertNoActiveLease() — Guard 1
-   * - assertNotInSafeMode() — Guard 2
-   * - reason MUST route through Phase 1's sanitizeText() before persistence — throws INVALID_TEXT_CONTENT on rejection (FIX-P4-SANITIZE-1, v1.15)
-   *
-   * System actions (atomic transaction):
-   * 1. Append ItemEvent: type = 'KARIGAR_ISSUE_REVERSED', linked to issueId, reason field populated
-   * 2. Append karigar_ledger reversal: type = 'METAL_OUT_REVERSAL', weightMg = original issuedGrossWeightMg, purityPct = original issuedPurityPct
-   * 3. Set karigar_issues.status = 'REVERSED' — write-once after ISSUED
-   * 4. Set sourceLot.status back to 'RECEIVED' — lot returned to available inventory (VALID_LOT_TRANSITIONS: ISSUED_TO_KARIGAR -> RECEIVED)
-   * 5. Audit: OLD_METAL_LOT_STATUS_CHANGED with reason (live tx — G41)
-   *
-   * APPEND-ONLY: No row in karigar_issues, karigar_ledger, or item_events is edited or deleted.
-   * The reversal is a new append. The original issue record is immutable.
+   * STEP 9 — REVERSE KARIGAR ISSUE (P3-FIX-3 / FIX-P4-SANITIZE-1 / FIX-P4-REVERSEEVENT-1 / FIX-P4-REVSETTLE-1)
+   * Pre: status === 'ISSUED', zero returns, zero linked METAL_SETTLED_AS_MONEY.
+   * Restores fine metal to fine_stock_movements (KARIGAR_ISSUE_REVERSAL), appends METAL_OUT_REVERSAL,
+   * sets status = REVERSED, and writes KARIGAR_ISSUE_REVERSED audit row (NO item_events write).
    */
   async reverseKarigarIssue(
     issueId: string,
     reason: string,
-    firmId: string,
-    tx?: any
+    firmId: string
   ): Promise<void> {
-    // Guards 1 & 2
-    leaseService.assertNoActiveLease();
+    await leaseService.assertNoActiveLease();
     safeModeService.assertNotInSafeMode();
 
-    if (!firmId) {
-      throw new Error(`${ERR.FIRM_ID_REQUIRED}: firmId is required`);
-    }
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!issueId) throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
 
-    if (!issueId) {
-      throw new Error(`${ERR.KARIGAR_ISSUE_NOT_FOUND}: issueId is required`);
-    }
-
-    // FIX-P4-SANITIZE-1 (v1.15): sanitizeText throws INVALID_TEXT_CONTENT on rejection
+    // FIX-P4-SANITIZE-1: throws INVALID_TEXT_CONTENT on rejection
     const sanitizedReason = sanitizeText(reason);
+    const reversalDate = now().slice(0, 10);
+    const fyId = await fyService.resolveTransactionFyId(firmId, reversalDate);
 
-    return executeTransaction(async (conn) => {
-      const issue = karigarFlowRepository.getIssueById(conn, issueId, firmId);
+    safeTransaction((tx) => {
+      const issue = karigarFlowRepository.getIssueById(tx, issueId, firmId);
       if (!issue || issue.firmId !== firmId) {
-        throw new Error(
-          `${ERR.KARIGAR_ISSUE_NOT_FOUND}: Karigar issue ${issueId} not found or firm mismatch`
-        );
+        throw new Error(ERR.KARIGAR_ISSUE_NOT_FOUND);
       }
 
-      // Pre: No returns may exist
-      const returns = karigarFlowRepository.getReturnsByIssueId(conn, issueId);
-      if (returns && returns.length > 0) {
-        throw new Error(
-          `${ERR.KARIGAR_REVERSAL_HAS_RETURNS}: Cannot reverse an issue with existing return records`
-        );
+      // Pre 1: No returns may exist
+      const returns = karigarFlowRepository.getReturnsByIssueId(tx, issueId);
+      if (returns.length > 0) {
+        throw new Error(ERR.KARIGAR_REVERSAL_HAS_RETURNS);
       }
 
-      // Pre: status === 'ISSUED'
+      // Pre 2: status === 'ISSUED'
       if (issue.status !== 'ISSUED') {
-        throw new Error(
-          `${ERR.KARIGAR_REVERSAL_NOT_ISSUED}: Only issues with status ISSUED can be reversed, current status is ${issue.status}`
-        );
+        throw new Error(ERR.KARIGAR_REVERSAL_NOT_ISSUED);
       }
 
-      // 1. Append ItemEvent: type = 'KARIGAR_ISSUE_REVERSED', linked to issueId, reason field populated
-      itemEventRepository.insert(conn, {
-        itemId: issueId,
+      // Pre 3 (FIX-P4-REVSETTLE-1 v1.35): No METAL_SETTLED_AS_MONEY linked to this issue's METAL_OUT row
+      const metalOutRows = (tx as any)
+        .select({ id: karigarLedger.id })
+        .from(karigarLedger)
+        .where(
+          and(
+            eq(karigarLedger.firmId, firmId),
+            eq(karigarLedger.karigarId, issue.karigarId),
+            eq(karigarLedger.type, 'METAL_OUT'),
+            eq(karigarLedger.linkedEntityId, issueId)
+          )
+        )
+        .all() as Array<{ id: string }>;
+
+      const candidateLinkedIds = [issueId, ...metalOutRows.map((r) => r.id)];
+      const linkedSettlement = (tx as any)
+        .select({ id: karigarLedger.id })
+        .from(karigarLedger)
+        .where(
+          and(
+            eq(karigarLedger.firmId, firmId),
+            eq(karigarLedger.karigarId, issue.karigarId),
+            eq(karigarLedger.type, 'METAL_SETTLED_AS_MONEY'),
+            inArray(karigarLedger.linkedEntityId, candidateLinkedIds)
+          )
+        )
+        .get();
+
+      if (linkedSettlement) {
+        throw new Error(ERR.KARIGAR_REVERSAL_HAS_SETTLEMENT);
+      }
+
+      // 1. Restore fine metal to fine_stock_movements (D23)
+      const movementRes = fineStockService.recordInTx(tx, {
         firmId,
-        karigarId: issue.karigarId,
-        eventType: 'KARIGAR_ISSUE_REVERSED' as any,
-        severity: 'INFO',
-        performedBy: getSafeDeviceId(),
-        reason: sanitizedReason,
-        timestamp: now(),
+        metal: issue.metal,
+        fineWeightMg: issue.issuedFineWeightMg,
+        movementType: 'KARIGAR_ISSUE_REVERSAL',
+        movementDate: reversalDate,
+        refType: 'KARIGAR_ISSUE',
+        refId: issueId,
+      });
+      const reversalMovementId = extractId(movementRes);
+
+      // 2. Audit: KARIGAR_ISSUE_REVERSED (live tx — G41; FIX-P4-REVERSEEVENT-1: audit event, NOT item_events)
+      auditRepository.log(tx, {
+        eventType: 'KARIGAR_ISSUE_REVERSED',
+        firmId,
+        entityId: issueId,
+        payload: {
+          karigarId: issue.karigarId,
+          fineStockMovementId: reversalMovementId,
+          reason: sanitizedReason,
+        },
       });
 
-      // 2. Append karigar_ledger reversal: type = 'METAL_OUT_REVERSAL', original gross, purity & metal
-      const sourceLot = oldMetalLotRepository.getById(conn, issue.sourceLotId, firmId);
-      const reversalMetal = sourceLot?.metal === 'SILVER' ? 'SILVER' : 'GOLD';
-      karigarLedgerRepository.insert(conn, {
+      // 3. Append karigar_ledger METAL_OUT_REVERSAL (GROSS weight, original purity, metal set)
+      karigarLedgerRepository.insert(tx, {
         firmId,
+        fyId,
         karigarId: issue.karigarId,
         type: 'METAL_OUT_REVERSAL',
-        metal: reversalMetal,
+        metal: issue.metal,
         weightMg: issue.issuedGrossWeightMg,
         purityPct: issue.issuedPurityPct,
         linkedEntityId: issueId,
         notes: `Reversal of issue ${issueId}: ${sanitizedReason}`,
       });
 
-      // 3. Set karigar_issues.status = 'REVERSED'
-      karigarFlowRepository.updateIssue(conn, issueId, firmId, {
+      // 4. Write-once status transition ISSUED -> REVERSED
+      karigarFlowRepository.updateIssue(tx, issueId, firmId, {
         status: 'REVERSED',
       });
+    });
+  },
 
-      // 4. Set sourceLot.status back to 'RECEIVED'
-      oldMetalLotRepository.updateStatus(conn, issue.sourceLotId, firmId, 'RECEIVED');
+  // ─── PER-METAL BALANCE & FY-CLOSE HELPERS (STEP 10, STEP 11A) ────────────────
 
-      // 5. Audit: OLD_METAL_LOT_STATUS_CHANGED with reason (live tx — G41)
-      auditRepository.log(conn, {
-        eventType: 'OLD_METAL_LOT_STATUS_CHANGED',
-        firmId,
-        entityId: issue.sourceLotId,
-        payload: {
-          previousStatus: 'ISSUED_TO_KARIGAR',
-          newStatus: 'RECEIVED',
-          reason: sanitizedReason,
-          issueId,
-        },
-      });
-    }, tx);
+  /**
+   * STEP 10 (FIX-P4-KBAL-1 / KARIGAR-BALANCE-SCOPE / FIX-P4-KARIGAR100-1 / v1.35):
+   * Cross-FY per-metal balance (NO fyId parameter).
+   * Delegates outstandingFineMg to Phase 3 karigarLedgerRepository.getMetalBalanceByMetal()
+   * so 100%-purity rule and Phase 3 credit payments/reversals stay 100% aligned.
+   */
+  getKarigarMetalBalanceTx(
+    tx: DrizzleTransaction,
+    karigarId: string,
+    firmId: string,
+    metal: Phase4Metal
+  ): KarigarMetalBalance {
+    const rows = (tx as any)
+      .select()
+      .from(karigarLedger)
+      .where(
+        and(
+          eq(karigarLedger.firmId, firmId),
+          eq(karigarLedger.karigarId, karigarId),
+          eq(karigarLedger.metal, metal)
+        )
+      )
+      .all() as Array<{
+      type: string;
+      weightMg: number;
+      purityPct: number;
+    }>;
+
+    let issuedFineMg = 0;
+    let reversedFineMg = 0;
+    let returnedFineMg = 0;
+    let settledAsMoneyFineMg = 0;
+    let labourMetalFineMg = 0;
+    let creditPaidFineMg = 0;
+    let creditPaidCashFineMg = 0;
+
+    for (const row of rows) {
+      const weightMg = Number(row.weightMg ?? 0);
+      const purityPct = Number(row.purityPct ?? 0);
+
+      switch (row.type) {
+        case 'METAL_OUT':
+          issuedFineMg += resolveFineWeightMg(weightMg, purityPct, metal).fineWeightMg;
+          break;
+        case 'METAL_OUT_REVERSAL':
+          reversedFineMg += resolveFineWeightMg(weightMg, purityPct, metal).fineWeightMg;
+          break;
+        case 'METAL_IN':
+          returnedFineMg += resolveFineWeightMg(weightMg, purityPct, metal).fineWeightMg;
+          break;
+        case 'METAL_SETTLED_AS_MONEY':
+          // Fine weight stored directly — NO purity multiply
+          settledAsMoneyFineMg += weightMg;
+          break;
+        case 'LABOUR_IN_METAL':
+        case 'LABOUR_IN_GOLD':
+          // D2 / P3-FIX-5: weightMg IS fine mg — NO purity multiply
+          labourMetalFineMg += weightMg;
+          break;
+        case 'METAL_CREDIT_PAID_FINE':
+          creditPaidFineMg += weightMg;
+          break;
+        case 'METAL_CREDIT_PAID_FINE_REVERSAL':
+          creditPaidFineMg -= weightMg;
+          break;
+        case 'METAL_CREDIT_PAID_CASH':
+          creditPaidCashFineMg += weightMg;
+          break;
+        case 'METAL_CREDIT_PAID_CASH_REVERSAL':
+          creditPaidCashFineMg -= weightMg;
+          break;
+        default:
+          break;
+      }
+    }
+
+    const phase3MetalBal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, karigarId, tx);
+    const outstandingFineMg = Number(phase3MetalBal?.[metal] ?? 0);
+
+    return {
+      metal,
+      issuedFineMg,
+      reversedFineMg,
+      returnedFineMg,
+      settledAsMoneyFineMg,
+      labourMetalFineMg,
+      creditPaidFineMg,
+      creditPaidCashFineMg,
+      outstandingFineMg,
+    };
+  },
+
+  async getKarigarMetalBalance(
+    karigarId: string,
+    firmId: string,
+    metal: Phase4Metal
+  ): Promise<KarigarMetalBalance> {
+    if (!firmId) throw new Error(ERR.FIRM_ID_REQUIRED);
+    if (!karigarId) throw new Error(ERR.KARIGAR_NOT_FOUND);
+    return safeTransaction((tx) => this.getKarigarMetalBalanceTx(tx, karigarId, firmId, metal));
   },
 
   /**
-   * Retrieves total outstanding fine gold (in mg) across all karigars for the firm.
-   * Reads from karigar_ledger.
-   * Supports both (tx, firmId) and (firmId, tx) signatures.
+   * STEP 11A (FIX-P4-FYCREDIT-1 v1.35):
+   * Synchronous total held by karigars per metal = SUM over karigars of max(outstandingFineMg, 0).
+   * One karigar's credit (negative balance) never reduces metal held by another karigar.
    */
-  async getTotalOutstandingFineMg(arg1: any, arg2?: any): Promise<number> {
-    let tx: any = undefined;
-    let firmId: string;
-    if (typeof arg1 === 'string') {
-      firmId = arg1;
-      tx = arg2;
-    } else {
-      tx = arg1;
-      firmId = arg2;
+  getTotalOutstandingFineMgTx(
+    tx: DrizzleTransaction,
+    firmId: string,
+    metal: Phase4Metal
+  ): number {
+    const distinctRows = (tx as any)
+      .selectDistinct({ karigarId: karigarLedger.karigarId })
+      .from(karigarLedger)
+      .where(and(eq(karigarLedger.firmId, firmId), eq(karigarLedger.metal, metal)))
+      .all() as Array<{ karigarId: string }>;
+
+    let total = 0;
+    for (const row of distinctRows) {
+      const bal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, row.karigarId, tx);
+      const metalOutstanding = Number(bal?.[metal] ?? 0);
+      if (metalOutstanding > 0) {
+        total += metalOutstanding;
+      }
     }
-    const byMetal = karigarLedgerRepository.getMetalBalanceByMetal(firmId, undefined, tx);
-    return byMetal.GOLD + byMetal.SILVER;
+    return total;
+  },
+
+  async getTotalOutstandingFineMg(firmId: string, metal: Phase4Metal): Promise<number> {
+    return safeTransaction((tx) => this.getTotalOutstandingFineMgTx(tx, firmId, metal));
+  },
+
+  // ─── READ HELPERS ────────────────────────────────────────────────────────────
+
+  async getIssueById(issueId: string, firmId: string): Promise<KarigarIssue | null> {
+    return karigarFlowRepository.getIssueById(issueId, firmId);
+  },
+
+  async listIssuesByFirm(firmId: string, metal?: Phase4Metal): Promise<KarigarIssue[]> {
+    return karigarFlowRepository.listIssuesByFirm(firmId, metal);
+  },
+
+  async listIssuesByKarigar(
+    firmId: string,
+    karigarId: string,
+    metal?: Phase4Metal
+  ): Promise<KarigarIssue[]> {
+    return karigarFlowRepository.listIssuesByKarigar(firmId, karigarId, metal);
+  },
+
+  async getReturnsByIssueId(issueId: string): Promise<KarigarReturn[]> {
+    return karigarFlowRepository.getReturnsByIssueId(issueId);
   },
 };

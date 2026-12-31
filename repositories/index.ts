@@ -53,3 +53,4 @@ export * from './phase3/metalBookingRepository';
 export * from './phase4/refineryBatchRepository';
 export * from './phase4/meltBatchRepository';
 export * from './phase4/karigarFlowRepository';
+export { metalFyBalanceRepository } from './phase4/metalFyBalanceRepository';
