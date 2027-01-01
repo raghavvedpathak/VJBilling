@@ -8,3 +8,5 @@ export * from './phase1/useFirmStore';
 export * from './phase1/verifyStore';
 export * from './phase2/mastersSyncStore';
 export * from './phase3/taxGroupStore';
+export * from './phase3/customerPickerStore';
+export * from './phase3/itemPickerStore';

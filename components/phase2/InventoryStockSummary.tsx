@@ -7,6 +7,7 @@ import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { GlassCard } from '@/components/ui/Glass';
+import { BullionBar3D } from '@/components/ui/BullionBar3D';
 import { itemRepository } from '@/repositories/phase2/itemRepository';
 import {
   inventoryDrillDownService,
@@ -60,67 +61,6 @@ const stageLabel = (metal: Metal, stage: OldMetalStage): string => {
   if (stage === 'MELTED') return `Melted ${metalName}`;
   return `Old ${metalName}`;
 };
-
-const BullionBar3D = ({ isGold }: { isGold: boolean }) => (
-  <View
-    style={{
-      width: 44,
-      height: 26,
-      borderRadius: 5,
-      backgroundColor: isGold ? '#D4AF37' : '#9CA3AF',
-      borderWidth: 1.5,
-      borderColor: isGold ? '#FFE87C' : '#F3F4F6',
-      borderBottomWidth: 3,
-      borderBottomColor: isGold ? '#8B6508' : '#374151',
-      borderRightWidth: 2.5,
-      borderRightColor: isGold ? '#B8860B' : '#4B5563',
-      justifyContent: 'center',
-      alignItems: 'center',
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: 2 },
-      shadowOpacity: 0.3,
-      shadowRadius: 3,
-      elevation: 4,
-      overflow: 'hidden',
-      position: 'relative',
-    }}
-  >
-    <View
-      style={{
-        position: 'absolute',
-        top: -2,
-        left: -4,
-        right: 0,
-        height: 10,
-        backgroundColor: 'rgba(255, 255, 255, 0.45)',
-        transform: [{ skewY: '-15deg' }],
-      }}
-    />
-    <View
-      style={{
-        width: 36,
-        height: 18,
-        borderRadius: 3,
-        borderWidth: 1,
-        borderColor: isGold ? 'rgba(255, 255, 255, 0.75)' : 'rgba(255, 255, 255, 0.85)',
-        justifyContent: 'center',
-        alignItems: 'center',
-        backgroundColor: isGold ? 'rgba(184, 134, 11, 0.25)' : 'rgba(75, 85, 99, 0.25)',
-      }}
-    >
-      <Text
-        style={{
-          fontSize: 8,
-          fontWeight: '900',
-          color: isGold ? '#4A2E00' : '#111827',
-          letterSpacing: 0.6,
-        }}
-      >
-        999
-      </Text>
-    </View>
-  </View>
-);
 
 const SummaryCard = ({
   metal,

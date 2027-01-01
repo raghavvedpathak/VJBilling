@@ -44,6 +44,8 @@ export default function InventoryHubScreen() {
 
   const isTablet = width >= 768 || Math.min(width, height) >= 600;
   const tileContainerStyle = { width: isTablet ? '31.8%' : '48.2%' };
+  const thirdTileStyle = { width: isTablet ? '31.8%' : '100%' };
+  const twoColTileStyle = { width: isTablet ? '48.8%' : '48.2%' };
 
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [draftCount, setDraftCount] = useState(0);
@@ -250,7 +252,7 @@ export default function InventoryHubScreen() {
           />
 
           <MenuTile 
-            containerStyle={tileContainerStyle}
+            containerStyle={thirdTileStyle}
             testID="karigar-items-menu-tile"
             title="Items at Karigar" 
             subtitle={karigarCount > 0 ? `${karigarCount} in workshop` : "Artisan Tracking"} 
@@ -303,7 +305,7 @@ export default function InventoryHubScreen() {
           />
 
           <MenuTile 
-            containerStyle={tileContainerStyle}
+            containerStyle={thirdTileStyle}
             title="Loose Stock Add" 
             subtitle="Pooled Weight Lot" 
             icon={<Boxes size={22} color="#D97706" />} 
@@ -332,7 +334,7 @@ export default function InventoryHubScreen() {
 
         <View style={[s.menuGrid, { marginBottom: 32 }]}>
           <MenuTile 
-            containerStyle={tileContainerStyle}
+            containerStyle={twoColTileStyle}
             title="URD Purchases" 
             subtitle="Customer Buying" 
             icon={<FileDown size={22} color="#E11D48" />} 
@@ -343,19 +345,7 @@ export default function InventoryHubScreen() {
           />
 
           <MenuTile 
-            containerStyle={tileContainerStyle}
-            testID="old-metal-lots-menu-tile"
-            title="Old Metal Vault" 
-            subtitle="Scrap & Melt Lots" 
-            icon={<Coins size={22} color="#D97706" />} 
-            iconBg="rgba(217, 119, 6, 0.12)"
-            borderColor="rgba(217, 119, 6, 0.28)"
-            badgeText="SCRAP LOTS"
-            onPress={() => router.push('/inventory/old-metal-lots')} 
-          />
-
-          <MenuTile 
-            containerStyle={tileContainerStyle}
+            containerStyle={twoColTileStyle}
             title="Gemstone Lots" 
             subtitle="Physical Intake" 
             icon={<Gem size={22} color="#0891B2" />} 

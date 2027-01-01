@@ -37,8 +37,8 @@ import {
 
 import { useSession } from '@/hooks/useSession';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { CustomerSearchPickerModal } from '@/components/phase3/CustomerSearchPickerModal';
 import { SupplierSearchPickerModal } from '@/components/phase3/SupplierSearchPickerModal';
+import { useCustomerPickerStore } from '@/store/phase3/customerPickerStore';
 import { paymentService } from '@/services/phase3/paymentService';
 import { supplierPaymentService } from '@/services/phase3/supplierPaymentService';
 import { accountingTruthService } from '@/services/phase3/accountingTruthService';
@@ -77,8 +77,10 @@ export default function PaymentsScreen() {
   );
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [supplier, setSupplier] = useState<Supplier | null>(null);
-  const [customerPickerVisible, setCustomerPickerVisible] = useState(false);
   const [supplierPickerVisible, setSupplierPickerVisible] = useState(false);
+  const pickedCustomer = useCustomerPickerStore((st) => st.pickedCustomer);
+  const pickedFor = useCustomerPickerStore((st) => st.pickedFor);
+  const clearPickedCustomer = useCustomerPickerStore((st) => st.clearPickedCustomer);
   const [partyBalancePaise, setPartyBalancePaise] = useState<number | null>(null);
 
   // Invoices & Bill Linkage state
@@ -127,6 +129,12 @@ export default function PaymentsScreen() {
   } | null>(null);
 
   const firmId = firm?.id;
+
+  useEffect(() => {
+    if (!pickedCustomer || pickedFor !== 'payments') return;
+    clearPickedCustomer();
+    setCustomer(pickedCustomer);
+  }, [pickedCustomer, pickedFor, clearPickedCustomer]);
 
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
 
@@ -475,8 +483,14 @@ export default function PaymentsScreen() {
               <TouchableOpacity
                 style={styles.changePartyBtn}
                 onPress={() => {
-                  if (partyType === 'CUSTOMER') setCustomerPickerVisible(true);
-                  else setSupplierPickerVisible(true);
+                  if (partyType === 'CUSTOMER') {
+                    router.push({
+                      pathname: '/billing/select-customer',
+                      params: { firmId: firmId || '', target: 'payments' },
+                    });
+                  } else {
+                    setSupplierPickerVisible(true);
+                  }
                 }}
               >
                 <Text style={styles.changePartyText}>Change</Text>
@@ -486,8 +500,14 @@ export default function PaymentsScreen() {
             <TouchableOpacity
               style={styles.selectPartyButton}
               onPress={() => {
-                if (partyType === 'CUSTOMER') setCustomerPickerVisible(true);
-                else setSupplierPickerVisible(true);
+                if (partyType === 'CUSTOMER') {
+                  router.push({
+                    pathname: '/billing/select-customer',
+                    params: { firmId: firmId || '', target: 'payments' },
+                  });
+                } else {
+                  setSupplierPickerVisible(true);
+                }
               }}
             >
               <User size={18} color="#D97706" />
@@ -993,19 +1013,6 @@ export default function PaymentsScreen() {
           </View>
         </View>
       </Modal>
-
-      {/* CUSTOMER PICKER MODAL */}
-      {firmId && (
-        <CustomerSearchPickerModal
-          visible={customerPickerVisible}
-          firmId={firmId}
-          onClose={() => setCustomerPickerVisible(false)}
-          onSelectCustomer={(cust) => {
-            setCustomer(cust);
-            setCustomerPickerVisible(false);
-          }}
-        />
-      )}
 
       {/* SUPPLIER PICKER MODAL */}
       {firmId && (

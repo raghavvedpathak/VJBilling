@@ -2,7 +2,7 @@
 // Aligned with Step 12.9–12.12, URD-BILL-DECIMAL-SPEC, FIX-URD-AMOUNTCAP-SYNC-1 (v2.53),
 // and FIX-URDSELLER-NOTE-1 (v2.59 Addendum 2: requires selecting/adding a customer before save).
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -26,9 +26,9 @@ import {
   fixedBarStyles,
 } from '@/components/ui/Glass';
 import { GlassDatePickerModal } from '@/components/ui/GlassDatePickerModal';
-import { CustomerSearchPickerModal } from '@/components/phase3/CustomerSearchPickerModal';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
+import { useCustomerPickerStore } from '@/store/phase3/customerPickerStore';
 import { urdPurchaseService, URD_MAX_TOTAL_PAISE } from '@/services/phase2/urdPurchaseService';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import {
@@ -98,7 +98,9 @@ export default function AddURDScreen() {
 
   // FIX-URDSELLER-NOTE-1 (v2.59 Addendum 2): Seller customer record must be selected/created before save
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
-  const [showCustomerPicker, setShowCustomerPicker] = useState(false);
+  const pickedCustomer = useCustomerPickerStore((st) => st.pickedCustomer);
+  const pickedFor = useCustomerPickerStore((st) => st.pickedFor);
+  const clearPickedCustomer = useCustomerPickerStore((st) => st.clearPickedCustomer);
 
   const [customerName, setCustomerName] = useState('');
   const [customerMobile, setCustomerMobile] = useState('');
@@ -113,7 +115,7 @@ export default function AddURDScreen() {
   const [loading, setLoading] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  const handleSelectCustomer = (customer: Customer) => {
+  const handleSelectCustomer = useCallback((customer: Customer) => {
     const kyc = customer as Customer & {
       aadhaarNumber?: string | null;
       panNumber?: string | null;
@@ -124,7 +126,13 @@ export default function AddURDScreen() {
     setCustomerAddress(customer.address || '');
     if (kyc.aadhaarNumber) setCustomerAadhaar(kyc.aadhaarNumber);
     if (kyc.panNumber) setCustomerPAN(kyc.panNumber);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!pickedCustomer || pickedFor !== 'add-urd') return;
+    clearPickedCustomer();
+    handleSelectCustomer(pickedCustomer);
+  }, [pickedCustomer, pickedFor, clearPickedCustomer, handleSelectCustomer]);
 
   const updateRow = (index: number, field: keyof URDItemRow, value: any) => {
     const newItems = [...items];
@@ -375,7 +383,12 @@ export default function AddURDScreen() {
                 placeholder="Select or add customer..."
                 selectedLabel={selectedCustomerId ? customerName || 'Customer Selected' : undefined}
                 selectedSublabel={selectedCustomerId && customerMobile ? customerMobile : undefined}
-                onPress={() => setShowCustomerPicker(true)}
+                onPress={() =>
+                  router.push({
+                    pathname: '/billing/select-customer',
+                    params: { firmId: activeFirmId || '', target: 'add-urd' },
+                  })
+                }
                 icon={<User size={18} color="#D4AF37" />}
               />
             </View>
@@ -794,13 +807,6 @@ export default function AddURDScreen() {
         maxDate={todayIso}
         onClose={() => setShowDatePicker(false)}
         onSelect={(d) => setPurchaseDate(d)}
-      />
-
-      <CustomerSearchPickerModal
-        visible={showCustomerPicker}
-        firmId={activeFirmId || ''}
-        onClose={() => setShowCustomerPicker(false)}
-        onSelectCustomer={handleSelectCustomer}
       />
     </TwoToneWrapper>
   );

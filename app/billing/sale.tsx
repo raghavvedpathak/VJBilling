@@ -32,17 +32,18 @@ import {
   ChevronRight,
   Edit2,
   RotateCcw,
+  Search,
+  Layers,
 } from 'lucide-react-native';
 import * as Haptics from 'expo-haptics';
 
 import { useSession } from '@/hooks/useSession';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { CustomerSearchPickerModal } from '@/components/phase3/CustomerSearchPickerModal';
-import { ItemSearchSection } from '@/components/phase3/ItemSearchSection';
+import { useCustomerPickerStore } from '@/store/phase3/customerPickerStore';
 import {
-  LooseStockEntrySection,
-  LooseStockEntryPayload,
-} from '@/components/phase3/LooseStockEntrySection';
+  useItemPickerStore,
+  type LooseStockEntryPayload,
+} from '@/store/phase3/itemPickerStore';
 import { InvoiceGstSection } from '@/components/phase3/InvoiceGstSection';
 import { InvoicePreviewModal } from '@/components/phase3/InvoicePreviewModal';
 
@@ -81,8 +82,10 @@ export default function SaleScreen() {
 
   // Section 1: Customer
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
-  const [customerPickerVisible, setCustomerPickerVisible] = useState(false);
   const [customerError, setCustomerError] = useState<string | null>(null);
+  const pickedCustomer = useCustomerPickerStore((st) => st.pickedCustomer);
+  const pickedFor = useCustomerPickerStore((st) => st.pickedFor);
+  const clearPickedCustomer = useCustomerPickerStore((st) => st.clearPickedCustomer);
 
   // Section 2: Items & Rates (FIX-RATE-PERLINE-1 + STEP 7A Manual Rate Opt-In)
   const [dailyRatePaise, setDailyRatePaise] = useState<number>(720000);
@@ -93,6 +96,8 @@ export default function SaleScreen() {
   const [manualRateInputRupees, setManualRateInputRupees] = useState<string>('');
   const [rateError, setRateError] = useState<string | null>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
+  const pickedItem = useItemPickerStore((st) => st.pickedItem);
+  const clearPickedItem = useItemPickerStore((st) => st.clearPickedItem);
 
   // Single Whole-Value GST Group (FIX-GST-WHOLEVALUE-1)
   const [taxGroupId, setTaxGroupId] = useState<string | null>(null);
@@ -222,9 +227,8 @@ export default function SaleScreen() {
   }, [oldMetalGramsText, oldMetalPurityText, oldMetalMetal, oldMetalBhavText]);
 
   // Persist customer selection onto draft header
-  const handleSelectCustomer = async (cust: Customer) => {
+  const handleSelectCustomer = useCallback(async (cust: Customer) => {
     setSelectedCustomer(cust);
-    setCustomerPickerVisible(false);
     setCustomerError(null);
     if (draft?.id && firm?.id) {
       try {
@@ -236,7 +240,13 @@ export default function SaleScreen() {
         setCustomerError(getUserFriendlyErrorMessage(err));
       }
     }
-  };
+  }, [draft?.id, firm?.id, refreshDraftAndCalc]);
+
+  useEffect(() => {
+    if (!pickedCustomer || pickedFor !== 'sale') return;
+    clearPickedCustomer();
+    void handleSelectCustomer(pickedCustomer);
+  }, [pickedCustomer, pickedFor, clearPickedCustomer, handleSelectCustomer]);
 
   // Persist single Tax Group onto draft header (FIX-GST-WHOLEVALUE-1)
   const handleSelectTaxGroup = async (id: string) => {
@@ -357,7 +367,7 @@ export default function SaleScreen() {
   };
 
   // Add Serialized Item to Draft (FIX-DRAFT-ENGINE-1)
-  const handleAddSerializedItem = async (item: ItemSearchResult) => {
+  const handleAddSerializedItem = useCallback(async (item: ItemSearchResult) => {
     if (!draft?.id || !firm?.id) return;
     setItemsError(null);
     try {
@@ -366,10 +376,10 @@ export default function SaleScreen() {
     } catch (err) {
       setItemsError(getUserFriendlyErrorMessage(err));
     }
-  };
+  }, [draft?.id, firm?.id, refreshDraftAndCalc]);
 
   // Add Loose Stock to Draft (FIX-LOOSE-SALE-COMPLETE-1)
-  const handleAddLooseStockItem = async (payload: LooseStockEntryPayload) => {
+  const handleAddLooseStockItem = useCallback(async (payload: LooseStockEntryPayload) => {
     if (!draft?.id || !firm?.id) return;
     setItemsError(null);
     try {
@@ -384,7 +394,17 @@ export default function SaleScreen() {
     } catch (err) {
       setItemsError(getUserFriendlyErrorMessage(err));
     }
-  };
+  }, [draft?.id, firm?.id, refreshDraftAndCalc]);
+
+  useEffect(() => {
+    if (!pickedItem) return;
+    clearPickedItem();
+    if (pickedItem.kind === 'SERIALIZED') {
+      void handleAddSerializedItem(pickedItem.item);
+    } else {
+      void handleAddLooseStockItem(pickedItem.payload);
+    }
+  }, [pickedItem, clearPickedItem, handleAddSerializedItem, handleAddLooseStockItem]);
 
   // Remove Item Line from Draft
   const handleRemoveItem = async (lineId: string) => {
@@ -665,7 +685,10 @@ export default function SaleScreen() {
                   try {
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                   } catch {}
-                  setCustomerPickerVisible(true);
+                  router.push({
+                    pathname: '/billing/select-customer',
+                    params: { firmId: firm?.id || '', target: 'sale' },
+                  });
                 }}
                 style={styles.changeBtn}
               >
@@ -683,7 +706,10 @@ export default function SaleScreen() {
                 try {
                   Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                 } catch {}
-                setCustomerPickerVisible(true);
+                router.push({
+                  pathname: '/billing/select-customer',
+                  params: { firmId: firm?.id || '', target: 'sale' },
+                });
               }}
               activeOpacity={0.85}
             >
@@ -820,17 +846,56 @@ export default function SaleScreen() {
             error={gstError}
           />
 
-          {/* Serialized Item Search (FIX-ITEM-SEARCH-UI-1 v5.15) */}
-          <ItemSearchSection
-            firmId={firm?.id || ''}
-            onSelectItem={handleAddSerializedItem}
-          />
+          {/* Dedicated Item Selection Triggers (Serialized / Barcode & Loose Stock) */}
+          <TouchableOpacity
+            style={styles.selectItemBtn}
+            onPress={() => {
+              try {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              } catch {}
+              router.push({
+                pathname: '/billing/select-item',
+                params: { firmId: firm?.id || '', mode: 'SERIALIZED' },
+              });
+            }}
+            activeOpacity={0.85}
+          >
+            <View style={styles.selectItemIconBox}>
+              <Search size={20} color="#FFFFFF" />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={styles.selectItemTitle}>Search or Scan Item</Text>
+                <View style={styles.selectItemTag}>
+                  <Text style={styles.selectItemTagText}>BARCODE / SKU</Text>
+                </View>
+              </View>
+              <Text style={styles.selectItemSubtitle}>
+                Search by Item Name, SKU, HUID or scan barcode
+              </Text>
+            </View>
+            <View style={styles.selectItemArrowBox}>
+              <ChevronRight size={18} color="#B45309" />
+            </View>
+          </TouchableOpacity>
 
-          {/* Loose Stock Entry Mode (FEAT-LOOSE-STOCK-SALE-1 v5.35) */}
-          <LooseStockEntrySection
-            firmId={firm?.id || ''}
-            onAddLooseItem={handleAddLooseStockItem}
-          />
+          <TouchableOpacity
+            style={styles.looseEntryTriggerBtn}
+            onPress={() => {
+              try {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              } catch {}
+              router.push({
+                pathname: '/billing/select-item',
+                params: { firmId: firm?.id || '', mode: 'LOOSE' },
+              });
+            }}
+            activeOpacity={0.8}
+          >
+            <Layers size={16} color="#B45309" />
+            <Text style={styles.looseEntryTriggerText}>Add Loose Stock Item (No Barcode)</Text>
+            <ChevronRight size={16} color="#B45309" style={{ marginLeft: 'auto' }} />
+          </TouchableOpacity>
 
           {itemsError && <Text style={styles.inlineWarning}>{itemsError}</Text>}
 
@@ -1305,14 +1370,6 @@ export default function SaleScreen() {
         </TouchableOpacity>
       </KeyboardAwareScrollView>
 
-      {/* Customer Selection Modal */}
-      <CustomerSearchPickerModal
-        visible={customerPickerVisible}
-        firmId={firm?.id || ''}
-        onSelectCustomer={handleSelectCustomer}
-        onClose={() => setCustomerPickerVisible(false)}
-      />
-
       {/* Mandatory Invoice Preview Modal */}
       <InvoicePreviewModal
         visible={previewVisible}
@@ -1565,6 +1622,74 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(5, 150, 105, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  selectItemBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderWidth: 1.5,
+    borderColor: '#FDE68A',
+    borderRadius: 14,
+    padding: 12,
+    backgroundColor: '#FFFBEB',
+    marginTop: 6,
+  },
+  selectItemIconBox: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: '#D97706',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selectItemTitle: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  selectItemSubtitle: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: '#B45309',
+    marginTop: 2,
+  },
+  selectItemTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+    backgroundColor: 'rgba(217, 119, 6, 0.15)',
+  },
+  selectItemTagText: {
+    fontSize: 8.5,
+    fontWeight: '900',
+    color: '#B45309',
+    letterSpacing: 0.5,
+  },
+  selectItemArrowBox: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(217, 119, 6, 0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  looseEntryTriggerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  looseEntryTriggerText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#B45309',
   },
   rateCardContainer: {
     backgroundColor: '#FFFBEB',

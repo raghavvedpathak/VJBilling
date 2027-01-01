@@ -25,6 +25,7 @@ import { isPinSet, isPinSkipped } from '@/services/phase1/pinService';
 import { storage } from '@/utils/storage';
 import { AB_KEYS, localDay } from '@/constants/autoBackup';
 import { GlassButton, HeaderPill, MenuTile, ListTileCard, GlassCard } from '@/components/ui/Glass';
+import { BullionBar3D } from '@/components/ui/BullionBar3D';
 import { LeaseStatusBanner } from '@/components/phase1/LeaseStatusBanner';
 import { FYEndBanner } from '@/components/phase1/FYEndBanner';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
@@ -44,6 +45,7 @@ import {
   CalendarClock,
   CheckCircle2,
   AlertTriangle,
+  Lock,
   LockOpen,
   CloudOff,
   ChevronRight,
@@ -125,9 +127,8 @@ export default function Dashboard() {
       const days = computeLocalCalendarDaysSince(lastSuccessAt);
       setAutoBackupBanner(
         days !== null && days > 0
-          ? `Automatic backup failed (last saved ${days} ${
-              days === 1 ? 'day' : 'days'
-            } ago). Tap to review.`
+          ? `Automatic backup failed (last saved ${days} ${days === 1 ? 'day' : 'days'
+          } ago). Tap to review.`
           : 'Automatic backup did not complete. Tap to review.'
       );
       return;
@@ -403,7 +404,7 @@ export default function Dashboard() {
             testID="dashboard-rates-strip"
             activeOpacity={0.88}
             onPress={() => {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
               router.push('/settings/rates');
             }}
             style={{ marginBottom: 16 }}
@@ -466,7 +467,7 @@ export default function Dashboard() {
             testID="dashboard-set-rates-btn"
             activeOpacity={0.88}
             onPress={() => {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
               router.push('/settings/rates');
             }}
             style={{ marginBottom: 16 }}
@@ -510,7 +511,7 @@ export default function Dashboard() {
             <TouchableOpacity
               testID="quick-action-new-bill"
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
                 router.push('/billing/sale');
               }}
               activeOpacity={0.8}
@@ -536,7 +537,7 @@ export default function Dashboard() {
             <TouchableOpacity
               testID="quick-action-add-stock"
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
                 router.push('/inventory/add-stock');
               }}
               activeOpacity={0.8}
@@ -562,7 +563,7 @@ export default function Dashboard() {
             <TouchableOpacity
               testID="quick-action-add-urd"
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
                 router.push('/inventory/add-urd');
               }}
               activeOpacity={0.8}
@@ -588,7 +589,7 @@ export default function Dashboard() {
             <TouchableOpacity
               testID="quick-action-search"
               onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
+                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch { }
                 router.push('/inventory/search');
               }}
               activeOpacity={0.8}
@@ -674,13 +675,19 @@ export default function Dashboard() {
                 <Text style={{ fontSize: 17, fontWeight: '900', color: COLORS.vjText }} numberOfLines={1}>
                   {liveData?.vaultStock.totalItemsCount || 0} Pieces
                 </Text>
-                <View style={{ marginTop: 4, gap: 2 }}>
-                  <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#FDE68A' : '#92400E' }} numberOfLines={1}>
-                    Au: {formatWeightMg(liveData?.vaultStock.goldNetWeightMg || 0)}
-                  </Text>
-                  <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#CBD5E1' : '#475569' }} numberOfLines={1}>
-                    Ag: {formatWeightMg(liveData?.vaultStock.silverNetWeightMg || 0)}
-                  </Text>
+                <View style={{ marginTop: 6, gap: 5 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <BullionBar3D isGold compact />
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: isDark ? '#FDE68A' : '#92400E', flex: 1 }} numberOfLines={1}>
+                      {formatWeightMg(liveData?.vaultStock.goldNetWeightMg || 0)}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <BullionBar3D isGold={false} compact />
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: isDark ? '#CBD5E1' : '#475569', flex: 1 }} numberOfLines={1}>
+                      {formatWeightMg(liveData?.vaultStock.silverNetWeightMg || 0)}
+                    </Text>
+                  </View>
                 </View>
               </GlassCard>
             </TouchableOpacity>
@@ -732,15 +739,15 @@ export default function Dashboard() {
           />
 
           <MenuTile
+            testID="dashboard-reports-locked-tile"
             variant="dashboard"
-            title="Audit & Reports"
-            subtitle="Activity Logs & Security"
-            icon={<TrendingUp size={22} color="#DB2777" />}
-            iconBg="rgba(219, 39, 119, 0.12)"
-            borderColor="rgba(219, 39, 119, 0.2)"
-            badgeText="LIVE"
-            badgeVariant="active"
-            onPress={() => router.push('/settings/audit-logs')}
+            title="Reports & Analytics"
+            subtitle="Reserved for Phase 6"
+            icon={<Lock size={22} color="#64748B" />}
+            iconBg="rgba(100, 116, 139, 0.12)"
+            borderColor="rgba(100, 116, 139, 0.25)"
+            badgeText="LOCKED"
+            disabled={true}
           />
         </View>
 
