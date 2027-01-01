@@ -2,7 +2,8 @@
 // Implements FIX-VSEC-12, FIX-V741-2, FIX-V7411-3, FIX-V744-12
 
 import React, { useEffect, useState } from 'react';
-import { View, Text, Alert, ScrollView, Linking } from 'react-native';
+import { View, Text, Alert, Linking } from 'react-native';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import quickCrypto, { Buffer } from 'react-native-quick-crypto';
@@ -11,7 +12,7 @@ import { performFactoryResetFiles } from '@/services/phase1/factoryResetService'
 import { decryptSnapshot } from '@/utils/backupCrypto';
 import { getDeviceDerivedKeyMaterial } from '@/utils/deviceKey';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
-import { ScreenWrapper } from '@/components/common/ScreenWrapper';
+import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { AlertTriangle, Database, Trash2, Mail } from 'lucide-react-native';
 import { GlassCard, GlassButton, GlassInput } from '@/components/ui/Glass';
 
@@ -175,10 +176,15 @@ export default function DatabaseErrorScreen() {
   };
 
   return (
-    <ScreenWrapper title="Critical System Error" showBack={false}>
-      <ScrollView
+    <TwoToneWrapper title="Critical System Error" showBack={false}>
+      <KeyboardAwareScrollView
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        enableOnAndroid={true}
+        enableAutomaticScroll={true}
+        extraScrollHeight={120}
+        extraHeight={140}
         contentContainerStyle={{
           flexGrow: 1,
           justifyContent: 'center',
@@ -273,7 +279,7 @@ export default function DatabaseErrorScreen() {
             )}
           </View>
         </View>
-      </ScrollView>
-    </ScreenWrapper>
+      </KeyboardAwareScrollView>
+    </TwoToneWrapper>
   );
 }

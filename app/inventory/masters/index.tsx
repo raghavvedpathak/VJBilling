@@ -91,7 +91,7 @@ export default function MastersIndexScreen() {
             activeOpacity={0.8} 
             onPress={() => {
               try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-              router.push('/masters/categories');
+              router.push('/inventory/masters/categories');
             }} 
             style={{ marginBottom: 16 }}
           >
@@ -134,7 +134,7 @@ export default function MastersIndexScreen() {
             activeOpacity={0.8} 
             onPress={() => {
               try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-              router.push('/masters/designs');
+              router.push('/inventory/masters/designs');
             }} 
             style={{ marginBottom: 16 }}
           >
@@ -181,7 +181,7 @@ export default function MastersIndexScreen() {
             activeOpacity={0.8} 
             onPress={() => {
               try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-              router.push('/masters/stones');
+              router.push('/inventory/masters/stones');
             }} 
             style={{ marginBottom: 16 }}
           >

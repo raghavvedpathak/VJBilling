@@ -7,11 +7,11 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
-  ScrollView,
   Alert,
   ActivityIndicator,
   StyleSheet,
 } from 'react-native';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { useSession } from '@/hooks/useSession';
@@ -202,10 +202,15 @@ export default function MetalRatesScreen() {
 
   return (
     <TwoToneWrapper title="Daily Rates" showBack headerContent={headerPills}>
-      <ScrollView
+      <KeyboardAwareScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={s.scrollContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        enableOnAndroid={true}
+        enableAutomaticScroll={true}
+        extraScrollHeight={120}
+        extraHeight={140}
       >
         {/* Top Active Status Card */}
         <View
@@ -544,7 +549,7 @@ export default function MetalRatesScreen() {
             </GlassCard>
           </View>
         )}
-      </ScrollView>
+      </KeyboardAwareScrollView>
 
       {/* Floating Bottom Action Bar */}
       <FixedGlassBar>

@@ -9,14 +9,16 @@ import {
   ActivityIndicator,
   Alert,
   ScrollView,
+  StatusBar,
+  useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
 import * as FileSystem from 'expo-file-system/legacy';
 import { StorageAccessFramework } from 'expo-file-system/legacy';
-import { ScreenWrapper } from '@/components/common/ScreenWrapper';
 import { GlassCard } from '@/components/ui/Glass';
 import { restoreService } from '@/services/phase1/restoreService';
-import '@/services/phase2/inventoryRestoreService';
+import '@/services/centralRestoreService';
 import { useSession } from '@/hooks/useSession';
 import { RestorePreviewModal } from '@/components/phase1/RestorePreviewModal';
 import { BackupEnvelope, getOrCreateSafFolder } from '@/services/phase1/backupService';
@@ -36,6 +38,8 @@ import { COLORS } from '@/constants/theme';
 export default function SetupScreen() {
   const router = useRouter();
   const { refreshSession } = useSession();
+  const { width, height } = useWindowDimensions();
+  const isTablet = width >= 768 || Math.min(width, height) >= 600;
 
   const [hasBackup, setHasBackup] = useState<boolean | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -299,7 +303,8 @@ export default function SetupScreen() {
   );
 
   return (
-    <ScreenWrapper>
+    <SafeAreaView style={{ flex: 1, backgroundColor: COLORS.vjBg }} edges={['top', 'bottom', 'left', 'right']}>
+      <StatusBar barStyle="dark-content" />
       <ScrollView
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
@@ -308,6 +313,10 @@ export default function SetupScreen() {
           justifyContent: 'center',
           paddingVertical: 24,
           paddingBottom: 40,
+          paddingHorizontal: 16,
+          alignSelf: 'center',
+          width: '100%',
+          maxWidth: isTablet ? 920 : undefined,
         }}
       >
         <View className="w-full px-2">
@@ -371,6 +380,6 @@ export default function SetupScreen() {
         onConfirm={handleConfirmRestore}
         onCancel={() => setPreviewModalVisible(false)}
       />
-    </ScreenWrapper>
+    </SafeAreaView>
   );
 }

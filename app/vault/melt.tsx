@@ -14,6 +14,8 @@ import {
   TextInput,
   RefreshControl,
   StyleSheet,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -765,7 +767,10 @@ export default function MeltBatchesScreen() {
           transparent
           onRequestClose={() => setShowCloseModal(false)}
         >
-          <View style={s.modalOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={s.modalOverlay}
+          >
             <View style={[s.modalBox, { backgroundColor: isDark ? '#1C1418' : '#FFFFFF' }]}>
               <View style={s.modalHeader}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -816,7 +821,7 @@ export default function MeltBatchesScreen() {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
 
         {/* MODAL: CANCEL MELT BATCH (FIX-P4-BATCHCANCEL-1) */}
@@ -826,7 +831,10 @@ export default function MeltBatchesScreen() {
           transparent
           onRequestClose={() => setShowCancelModal(false)}
         >
-          <View style={s.modalOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={s.modalOverlay}
+          >
             <View style={[s.modalBox, { backgroundColor: isDark ? '#1C1418' : '#FFFFFF' }]}>
               <View style={s.modalHeader}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -874,7 +882,7 @@ export default function MeltBatchesScreen() {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
       </View>
     </TwoToneWrapper>

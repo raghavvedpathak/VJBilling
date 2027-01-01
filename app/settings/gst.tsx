@@ -1301,7 +1301,7 @@ export default function GSTSettingsScreen() {
               },
             ]}
           >
-            <ScrollView showsVerticalScrollIndicator={false}>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
               <View style={s.modalHeader}>
                 <View style={s.modalHeaderLeft}>
                   <View style={s.modalHeaderIconWrap}>

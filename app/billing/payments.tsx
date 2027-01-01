@@ -16,7 +16,10 @@ import {
   Alert,
   ActivityIndicator,
   Modal,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import {
   CreditCard,
@@ -387,9 +390,14 @@ export default function PaymentsScreen() {
       title="Record Payment"
       showBack={true}
     >
-      <ScrollView
+      <KeyboardAwareScrollView
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        enableOnAndroid={true}
+        enableAutomaticScroll={true}
+        extraScrollHeight={120}
+        extraHeight={140}
       >
         {/* PARTY TYPE TOGGLE */}
         <View style={styles.partyTypeContainer}>
@@ -827,7 +835,7 @@ export default function PaymentsScreen() {
             )}
           </TouchableOpacity>
         </View>
-      </ScrollView>
+      </KeyboardAwareScrollView>
 
       {/* BILL PICKER MODAL */}
       <Modal
@@ -836,7 +844,10 @@ export default function PaymentsScreen() {
         animationType="slide"
         onRequestClose={() => setBillPickerVisible(false)}
       >
-        <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}
+        >
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Select Outstanding Bill</Text>
@@ -853,7 +864,7 @@ export default function PaymentsScreen() {
               onChangeText={setBillSearchQuery}
             />
 
-            <ScrollView style={styles.billList}>
+            <ScrollView style={styles.billList} keyboardShouldPersistTaps="handled">
               {filteredInvoices.length > 0 ? (
                 filteredInvoices.map((inv) => (
                   <TouchableOpacity
@@ -893,7 +904,7 @@ export default function PaymentsScreen() {
               )}
             </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* SUCCESS CONFIRMATION MODAL */}

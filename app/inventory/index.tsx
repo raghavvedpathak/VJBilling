@@ -164,7 +164,7 @@ export default function InventoryHubScreen() {
           activeOpacity={0.85} 
           onPress={() => {
             try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-            router.push('/masters');
+            router.push('/inventory/masters');
           }} 
           style={{ marginBottom: 24 }}
         >

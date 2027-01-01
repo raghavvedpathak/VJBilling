@@ -120,7 +120,7 @@ export default function StonesScreen() {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
     router.push({
-      pathname: '/masters/edit-stone',
+      pathname: '/inventory/masters/edit-stone',
       params: {
         id: stone.id,
         initialName: stone.name,
@@ -403,7 +403,7 @@ export default function StonesScreen() {
               try {
                 Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               } catch {}
-              router.push('/masters/create-stone');
+              router.push('/inventory/masters/create-stone');
             }}
             activeOpacity={0.8}
           >

@@ -1,5 +1,5 @@
-// app/masters/categories.tsx — Phase 2 v2.59 Canonical Screen
-// Aligned with Step 3.5, Step 16, STEP EC error mapping, and MastersSyncStore.
+// app/masters/designs.tsx — Phase 2 v2.59 Canonical Screen
+// Aligned with STEP 3, FEAT-LOOSE-STOCK-1 (v2.24), STEP EC error mapping, and MastersSyncStore.
 
 import React, { useState, useCallback, useEffect, useMemo, useDeferredValue } from 'react';
 import {
@@ -18,10 +18,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { storageInstance } from '@/utils/storage';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
-import { HeaderPill, GlassCard, GlassButton, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
+import { HeaderPill, GlassCard, GlassButton, GlassMetalBadge, FixedGlassBar, fixedBarStyles } from '@/components/ui/Glass';
 import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import {
-  Layers,
+  Tag,
   Plus,
   Edit2,
   Trash2,
@@ -31,18 +31,23 @@ import {
   ShieldCheck,
   Search,
   X,
-  FolderOpen,
+  Sparkles,
+  Boxes,
 } from 'lucide-react-native';
 import { useFirmStore } from '@/store/phase1/useFirmStore';
 import { useMastersSyncStore } from '@/store/phase2/mastersSyncStore';
+import { designRepository } from '@/repositories/phase2/designRepository';
 import { categoryRepository } from '@/repositories/phase2/categoryRepository';
-import { categoryService } from '@/services/phase2/categoryService';
+import { designCategoryMapRepository } from '@/repositories/phase2/designCategoryMapRepository';
+import { designService } from '@/services/phase2/designService';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
-import type { Category } from '@/types/phase2/phase2.types';
+import type { Design, Category } from '@/types/phase2/phase2.types';
 import { getThemeColors } from '@/constants/theme';
 import { JewelryMonogramEmblem } from '@/utils/jewelryIcons';
 
-export default function CategoriesScreen() {
+type DesignWithCategory = Design & { categoryName: string | null };
+
+export default function DesignsScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -59,14 +64,14 @@ export default function CategoriesScreen() {
   const colors = getThemeColors(activeTheme);
   const isDark = activeTheme === 'dark';
 
-  const [categories, setCategories] = useState<Category[]>([]);
+  const [designs, setDesigns] = useState<DesignWithCategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewModeState] = useState<'list' | 'grid'>('list');
 
   useEffect(() => {
-    Promise.resolve(storageInstance.getItem('categoryViewMode')).then((mode) => {
+    Promise.resolve(storageInstance.getItem('designViewMode')).then((mode) => {
       if (mode === 'grid' || mode === 'list') {
         setViewModeState(mode);
       }
@@ -78,55 +83,77 @@ export default function CategoriesScreen() {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
     setViewModeState(mode);
-    storageInstance.setItem('categoryViewMode', mode);
+    storageInstance.setItem('designViewMode', mode);
   };
 
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<Category | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<Design | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const categoryVersion = useMastersSyncStore((s) => s.categoryVersion);
   const designVersion = useMastersSyncStore((s) => s.designVersion);
+  const categoryVersion = useMastersSyncStore((s) => s.categoryVersion);
 
-  const loadCategories = useCallback(async () => {
+  const loadData = useCallback(async () => {
     if (!activeFirmId) return;
     try {
-      const results = await categoryRepository.findByFirmId(activeFirmId);
-      setCategories((results || []).filter((c) => c.isActive === 1));
+      const [rawDesigns, cRes] = await Promise.all([
+        designRepository.findByFirmId(activeFirmId),
+        categoryRepository.findByFirmId(activeFirmId),
+      ]);
+
+      const activeCategories = (cRes || []).filter((c) => c.isActive === 1);
+      const activeDesigns = (rawDesigns || []).filter((d) => d.isActive === 1);
+
+      const formattedDesigns: DesignWithCategory[] = await Promise.all(
+        activeDesigns.map(async (d: Design) => {
+          let categoryName: string | null = null;
+          try {
+            const maps = await designCategoryMapRepository.findByDesignId(d.id, activeFirmId);
+            if (maps.length > 0) {
+              maps.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+              const cat = activeCategories.find((c: Category) => c.id === maps[0].categoryId);
+              if (cat) categoryName = cat.name;
+            }
+          } catch {}
+          return { ...d, categoryName };
+        })
+      );
+
+      setDesigns(formattedDesigns);
     } catch (e) {
-      console.error('[CategoriesScreen] loadCategories failed:', e);
+      console.error('[DesignsScreen] loadData failed:', e);
     } finally {
       setLoading(false);
     }
   }, [activeFirmId]);
 
   useEffect(() => {
-    void loadCategories();
-  }, [loadCategories, categoryVersion, designVersion]);
+    void loadData();
+  }, [loadData, designVersion, categoryVersion]);
 
   useFocusEffect(
     useCallback(() => {
-      void loadCategories();
-    }, [loadCategories])
+      void loadData();
+    }, [loadData])
   );
 
-  const handleDelete = (cat: Category) => {
+  const handleDelete = (d: Design) => {
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
-    setConfirmDelete(cat);
+    setConfirmDelete(d);
   };
 
   const handleConfirmDelete = async () => {
     if (!confirmDelete || !activeFirmId) return;
-    const catId = confirmDelete.id;
+    const designId = confirmDelete.id;
 
     setIsDeleting(true);
     try {
-      await categoryService.softDeleteCategory(catId, activeFirmId);
+      await designService.softDeleteDesign(designId, activeFirmId);
       setConfirmDelete(null);
-      setSuccessMessage('Category deleted successfully.');
-      await loadCategories();
+      setSuccessMessage('Design pattern deleted successfully.');
+      await loadData();
     } catch (error: unknown) {
       setConfirmDelete(null);
       setErrorMessage(getUserFriendlyErrorMessage(error));
@@ -135,49 +162,55 @@ export default function CategoriesScreen() {
     }
   };
 
-  const openEdit = (cat: Category) => {
+  const openEdit = (d: DesignWithCategory) => {
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
     router.push({
-      pathname: '/masters/edit-category',
-      params: { 
-        id: cat.id,
-        initialName: cat.name,
-        initialCode: cat.code || '',
+      pathname: '/inventory/masters/edit-design',
+      params: {
+        id: d.id,
+        initialName: d.name,
+        initialCode: d.code || '',
+        initialMetal: d.metal,
+        initialStockType: d.stockType || 'SERIALIZED',
+        initialDefaultHsn: d.defaultHsn || '',
       },
     });
   };
 
   const deferredQuery = useDeferredValue(searchQuery);
 
-  const filteredCategories = useMemo(() => {
+  const filteredDesigns = useMemo(() => {
     const q = deferredQuery.toLowerCase().trim();
-    let list = categories;
+    let list = designs;
     if (q) {
-      list = categories.filter(
-        (c) =>
-          c.name.toLowerCase().includes(q) ||
-          (c.code && c.code.toLowerCase().includes(q))
+      list = designs.filter(
+        (d) =>
+          d.name.toLowerCase().includes(q) ||
+          (d.code && d.code.toLowerCase().includes(q)) ||
+          (d.metal && d.metal.toLowerCase().includes(q)) ||
+          (d.categoryName && d.categoryName.toLowerCase().includes(q)) ||
+          (d.stockType && d.stockType.toLowerCase().includes(q))
       );
     }
     return [...list].sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
     );
-  }, [categories, deferredQuery]);
+  }, [designs, deferredQuery]);
 
-  const categoryHeaderPills = (
+  const designHeaderPills = (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
       <HeaderPill
-        icon={<Layers size={12} color={colors.vjBg} />}
-        label={`${categories.length} Categories`}
+        icon={<Tag size={12} color={colors.vjBg} />}
+        label={`${designs.length} Product Patterns`}
       />
       <HeaderPill icon={<ShieldCheck size={12} color="#4ADE80" />} label="A → Z Sorted" variant="success" />
     </View>
   );
 
   return (
-    <TwoToneWrapper title="Category Master" showBack headerContent={categoryHeaderPills}>
+    <TwoToneWrapper title="Design Master" showBack headerContent={designHeaderPills}>
       <View style={s.container}>
         <View style={[{ flex: 1, width: '100%' }, isTablet && { maxWidth: 920, alignSelf: 'center' }]}>
           {/* Top Search & View Switcher */}
@@ -195,10 +228,10 @@ export default function CategoriesScreen() {
             >
               <Search size={16} color={colors.vjAccent} style={{ marginRight: 8, opacity: 0.8 }} />
               <TextInput
-                testID="category-search-input"
+                testID="design-search-input"
                 value={searchQuery}
                 onChangeText={setSearchQuery}
-                placeholder="Search category name or code..."
+                placeholder="Search design, code, metal, category, or stock type..."
                 placeholderTextColor={isDark ? 'rgba(255, 255, 255, 0.38)' : 'rgba(92, 22, 35, 0.38)'}
                 style={[s.searchInput, { color: colors.vjText }]}
                 autoCorrect={false}
@@ -208,7 +241,7 @@ export default function CategoriesScreen() {
               />
               {Boolean(searchQuery) && (
                 <TouchableOpacity 
-                  testID="category-search-clear-btn" 
+                  testID="design-search-clear-btn"
                   onPress={() => setSearchQuery('')} 
                   style={{ padding: 4 }}
                 >
@@ -257,25 +290,25 @@ export default function CategoriesScreen() {
             </View>
           </View>
 
-          {loading && categories.length === 0 ? (
+          {loading && designs.length === 0 ? (
             <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', marginTop: 60 }}>
               <ActivityIndicator size="large" color={colors.vjAccent} />
               <Text style={{ marginTop: 12, fontSize: 13, color: colors.vjText, opacity: 0.6, fontWeight: '600' }}>
-                Loading Categories...
+                Loading Designs...
               </Text>
             </View>
-          ) : filteredCategories.length === 0 ? (
+          ) : filteredDesigns.length === 0 ? (
             <View style={s.emptyContainer}>
               <View style={[s.emptyIconCircle, { backgroundColor: `${colors.vjAccent}14`, borderColor: `${colors.vjAccent}35` }]}>
-                <FolderOpen size={40} color={colors.vjAccent} />
+                <Sparkles size={40} color={colors.vjAccent} />
               </View>
               <Text style={[s.emptyTitle, { color: colors.vjText }]}>
-                {searchQuery ? 'No Matching Categories' : 'No Categories Created Yet'}
+                {searchQuery ? 'No Matching Designs' : 'No Designs Created Yet'}
               </Text>
               <Text style={[s.emptySubtitle, { color: colors.vjText }]}>
                 {searchQuery
-                  ? `No categories match "${searchQuery}". Clear your search query to see all items.`
-                  : 'Organize your precious jewelry inventory by creating your first product category. Tap the button below to get started.'}
+                  ? `No design patterns match "${searchQuery}". Clear your search query to see all items.`
+                  : 'Create your gold and silver jewelry patterns to organize items with low-stock alerts. Tap the button below to get started.'}
               </Text>
             </View>
           ) : (
@@ -291,12 +324,14 @@ export default function CategoriesScreen() {
                 },
               ]}
             >
-              {filteredCategories.map((c) => {
+              {filteredDesigns.map((d) => {
+                const isLoose = d.stockType === 'LOOSE';
+
                 if (viewMode === 'grid') {
                   return (
                     <GlassCard
-                      testID={`category-card-${c.id}`}
-                      key={c.id}
+                      testID={`design-card-${d.id}`}
+                      key={d.id}
                       contentPadding={12}
                       style={{
                         width: gridItemWidth,
@@ -306,30 +341,37 @@ export default function CategoriesScreen() {
                     >
                       <View style={s.gridCardInner}>
                         <View style={s.gridHeaderRow}>
-                          <JewelryMonogramEmblem categoryName={c.name} size={32} />
+                          <JewelryMonogramEmblem designName={d.name} metal={d.metal} categoryName={d.categoryName || undefined} size={32} />
                           <View style={[s.codeBadge, { backgroundColor: `${colors.vjAccent}10`, borderColor: `${colors.vjAccent}20` }]}>
                             <Text style={[s.codeBadgeText, { color: colors.vjText }]} numberOfLines={1}>
-                              {c.code}
+                              {d.code}
                             </Text>
                           </View>
                         </View>
 
                         <Text style={[s.gridTitle, { color: colors.vjText }]} numberOfLines={2}>
-                          {c.name}
+                          {d.name}
                         </Text>
 
                         <View style={s.gridBadgeRow}>
+                          <GlassMetalBadge metal={d.metal} compact />
+                          {isLoose && (
+                            <View style={[s.looseBadge, { backgroundColor: 'rgba(217, 119, 6, 0.15)', borderColor: 'rgba(217, 119, 6, 0.35)' }]}>
+                              <Boxes size={9} color="#D97706" />
+                              <Text style={s.looseBadgeText}>LOOSE</Text>
+                            </View>
+                          )}
                           <View style={[s.categoryScopeBadge, { backgroundColor: `${colors.vjAccent}14`, borderColor: `${colors.vjAccent}30` }]}>
                             <Text style={[s.categoryScopeText, { color: colors.vjAccent }]} numberOfLines={1}>
-                              Category
+                              {d.categoryName ? `Cat: ${d.categoryName}` : 'Unassigned'}
                             </Text>
                           </View>
                         </View>
 
                         <View style={[s.gridActionRow, { borderTopColor: `${colors.vjAccent}15` }]}>
                           <TouchableOpacity
-                            testID={`edit-category-btn-${c.id}`}
-                            onPress={() => openEdit(c)}
+                            testID={`edit-design-btn-${d.id}`}
+                            onPress={() => openEdit(d)}
                             style={[s.actionBtnEdit, { backgroundColor: `${colors.vjAccent}14`, borderColor: `${colors.vjAccent}30` }]}
                             activeOpacity={0.7}
                           >
@@ -337,8 +379,8 @@ export default function CategoriesScreen() {
                             <Text style={[s.actionBtnEditText, { color: colors.vjAccent }]}>Edit</Text>
                           </TouchableOpacity>
                           <TouchableOpacity
-                            testID={`delete-category-btn-${c.id}`}
-                            onPress={() => handleDelete(c)}
+                            testID={`delete-design-btn-${d.id}`}
+                            onPress={() => handleDelete(d)}
                             style={s.actionBtnDelete}
                             activeOpacity={0.7}
                           >
@@ -352,38 +394,50 @@ export default function CategoriesScreen() {
 
                 return (
                   <GlassCard 
-                    testID={`category-card-${c.id}`}
-                    key={c.id} 
+                    testID={`design-card-${d.id}`}
+                    key={d.id} 
                     style={{ marginBottom: 10, width: '100%', borderColor: `${colors.vjAccent}25` }}
                   >
                     <View style={s.listCardInner}>
                       <View style={{ marginRight: 12 }}>
-                        <JewelryMonogramEmblem categoryName={c.name} size={isTablet ? 42 : 38} />
+                        <JewelryMonogramEmblem designName={d.name} metal={d.metal} categoryName={d.categoryName || undefined} size={isTablet ? 42 : 38} />
                       </View>
 
                       <View style={s.listTextContainer}>
-                        <Text style={[s.listTitle, { color: colors.vjText }]} numberOfLines={2}>
-                          {c.name}
-                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={[s.listTitle, { color: colors.vjText, flex: 1 }]} numberOfLines={1}>
+                            {d.name}
+                          </Text>
+                          <GlassMetalBadge metal={d.metal} />
+                          {isLoose && (
+                            <View style={[s.looseBadge, { backgroundColor: 'rgba(217, 119, 6, 0.15)', borderColor: 'rgba(217, 119, 6, 0.35)' }]}>
+                              <Boxes size={9} color="#D97706" />
+                              <Text style={s.looseBadgeText}>LOOSE</Text>
+                            </View>
+                          )}
+                        </View>
                         <View style={s.listSubRow}>
                           <View style={[s.codeBadge, { backgroundColor: `${colors.vjAccent}10`, borderColor: `${colors.vjAccent}20` }]}>
-                            <Text style={[s.codeBadgeText, { color: colors.vjText }]}>{c.code}</Text>
+                            <Text style={[s.codeBadgeText, { color: colors.vjText }]}>{d.code}</Text>
                           </View>
+                          <Text style={[s.listCategoryText, { color: colors.vjText }]} numberOfLines={1}>
+                            {d.categoryName || 'Unlinked'}
+                          </Text>
                         </View>
                       </View>
 
                       <View style={s.listActionRow}>
                         <TouchableOpacity
-                          testID={`edit-category-btn-${c.id}`}
-                          onPress={() => openEdit(c)}
+                          testID={`edit-design-btn-${d.id}`}
+                          onPress={() => openEdit(d)}
                           style={[s.actionBtnEditCircle, { backgroundColor: `${colors.vjAccent}14`, borderColor: `${colors.vjAccent}30` }]}
                           activeOpacity={0.7}
                         >
                           <Edit2 size={16} color={colors.vjAccent} />
                         </TouchableOpacity>
                         <TouchableOpacity
-                          testID={`delete-category-btn-${c.id}`}
-                          onPress={() => handleDelete(c)}
+                          testID={`delete-design-btn-${d.id}`}
+                          onPress={() => handleDelete(d)}
                           style={s.actionBtnDeleteCircle}
                           activeOpacity={0.7}
                         >
@@ -400,16 +454,16 @@ export default function CategoriesScreen() {
 
         <FixedGlassBar>
           <TouchableOpacity
-            testID="create-category-bottom-btn"
-            style={fixedBarStyles.pillPrimaryBtn}
+            testID="create-design-bottom-btn"
+            style={[fixedBarStyles.pillPrimaryBtn, { backgroundColor: colors.vjAccent }]}
             onPress={() => {
               try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-              router.push('/masters/create-category');
+              router.push('/inventory/masters/create-design');
             }}
             activeOpacity={0.8}
           >
             <Plus size={18} color="#fff" />
-            <Text style={fixedBarStyles.pillPrimaryText}>Create Category</Text>
+            <Text style={fixedBarStyles.pillPrimaryText}>Create Design</Text>
           </TouchableOpacity>
         </FixedGlassBar>
       </View>
@@ -465,7 +519,7 @@ export default function CategoriesScreen() {
             </View>
             <Text style={[s.successTitle, { color: colors.vjText }]}>Confirm Delete</Text>
             <Text style={[s.successSubtitle, { color: colors.vjText }]}>
-              Are you sure you want to delete category &quot;{confirmDelete?.name}&quot;?
+              Are you sure you want to delete design pattern &quot;{confirmDelete?.name}&quot;?
             </Text>
             <View style={{ width: '100%', marginTop: 16, flexDirection: 'row', gap: 12 }}>
               <View style={{ flex: 1 }}>
@@ -575,6 +629,21 @@ const s = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.5,
   },
+  looseBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  looseBadgeText: {
+    fontSize: 9,
+    fontWeight: '900',
+    color: '#D97706',
+    letterSpacing: 0.5,
+  },
   gridTitle: {
     fontSize: 14,
     fontWeight: '800',
@@ -650,7 +719,13 @@ const s = StyleSheet.create({
   listSubRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
+  },
+  listCategoryText: {
+    fontSize: 12,
+    fontWeight: '600',
+    opacity: 0.65,
+    flex: 1,
   },
   listActionRow: {
     flexDirection: 'row',

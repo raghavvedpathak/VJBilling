@@ -6,15 +6,13 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
-  ScrollView,
   TextInput,
   TouchableOpacity,
   StyleSheet,
   Alert,
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
 } from 'react-native';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useRouter } from 'expo-router';
 import {
   User,
@@ -577,17 +575,16 @@ export default function SaleScreen() {
         </View>
       }
     >
-      <KeyboardAvoidingView
-        style={{ flex: 1 }}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 0}
+      <KeyboardAwareScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.scrollContainer, { paddingBottom: 280 }]}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        enableOnAndroid={true}
+        enableAutomaticScroll={true}
+        extraScrollHeight={120}
+        extraHeight={140}
       >
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={[styles.scrollContainer, { paddingBottom: 280 }]}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-        >
           {postSuccessMessage && (
           <View style={styles.successBanner}>
             <Text style={styles.successBannerText}>{postSuccessMessage}</Text>
@@ -1306,8 +1303,7 @@ export default function SaleScreen() {
           <Eye size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
           <Text style={styles.previewGateButtonText}>Preview Invoice (Mandatory Before Save)</Text>
         </TouchableOpacity>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareScrollView>
 
       {/* Customer Selection Modal */}
       <CustomerSearchPickerModal

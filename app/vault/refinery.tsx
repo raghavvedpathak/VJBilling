@@ -14,6 +14,8 @@ import {
   TextInput,
   RefreshControl,
   StyleSheet,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -1019,7 +1021,10 @@ export default function RefineryBatchesScreen() {
           transparent
           onRequestClose={() => setShowReceiveModal(false)}
         >
-          <View style={s.modalOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={s.modalOverlay}
+          >
             <View style={[s.modalBox, { backgroundColor: isDark ? '#1C1418' : '#FFFFFF', maxHeight: '88%' }]}>
               <View style={s.modalHeader}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -1031,7 +1036,7 @@ export default function RefineryBatchesScreen() {
                 </TouchableOpacity>
               </View>
 
-              <ScrollView showsVerticalScrollIndicator={false}>
+              <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
                 <Text style={[s.modalHint, { color: colors.vjText }]}>
                   Record the refinery tested net weight & purity. Refined metal enters Fine Stock; cash settles immediately.
                 </Text>
@@ -1261,7 +1266,7 @@ export default function RefineryBatchesScreen() {
                 </TouchableOpacity>
               </ScrollView>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
 
         {/* MODAL: CANCEL REFINERY BATCH (FIX-P4-BATCHCANCEL-1) */}
@@ -1271,7 +1276,10 @@ export default function RefineryBatchesScreen() {
           transparent
           onRequestClose={() => setShowCancelModal(false)}
         >
-          <View style={s.modalOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={s.modalOverlay}
+          >
             <View style={[s.modalBox, { backgroundColor: isDark ? '#1C1418' : '#FFFFFF' }]}>
               <View style={s.modalHeader}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -1321,7 +1329,7 @@ export default function RefineryBatchesScreen() {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
       </View>
     </TwoToneWrapper>

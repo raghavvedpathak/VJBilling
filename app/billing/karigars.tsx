@@ -20,6 +20,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter, useFocusEffect } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { TwoToneWrapper } from '@/components/common/TwoToneWrapper';
 import { GlassCard, HeaderPill } from '@/components/ui/Glass';
@@ -29,9 +30,6 @@ import { appSettingsStore } from '@/store/phase1/appSettingsStore';
 import { karigarMasterService } from '@/services/phase3/karigarMasterService';
 import { Karigar, KarigarBalanceSummary } from '@/types/phase3/phase3.types';
 import { getThemeColors } from '@/constants/theme';
-import { SettleMetalModal } from '@/components/phase3/SettleMetalModal';
-import { KarigarGoldIssueModal } from '@/components/phase4/KarigarGoldIssueModal';
-import { KarigarGoldReturnModal } from '@/components/phase4/KarigarGoldReturnModal';
 import { getUserFriendlyErrorMessage } from '@/constants/errorMessageMap';
 import { getCurrencySymbol } from '@/utils/currency';
 import {
@@ -54,6 +52,7 @@ import {
 } from 'lucide-react-native';
 
 export default function KarigarsMasterScreen() {
+  const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const isTablet = width >= 768 || Math.min(width, height) >= 600;
@@ -91,24 +90,18 @@ export default function KarigarsMasterScreen() {
   const [ifsc, setIfsc] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Settlement Modal States
-  const [settleModalVisible, setSettleModalVisible] = useState(false);
-  const [settlingKarigar, setSettlingKarigar] = useState<Karigar | null>(null);
-
-  // Phase 4: Issue & Return Modal States
-  const [issueModalVisible, setIssueModalVisible] = useState(false);
-  const [issuingKarigar, setIssuingKarigar] = useState<Karigar | null>(null);
-  const [returnModalVisible, setReturnModalVisible] = useState(false);
-  const [returningKarigar, setReturningKarigar] = useState<Karigar | null>(null);
-
-  const openIssueModal = (k: Karigar) => {
-    setIssuingKarigar(k);
-    setIssueModalVisible(true);
+  const openIssueScreen = (k: Karigar) => {
+    router.push({
+      pathname: '/billing/karigar-issue',
+      params: { karigarId: k.id, firmId: k.firmId },
+    });
   };
 
-  const openReturnModal = (k: Karigar) => {
-    setReturningKarigar(k);
-    setReturnModalVisible(true);
+  const openReturnScreen = (k: Karigar) => {
+    router.push({
+      pathname: '/billing/karigar-return',
+      params: { karigarId: k.id, firmId: k.firmId },
+    });
   };
 
   const loadKarigars = useCallback(async () => {
@@ -143,6 +136,12 @@ export default function KarigarsMasterScreen() {
   useEffect(() => {
     loadKarigars();
   }, [loadKarigars]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadKarigars();
+    }, [loadKarigars])
+  );
 
   // SEARCH-P3 (v5.5): Typeahead search
   useEffect(() => {
@@ -181,9 +180,11 @@ export default function KarigarsMasterScreen() {
     setModalVisible(true);
   };
 
-  const openSettleModal = (k: Karigar) => {
-    setSettlingKarigar(k);
-    setSettleModalVisible(true);
+  const openSettleScreen = (k: Karigar) => {
+    router.push({
+      pathname: '/billing/karigar-settle',
+      params: { karigarId: k.id, firmId: k.firmId },
+    });
   };
 
   const handleSave = async () => {
@@ -359,7 +360,7 @@ export default function KarigarsMasterScreen() {
               ]}
               onPress={() => {
                 try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-                openIssueModal(item);
+                openIssueScreen(item);
               }}
               activeOpacity={0.8}
             >
@@ -375,7 +376,7 @@ export default function KarigarsMasterScreen() {
               ]}
               onPress={() => {
                 try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-                openReturnModal(item);
+                openReturnScreen(item);
               }}
               activeOpacity={0.8}
             >
@@ -395,7 +396,7 @@ export default function KarigarsMasterScreen() {
               disabled={!canSettleOrPay}
               onPress={() => {
                 try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
-                openSettleModal(item);
+                openSettleScreen(item);
               }}
               activeOpacity={0.8}
             >
@@ -514,37 +515,6 @@ export default function KarigarsMasterScreen() {
             <Text style={fixedBarStyles.pillPrimaryText}>Add Karigar</Text>
           </TouchableOpacity>
         </FixedGlassBar>
-
-        {/* Settle Metal Modal */}
-        <SettleMetalModal
-          visible={settleModalVisible}
-          onClose={() => setSettleModalVisible(false)}
-          karigar={settlingKarigar}
-          fineBalances={
-            settlingKarigar
-              ? (balances[settlingKarigar.id]?.fineOutstandingMg ?? { GOLD: 0, SILVER: 0 })
-              : { GOLD: 0, SILVER: 0 }
-          }
-          onSuccess={loadKarigars}
-        />
-
-        {/* Phase 4: Issue Gold Modal */}
-        <KarigarGoldIssueModal
-          visible={issueModalVisible}
-          onClose={() => setIssueModalVisible(false)}
-          karigar={issuingKarigar}
-          firmId={activeFirmId || ''}
-          onSuccess={loadKarigars}
-        />
-
-        {/* Phase 4: Return Gold Modal */}
-        <KarigarGoldReturnModal
-          visible={returnModalVisible}
-          onClose={() => setReturnModalVisible(false)}
-          karigar={returningKarigar}
-          firmId={activeFirmId || ''}
-          onSuccess={loadKarigars}
-        />
 
         {/* Create / Edit Modal */}
         <Modal visible={modalVisible} animationType="slide" transparent onRequestClose={() => setModalVisible(false)}>
