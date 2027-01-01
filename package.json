@@ -149,5 +149,12 @@
     "domutils": "^4.1.0",
     "node-forge": "^1.5.0"
   },
-  "private": true
+  "private": true,
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true,
+    "esbuild@0.25.12": true,
+    "dtrace-provider": false,
+    "@parcel/watcher": false,
+    "detox": false
+  }
 }
